@@ -1,7 +1,12 @@
+import { transactionMonitoringLine } from '../../lib/crmTransactionLinks';
+import { appendTransactionHistory, type TransactionHistoryEvent } from '../../lib/transactionHistory';
+import { TransactionHistoryEditor } from './TransactionHistoryEditor';
+import { withCovenantUnit } from '../../lib/covenantFormat';
 import { isTransactionMonitored, transactionMonitoringStatus, applyTransactionMonitoringUpdate } from '../../lib/transactionMonitoring';
 import React, { useState, useEffect, useRef } from 'react';
 import { useClientMonitored } from '../clients/MonitoringContext';
-import { db, Transaction, ContractFile } from '../../db/index';
+import { db, Transaction, ContractFile, Covenant_DB, FinancialStatement_DB } from '../../db/index';
+import { facilityFinancialSignal } from '../../lib/facilityFinancialSignal';
 import { Session } from '../../services/auth';
 import { AISettings, AIMedia, extractCovenants, ContractExtractionResult, FinancialCovenant } from '../../services/ai';
 import {
@@ -15,8 +20,11 @@ import { extractPdfText, isUsefulExtractedText } from '../../lib/documentParsing
 import { loadExportModule } from '../../lib/exportLoader';
 import FacilityTermsEditor from './FacilityTermsEditor';
 import { type FacilityTerms, type FacilityTermsMap, emptyFacilityTerms, facilityTermsKey, termsFromExtraction } from '../../lib/facilityTerms';
-import { type FacilityDisposition, type DispositionStatus, DISPOSITION_STATUS_LABEL, dispositionStatus, facilityUsage } from '../../lib/facilityLife';
+import { type FacilityDisposition, type DispositionStatus, DISPOSITION_STATUS_LABEL, dispositionBalance, dispositionPaidPrincipal, dispositionStatus, facilityUsage } from '../../lib/facilityLife';
+import { AMORTIZATION_STATUS_LABEL, facilityAmortizations, hasCapitalPayments } from '../../lib/capitalPayments';
 import { KNOWN_INDICATORS, knownIndicatorFormula, thresholdToStore } from '../../lib/covenantBuilder';
+import CoBorrowersEditor, { SharedFacilities } from './CoBorrowersEditor';
+import { coBorrowersKey, facilityParticipants, type CoBorrowerMap } from '../../lib/coBorrowers';
 
 const nanoid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -26,6 +34,10 @@ interface Props {
   session: Session;
   aiSettings: AISettings;
   onCovenantsExtracted: () => void;
+  onOpenIndicators?: (transactionId: string) => void;
+  initialTransactionId?: string;
+  covenants?: Covenant_DB[];
+  statements?: FinancialStatement_DB[];
 }
 
 function toBase64(file: File): Promise<string> {
@@ -56,7 +68,7 @@ function decodeBase64Text(base64: string): string {
 
 const fmtDate = (d: string) => {
   if (!d) return '—';
-  try { return new Date(d).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }); }
+  try { return new Date(/^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}T12:00:00` : d).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }); }
   catch { return d; }
 };
 
@@ -95,6 +107,8 @@ type DispositionMap = Record<string, Disposition[]>;
 const dispositionsKey = (clientId: string) => `finmonitor_transaction_dispositions_${clientId}`;
 
 interface PipelineTransactionMeta {
+  monitoringHistory?: TransactionHistoryEvent[];
+  closedAt?: string;
   pipelineStage: string;
   priority: string;
   utilizationPct: string;
@@ -111,7 +125,7 @@ type PipelineTransactionMetaMap = Record<string, PipelineTransactionMeta>;
 const pipelineMetaKey = (clientId: string) => `finmonitor_transaction_pipeline_meta_${clientId}`;
 const PIPELINE_STAGES = ['1. Contacto', '2. Term Sheet', '3. Checklist', '4. Análisis', '5. Due Diligence', '6. Contrato', '7. Disposición', 'Monitoring', 'Dormant', 'Terminado'];
 const PIPELINE_PRIORITIES = ['Crítico', 'Alto', 'Medio', 'Bajo'];
-const MONITORING_STATUSES = ['Cumplimiento', 'Incumplimiento técnico', 'Incumplimiento'];
+const MONITORING_STATUSES = ['Sin estatus', 'Cumplimiento', 'Incumplimiento técnico', 'Incumplimiento'];
 
 const EMPTY_FORM: TxFormData = {
   name: '', description: '', date: '', creditType: 'Simple',
@@ -124,18 +138,22 @@ const emptyPipelineMeta = (): PipelineTransactionMeta => ({
   utilizationPct: '',
   currentBalance: '',
   portfolioConcentrationPct: '',
-  monitoringStatus: 'Cumplimiento',
+  monitoringStatus: 'Sin estatus',
   analystName: '',
   lastUpdate: '',
   committeeDate: '',
   delayReason: '',
 });
 
-const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session, aiSettings, onCovenantsExtracted }) => {
+const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session, aiSettings, onCovenantsExtracted, onOpenIndicators, initialTransactionId, covenants = [], statements = [] }) => {
   const monitored = useClientMonitored();
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [loadingFacilities, setLoadingFacilities] = useState(true);
+  const [facilityLoadError, setFacilityLoadError] = useState('');
+  const facilityLoadRequest = useRef(0);
   const [files, setFiles] = useState<Record<string, ContractFile[]>>({});
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(initialTransactionId || null);
+  const [aforoTarget, setAforoTarget] = useState({ id: '', request: 0 });
   const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const [showForm, setShowForm] = useState(false);
@@ -148,6 +166,17 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
   const [dispositions, setDispositions] = useState<DispositionMap>({});
   const [pipelineMeta, setPipelineMeta] = useState<PipelineTransactionMetaMap>({});
   const [facilityTerms, setFacilityTerms] = useState<FacilityTermsMap>({});
+  const [coBorrowers, setCoBorrowers] = useState<CoBorrowerMap>({});
+  const [clientList, setClientList] = useState<Array<{ id: string; name: string }>>([]);
+  useEffect(() => {
+    let active = true;
+    setCoBorrowers({});
+    Promise.all([db.getClientSetting<CoBorrowerMap>(clientId, coBorrowersKey(clientId), {}), db.getClientsLight()])
+      .then(([map, clients]) => { if (active) { setCoBorrowers(map); setClientList(clients.map(c => ({ id: c.id, name: c.name }))); } })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [clientId]);
+  const clientNames = Object.fromEntries(clientList.map(c => [c.id, c.name]));
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadingFor, setUploadingFor] = useState<string | null>(null);
 
@@ -162,20 +191,30 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
   };
 
   const loadTransactions = async () => {
-    const txs = await db.getTransactions(clientId);
-    txs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    setTransactions(txs);
-    const fileMap: Record<string, ContractFile[]> = {};
-    for (const tx of txs) {
-      fileMap[tx.id] = await db.getContractFiles(tx.id);
-    }
-    setFiles(fileMap);
-    setDispositions(await db.getClientSetting<DispositionMap>(clientId, dispositionsKey(clientId), {}));
-    setFacilityTerms(await db.getClientSetting<FacilityTermsMap>(clientId, facilityTermsKey(clientId), {}));
-    setPipelineMeta(await db.getClientSetting<PipelineTransactionMetaMap>(clientId, pipelineMetaKey(clientId), {}));
+    const request = ++facilityLoadRequest.current;
+    setLoadingFacilities(true); setFacilityLoadError('');
+    try {
+      const txs = await db.getTransactions(clientId);
+      txs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const [fileMap, savedDispositions, savedTerms, savedPipeline] = await Promise.all([
+        db.getContractFilesForTransactions(txs.map(tx => tx.id)),
+        db.getClientSetting<DispositionMap>(clientId, dispositionsKey(clientId), {}),
+        db.getClientSetting<FacilityTermsMap>(clientId, facilityTermsKey(clientId), {}),
+        db.getClientSetting<PipelineTransactionMetaMap>(clientId, pipelineMetaKey(clientId), {}),
+      ]);
+      if (request !== facilityLoadRequest.current) return;
+      setTransactions(txs); setFiles(fileMap); setDispositions(savedDispositions);
+      setFacilityTerms(savedTerms); setPipelineMeta(savedPipeline);
+    } catch (error) {
+      if (request === facilityLoadRequest.current) setFacilityLoadError('No se pudieron cargar las facilities completas. Vuelve a intentar.');
+      throw error;
+    } finally { if (request === facilityLoadRequest.current) setLoadingFacilities(false); }
   };
 
-  useEffect(() => { loadTransactions(); }, [clientId]);
+  useEffect(() => {
+    void loadTransactions().catch(() => undefined);
+    return () => { ++facilityLoadRequest.current; };
+  }, [clientId]);
 
   const handleFormChange = (key: keyof TxFormData, value: string) => {
     setForm(prev => ({ ...prev, [key]: value }));
@@ -253,9 +292,17 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
     onCovenantsExtracted();
   };
 
+  // Los pagos de capital se registran desde el reporte: esta vista nunca los edita, así que siempre conserva los
+  // guardados más recientes para no borrarlos con un estado viejo.
   const saveDispositions = async (next: DispositionMap) => {
-    setDispositions(next);
-    await db.setClientSetting(clientId, dispositionsKey(clientId), next);
+    const latest = await db.getClientSetting<DispositionMap>(clientId, dispositionsKey(clientId), {}, { strict: true }).catch(() => null);
+    const merged: DispositionMap = !latest ? next : Object.fromEntries(Object.entries(next).map(([txId, list]) => [txId, list.map(item => {
+      const saved = (latest[txId] || []).find(d => d.id === item.id);
+      if (!saved?.payments?.length) { const { payments: _p, ...rest } = item; return rest; }
+      return { ...item, payments: saved.payments };
+    })]));
+    setDispositions(merged);
+    await db.setClientSetting(clientId, dispositionsKey(clientId), merged);
   };
 
   const addDisposition = async (tx: Transaction) => {
@@ -292,10 +339,26 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
 
   const updatePipelineMeta = async (txId: string, updates: Partial<PipelineTransactionMeta>) => {
     const current = pipelineMeta[txId] || emptyPipelineMeta();
-    const next = { ...pipelineMeta, [txId]: applyTransactionMonitoringUpdate(current, updates, monitored) };
+    let updated = applyTransactionMonitoringUpdate(current, updates, monitored);
+    if (updates.monitoringStatus && updates.monitoringStatus !== current.monitoringStatus && isTransactionMonitored(updated, monitored)) {
+      const now = new Date().toISOString();
+      updated = appendTransactionHistory(updated, { id: nanoid(), date: now.slice(0, 10), createdAt: now, type: 'status', text: `Estado confirmado por el analista: ${updates.monitoringStatus}`, status: updates.monitoringStatus });
+    }
+    if (updates.pipelineStage === 'Terminado' && current.pipelineStage !== 'Terminado') {
+      const now = new Date();
+      updated = { ...updated, closedAt: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` };
+    }
+    const next = { ...pipelineMeta, [txId]: updated };
     setPipelineMeta(next);
     await db.setClientSetting(clientId, pipelineMetaKey(clientId), next);
-    if (updates.pipelineStage !== undefined) onCovenantsExtracted();
+    if (updates.pipelineStage !== undefined || updates.closedAt !== undefined) onCovenantsExtracted();
+  };
+
+  const saveHistoryEvent = async (txId: string, event: TransactionHistoryEvent) => {
+    const fresh = await db.getClientSetting<PipelineTransactionMetaMap>(clientId, pipelineMetaKey(clientId), {});
+    const next = { ...fresh, [txId]: appendTransactionHistory(fresh[txId] || emptyPipelineMeta(), event) };
+    await db.setClientSetting(clientId, pipelineMetaKey(clientId), next);
+    setPipelineMeta(next);
   };
 
   const handleUploadFiles = async (txId: string, fileList: FileList) => {
@@ -442,14 +505,12 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
         // ("15%" → 0.15): así Indicadores Financieros lo calcula de inmediato contra los EEFF.
         const ind = KNOWN_INDICATORS.find(i => i.key === cov.indicatorKey);
         const rawLimit = String(cov.threshold ?? '').trim();
-        const limitNum = Number(rawLimit.replace(/[%x\s,]/gi, ''));
-        const percentInput = ind?.unit === 'percent' && !rawLimit.includes('%') && Number.isFinite(limitNum) && Math.abs(limitNum) <= 1 ? String(limitNum * 100) : rawLimit;
         await db.createCovenant({
           clientId, transactionId: txId,
           name: cov.name, type: 'financial',
           formula: ind ? knownIndicatorFormula(ind) : (cov.formula || ''),
-          threshold: ind ? (thresholdToStore(percentInput, ind.unit) || cov.threshold) : cov.threshold,
-          operator: cov.operator, description: ind ? `${cov.description || ''}${cov.formula ? ` · Contrato: ${cov.formula}` : ''}`.trim() : cov.description,
+          threshold: ind ? (thresholdToStore(rawLimit, ind.unit) || cov.threshold) : cov.threshold,
+          operator: cov.operator, description: ind ? withCovenantUnit(`${cov.description || ''}${cov.formula ? ` · Contrato: ${cov.formula}` : ''}`.trim(), ind.unit) : cov.description,
           isCustom: false,
         });
       }
@@ -477,6 +538,9 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
   };
 
   const inputClass = 'bg-slate-50 border border-slate-200 text-slate-900 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400 transition-all w-full';
+
+  if (loadingFacilities) return <p role="status" className="p-6 text-sm text-slate-600">Cargando facilities, contrato y monitoreo…</p>;
+  if (facilityLoadError) return <div role="alert" className="p-6 text-sm text-rose-700"><p>{facilityLoadError}</p><button type="button" className="mt-2 font-bold underline" onClick={() => void loadTransactions().catch(() => undefined)}>Reintentar carga</button></div>;
 
   return (
     <div ref={panelRef} className="space-y-6">
@@ -587,6 +651,8 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
         </div>
       )}
 
+      <SharedFacilities clientId={clientId} clients={clientList} />
+
       {transactions.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center">
           <FileSignature className="w-10 h-10 text-slate-300 mx-auto mb-3" />
@@ -602,8 +668,10 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
             const txDispositions = dispositions[tx.id] || [];
             const usage = facilityUsage(tx, txDispositions);
             const txPipelineMeta = pipelineMeta[tx.id] || emptyPipelineMeta();
+            const linkedLine = transactionMonitoringLine(tx, txPipelineMeta, txDispositions);
             const maturity = facilityMaturity(tx, txDispositions);
             const txMonitored = isTransactionMonitored(txPipelineMeta, monitored);
+            const financialSignal = facilityFinancialSignal(tx, covenants, statements, dispositions, pipelineMeta, monitored);
             const monitoringLabel = transactionMonitoringStatus(txPipelineMeta, monitored);
 
             return (
@@ -624,18 +692,26 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                       )}
                       {monitoringLabel && (
                         <span className={`text-xs px-2 py-0.5 rounded-md font-semibold flex-shrink-0 ${
-                          !txMonitored ? 'bg-slate-100 text-slate-600' : txPipelineMeta.monitoringStatus === 'Cumplimiento'
+                          !txMonitored || monitoringLabel === 'Sin estatus' ? 'bg-slate-100 text-slate-600' : txPipelineMeta.monitoringStatus === 'Cumplimiento'
                             ? 'bg-emerald-50 text-emerald-700'
                             : txPipelineMeta.monitoringStatus === 'Incumplimiento técnico'
                               ? 'bg-amber-50 text-amber-700'
                               : 'bg-rose-50 text-rose-700'
-                        }`}>{monitoringLabel}</span>
+                        }`}>{txMonitored ? `Analista: ${monitoringLabel}` : monitoringLabel}</span>
                       )}
+                    </div>
+                    <div className={`mt-1 flex flex-wrap items-center gap-2 text-xs font-semibold ${financialSignal.status === 'incumple' ? 'text-rose-700' : financialSignal.status === 'alerta' ? 'text-amber-700' : financialSignal.status === 'cumple' ? 'text-emerald-700' : 'text-slate-500'}`}>
+                      <span>Evaluación financiera: {financialSignal.status === 'pausado' ? 'Sin monitoreo' : financialSignal.status === 'sin_covenants' ? 'Sin covenants con límite asignados' : financialSignal.status === 'incumple' ? `${financialSignal.breaches} en incumplimiento` : financialSignal.status === 'alerta' ? `${financialSignal.warnings} en alerta` : financialSignal.status === 'sin_dato' ? 'Sin datos suficientes en su vigencia' : financialSignal.status === 'no_aplica' ? 'No aplica en este corte' : 'Cumple los límites'}</span>
+                      {financialSignal.status !== 'pausado' && financialSignal.total > 0 && <span>· {financialSignal.total} covenant{financialSignal.total === 1 ? '' : 's'}{financialSignal.missing ? ` · ${financialSignal.missing} sin dato` : ''}</span>}
+                      {financialSignal.level2 > 0 && <span className="text-rose-700">· {financialSignal.level2} de nivel 2</span>}
+                      {financialSignal.excluded > 0 && <span>· {financialSignal.excluded} no aplican en este corte</span>}
+                      {onOpenIndicators && <button type="button" onClick={e => { e.stopPropagation(); onOpenIndicators(tx.id); }} className="text-indigo-600 hover:underline">Ver indicadores de esta transacción</button>}
+                      <button type="button" onClick={e => { e.stopPropagation(); setExpanded(tx.id); setAforoTarget(prev => ({ id: tx.id, request: prev.request + 1 })); }} className="text-indigo-600 font-bold hover:underline">Configurar aforo</button>
                     </div>
                     <div className="flex items-center gap-4 mt-1 text-xs text-slate-500">
                       <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />Disp. inicial {fmtDate(tx.date)}</span>
                       <span className="flex items-center gap-1"><DollarSign className="w-3 h-3" />Autorizado {fmtAmount(tx.originalAmount, tx.currency)}</span>
-                      {txPipelineMeta.utilizationPct && <span className="font-semibold text-slate-600">Utilización {txPipelineMeta.utilizationPct}%</span>}
+                      <span className="font-semibold text-slate-600">Utilización {linkedLine.pctUtilizacion === null ? 'N/D' : `${(linkedLine.pctUtilizacion * 100).toFixed(2)}%`}</span>
                       {txDispositions.length > 0 && <span className="flex items-center gap-1 text-emerald-600 font-semibold">{usage.openCount} vigente{usage.openCount !== 1 ? 's' : ''}{usage.closedCount ? ` · ${usage.closedCount} pagada${usage.closedCount !== 1 ? 's' : ''}/terminada${usage.closedCount !== 1 ? 's' : ''}` : ''}{txMonitored && maturity.maturedCount ? ` · ${maturity.maturedCount} vencida${maturity.maturedCount !== 1 ? 's' : ''}` : ''}</span>}
                       {maturity.last && <span className={`flex items-center gap-1 font-semibold ${txMonitored && maturity.allMatured ? 'text-rose-600' : 'text-slate-600'}`}><Calendar className="w-3 h-3" />Vence {fmtDate(maturity.last)}{txMonitored && maturity.allMatured ? ' · todo vencido' : ''}</span>}
                       {maturity.allMatured && txMonitored && (
@@ -678,18 +754,24 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                         <p className="text-slate-800 font-semibold mt-0.5">{fmtDate(tx.date)}</p>
                       </div>
                       <div>
-                        <span className="text-slate-500 font-bold uppercase tracking-wide">{usage.revolving ? 'Autorizado / saldo vigente / disponible' : 'Autorizado / dispuesto / disponible'}</span>
-                        <p className={`font-semibold mt-0.5 ${usage.overAuthorized ? 'text-rose-700' : 'text-slate-800'}`}>{fmtAmount(tx.originalAmount, tx.currency)} / {fmtAmount(usage.revolving ? usage.outstanding : usage.disbursedTotal, tx.currency)} / {fmtAmount(usage.available, tx.currency)}</p>
-                        <p className="text-[11px] text-slate-400 mt-0.5">{usage.revolving
-                          ? `Revolvente: lo pagado libera la línea. Dispuesto acumulado ${fmtAmount(usage.disbursedTotal, tx.currency)}.`
-                          : `Simple: cada disposición consume la línea. Saldo vigente ${fmtAmount(usage.outstanding, tx.currency)}.`}{usage.overAuthorized ? ' Excede el autorizado.' : ''}</p>
+                        {txDispositions.length > 0 && linkedLine.saldoActual !== null ? <>
+                          <span className="text-slate-500 font-bold uppercase tracking-wide">{usage.revolving ? 'Autorizado / saldo vigente / disponible' : 'Autorizado / dispuesto / disponible'}</span>
+                          <p className={`font-semibold mt-0.5 ${usage.overAuthorized ? 'text-rose-700' : 'text-slate-800'}`}>{fmtAmount(tx.originalAmount, tx.currency)} / {fmtAmount(usage.revolving ? usage.outstanding : usage.disbursedTotal, tx.currency)} / {fmtAmount(usage.available, tx.currency)}</p>
+                          <p className="text-[11px] text-slate-400 mt-0.5">{usage.revolving
+                            ? `Revolvente: lo pagado libera la línea. Dispuesto acumulado ${fmtAmount(usage.disbursedTotal, tx.currency)}.`
+                            : `Simple: cada disposición consume la línea. Saldo vigente ${fmtAmount(usage.outstanding, tx.currency)}${hasCapitalPayments(txDispositions) ? ` (capital pagado ${fmtAmount(txDispositions.reduce((sum, d) => sum + dispositionPaidPrincipal(d), 0), tx.currency)})` : ''}.`}{usage.overAuthorized ? ' Excede el autorizado.' : ''}</p>
+                        </> : <>
+                          <span className="text-slate-500 font-bold uppercase tracking-wide">Autorizado / saldo actual</span>
+                          <p className="font-semibold mt-0.5 text-slate-800">{fmtAmount(tx.originalAmount, tx.currency)} / {linkedLine.saldoActual === null ? 'N/D' : fmtAmount(linkedLine.saldoActual, tx.currency)}</p>
+                          <p className="text-[11px] text-slate-400 mt-0.5">{txDispositions.length ? 'Completa los montos de las disposiciones para calcular el saldo y disponible.' : 'Sin disposiciones registradas. Se muestra el saldo capturado; si falta, N/D.'}</p>
+                        </>}
                       </div>
                     </div>
 
                     <div className="bg-white border border-slate-200 rounded-xl p-4">
                       <div className="mb-3">
                         <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Pipeline / Monitoring de la facility</p>
-                        <p className="text-xs text-slate-400 mt-0.5">Campos operativos de la transacción, separados del Pipeline Master Org.</p>
+                        <p className="text-xs text-slate-400 mt-0.5">Estos datos también se muestran en las líneas de monitoreo de CRM.</p>
                       </div>
                       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
                         <label>
@@ -698,6 +780,11 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                             {PIPELINE_STAGES.map(stage => <option key={stage} value={stage}>{stage}</option>)}
                           </select>
                         </label>
+                        {txPipelineMeta.pipelineStage === 'Terminado' && <label>
+                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Fecha de cierre de la línea</span>
+                          <input type="date" className={inputClass} value={txPipelineMeta.closedAt || ''} onChange={e => void updatePipelineMeta(tx.id, { closedAt: e.target.value })} />
+                          <span className="text-[10px] text-slate-400">Limita los cortes del historial a su mes de cierre.</span>
+                        </label>}
                         <label>
                           <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Prioridad</span>
                           <select className={inputClass} value={txPipelineMeta.priority} onChange={e => void updatePipelineMeta(tx.id, { priority: e.target.value })}>
@@ -705,21 +792,21 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                           </select>
                         </label>
                         <label>
-                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Utilización (%)</span>
-                          <input type="text" inputMode="decimal" className={inputClass} value={txPipelineMeta.utilizationPct} onChange={e => void updatePipelineMeta(tx.id, { utilizationPct: e.target.value })} placeholder="0.00" />
+                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Utilización (calculada)</span>
+                          <input readOnly className={inputClass} value={linkedLine.pctUtilizacion === null ? '' : `${(linkedLine.pctUtilizacion * 100).toFixed(2)}%`} placeholder="N/D" />
                         </label>
                         <label>
-                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Saldo actual</span>
-                          <input type="text" inputMode="decimal" className={inputClass} value={txPipelineMeta.currentBalance} onChange={e => void updatePipelineMeta(tx.id, { currentBalance: e.target.value })} placeholder="0.00" />
+                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Saldo actual {txDispositions.length ? '(calculado de disposiciones)' : ''}</span>
+                          <input type="text" inputMode="decimal" className={inputClass} readOnly={txDispositions.length > 0} value={txDispositions.length ? linkedLine.saldoActual ?? '' : txPipelineMeta.currentBalance} onChange={e => void updatePipelineMeta(tx.id, { currentBalance: e.target.value })} placeholder="N/D" />
                         </label>
                         <label>
                           <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Concentración portafolio (%)</span>
                           <input type="text" inputMode="decimal" className={inputClass} value={txPipelineMeta.portfolioConcentrationPct} onChange={e => void updatePipelineMeta(tx.id, { portfolioConcentrationPct: e.target.value })} placeholder="0.00" />
                         </label>
                         <label>
-                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Estatus monitoring</span>
+                          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">Estado confirmado por el analista</span>
                           <select disabled={!txMonitored} className={inputClass} value={monitoringLabel} onChange={e => void updatePipelineMeta(tx.id, { monitoringStatus: e.target.value })}>
-                            {(txMonitored ? MONITORING_STATUSES : ['Sin monitoreo']).map(status => <option key={status} value={status}>{status}</option>)}
+                            {(txMonitored ? [...MONITORING_STATUSES, ...(txPipelineMeta.monitoringStatus === 'Default' ? ['Default'] : [])] : ['Sin monitoreo']).map(status => <option key={status} value={status}>{status}</option>)}
                           </select>
                         </label>
                         <label>
@@ -741,13 +828,19 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                       </div>
                     </div>
 
+                    <TransactionHistoryEditor meta={txPipelineMeta} onSave={event => saveHistoryEvent(tx.id, event)} />
+
                     <FacilityTermsEditor
                       clientId={clientId}
                       transactionId={tx.id}
                       terms={facilityTerms[tx.id]}
+                      aforoFocusKey={aforoTarget.id === tx.id ? aforoTarget.request : undefined}
                       onSave={terms => saveFacilityTerms(tx.id, terms)}
                       onCovenantCreated={onCovenantsExtracted}
+                      onOpenIndicators={onOpenIndicators ? () => onOpenIndicators(tx.id) : undefined}
                     />
+
+                    <CoBorrowersEditor ownerClientId={clientId} tx={tx} dispositions={txDispositions} coBorrowers={coBorrowers} clients={clientList} onChange={setCoBorrowers} />
 
                     <div className="bg-white border border-slate-200 rounded-xl p-4">
                       <div className="flex items-center justify-between mb-3">
@@ -768,7 +861,13 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                       ) : (
                         <div className="space-y-2">
                           {txDispositions.map(disposition => (
-                            <div key={disposition.id} className={`grid grid-cols-1 md:grid-cols-[140px_140px_1fr_90px_120px_140px_1fr_auto] gap-2 items-center ${dispositionStatus(disposition) !== 'vigente' ? 'opacity-60' : ''}`}>
+                            <div key={disposition.id} className={`grid grid-cols-1 ${(coBorrowers[tx.id] || []).length ? 'md:grid-cols-[150px_140px_140px_1fr_90px_120px_140px_1fr_auto]' : 'md:grid-cols-[140px_140px_1fr_90px_120px_140px_1fr_auto]'} gap-2 items-center ${dispositionStatus(disposition) !== 'vigente' ? 'opacity-60' : ''}`}>
+                              {(coBorrowers[tx.id] || []).length > 0 && (
+                                <select title="Quién dispuso" value={disposition.borrowerClientId && facilityParticipants(clientId, coBorrowers[tx.id]).includes(disposition.borrowerClientId) ? disposition.borrowerClientId : ''} onChange={e => updateDisposition(tx.id, disposition.id, { borrowerClientId: e.target.value || undefined })} className={`${inputClass} ${disposition.borrowerClientId ? '' : 'border-amber-300'}`}>
+                                  <option value="">¿Quién dispuso? (titular)</option>
+                                  {facilityParticipants(clientId, coBorrowers[tx.id]).map(id => <option key={id} value={id}>{clientNames[id] || (id === clientId ? clientName || 'Titular' : 'Cliente')}{id === clientId ? ' · titular' : ''}</option>)}
+                                </select>
+                              )}
                               <input type="date" title="Fecha de disposición" value={disposition.date} onChange={e => updateDisposition(tx.id, disposition.id, { date: e.target.value })} className={inputClass} />
                               <input type="date" title="Fecha de vencimiento" value={disposition.maturityDate || ''} onChange={e => updateDisposition(tx.id, disposition.id, { maturityDate: e.target.value })} className={`${inputClass} ${dispositionStatus(disposition) === 'vigente' && disposition.maturityDate && disposition.maturityDate < new Date().toISOString().slice(0, 10) ? 'border-rose-300 text-rose-700' : ''}`} />
                               <input type="text" inputMode="decimal" value={disposition.amount} onChange={e => updateDisposition(tx.id, disposition.id, { amount: e.target.value })} placeholder="Monto dispuesto" className={inputClass} />
@@ -783,10 +882,47 @@ const TransactionPanel: React.FC<Props> = ({ clientId, clientName = '', session,
                               <button onClick={() => deleteDisposition(tx.id, disposition.id)} className="text-slate-300 hover:text-rose-500 transition-colors justify-self-end">
                                 <Trash2 className="w-4 h-4" />
                               </button>
+                              {(disposition.payments || []).length > 0 && (
+                                <p className="md:col-span-full text-[11px] text-slate-500 -mt-1">
+                                  Capital pagado {fmtAmount(dispositionPaidPrincipal(disposition), disposition.currency || tx.currency)} · saldo insoluto <b className="text-slate-700">{fmtAmount(dispositionBalance(disposition), disposition.currency || tx.currency)}</b>
+                                </p>
+                              )}
                             </div>
                           ))}
                         </div>
                       )}
+                      {hasCapitalPayments(txDispositions) && (() => {
+                        const amortizations = facilityAmortizations(txDispositions);
+                        const dispLabel = (id: string) => `Disp. ${txDispositions.findIndex(d => d.id === id) + 1}`;
+                        return (
+                          <div className="mt-4 border-t border-slate-100 pt-3">
+                            <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Pagos de capital</p>
+                            <p className="text-xs text-slate-400 mt-0.5 mb-2">Se registran desde el reporte de monitoreo (Cobranza). Restan del saldo de cada disposición y alimentan la cobranza y el atraso del reporte.</p>
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-xs">
+                                <thead>
+                                  <tr className="text-left text-slate-500 uppercase tracking-wider bg-slate-50">
+                                    <th className="px-2 py-1.5">Exigible</th><th className="px-2 py-1.5">Pagado</th><th className="px-2 py-1.5 text-right">Capital</th><th className="px-2 py-1.5">Estatus</th><th className="px-2 py-1.5 text-right">Días de atraso</th><th className="px-2 py-1.5">Disposiciones</th><th className="px-2 py-1.5">Nota</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {amortizations.map(a => (
+                                    <tr key={a.key} className="border-t border-slate-100">
+                                      <td className="px-2 py-1.5">{fmtDate(a.dueDate)}</td>
+                                      <td className="px-2 py-1.5">{a.paidAt ? fmtDate(a.paidAt) : '—'}</td>
+                                      <td className="px-2 py-1.5 text-right font-mono">{fmtAmount(a.amount, tx.currency)}</td>
+                                      <td className={`px-2 py-1.5 font-bold ${a.status === 'a_tiempo' ? 'text-emerald-700' : a.status === 'por_vencer' ? 'text-slate-500' : 'text-rose-700'}`}>{AMORTIZATION_STATUS_LABEL[a.status]}</td>
+                                      <td className="px-2 py-1.5 text-right font-mono">{a.daysLate}</td>
+                                      <td className="px-2 py-1.5 text-slate-500">{a.parts.map(part => `${dispLabel(part.dispositionId)}: ${fmtAmount(part.amount, tx.currency)}`).join(' · ')}</td>
+                                      <td className="px-2 py-1.5 text-slate-500">{a.notes || '—'}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div>

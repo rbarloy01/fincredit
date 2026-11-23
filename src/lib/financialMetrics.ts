@@ -1,14 +1,38 @@
 import type { Covenant_DB, FinancialStatement_DB } from '../db/index';
 import { feedbackValue } from './accountFeedback';
-import { TAPE_MAX_BALANCE_GAP, isTapePointUsable, tapeBalanceGap, tapeIsOffBalanceManaged, tapeDpdCoverage, tapeMetric, tapePointForPeriod } from './tapePortfolioCache';
+import { financialCalculationValue } from './financialCalculation';
+import { reportedEquity } from './reportedEquity';
+import { readClientConcepts } from './clientConcepts';
+import { TAPE_MAX_BALANCE_GAP, TAPE_REF_LABELS, TAPE_REF_PREFIX, isTapePointUsable, tapeBalanceGap, tapeIsOffBalanceManaged, tapeDpdCoverage, tapeMetric, tapePointForPeriod, tapeRefValue } from './tapePortfolioCache';
 import { findConsolidatedMetricValue, metricAliases } from './accountConsolidation';
 import { parseNullableFinancialNumber } from './numberParsing';
+import { resolveCovenantPeriod, meetsCovenantLimit, type CovenantPeriodRule } from './covenantPeriodRules';
 
-export type RatioStatus = 'cumple' | 'alerta' | 'incumple' | 'sin_dato';
+export type RatioStatus = 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado' | 'no_aplica';
 export type CovenantMovement = 'betterment' | 'deterioration' | 'stable' | 'new' | 'insufficient';
 
-export function isPercentCovenant(cov: Covenant_DB) {
+// Unidad declarada en la descripción del covenant ("Unidad de medición: %" / "x" / "$" / "veces" / "porcentaje").
+export function covenantDeclaredUnit(cov: Pick<Covenant_DB, 'description'>): 'percent' | 'times' | 'money' | 'rating' | null {
+  const raw = cov.description?.match(/Unidad de medici[oó]n:\s*([^\n/;]+)/i)?.[1]?.trim().replace(/\.$/, '').toLowerCase();
+  if (!raw) return null;
+  if (/^(porcentaje|%)/.test(raw)) return 'percent';
+  if (/^(veces|x)\b/.test(raw)) return 'times';
+  if (/^(\$|pesos|mxn|monto|importe)/.test(raw)) return 'money';
+  if (/^(rating|calificaci)/.test(raw)) return 'rating';
+  return null;
+}
+
+export function isPercentCovenant(cov: Pick<Covenant_DB, 'name' | 'formula' | 'description'>) {
+  const declaredUnit = covenantDeclaredUnit(cov);
+  if (declaredUnit === 'percent') return true;
+  if (declaredUnit === 'times' || declaredUnit === 'money' || declaredUnit === 'rating') return false;
+  // La fórmula conocida manda sobre palabras ambiguas como «capital» o «cobertura».
+  const numberKeys = ['debt_equity', 'debt_ebitda', 'dscr', 'current_ratio', 'immediate_liquidity', 'debt_coverage_productive_assets'];
+  const percentKeys = ['capitalization', 'adjusted_capitalization', 'leverage', 'roa', 'roe', 'ifnb_net_margin', 'ifnb_financial_margin', 'ifnb_operating_efficiency', 'past_due_portfolio', 'past_due_30_portfolio', 'net_past_due_portfolio', 'past_due_to_equity', 'ifnb_operating_profitability', 'past_due_coverage', 'portfolio_yield', 'funding_cost', 'financial_spread'];
+  if (numberKeys.some(key => standardRatioFormula(key) === cov.formula)) return false;
+  if (percentKeys.some(key => standardRatioFormula(key) === cov.formula)) return true;
   const text = `${cov.name} ${cov.formula} ${cov.description || ''}`.toLowerCase();
+  if (/^icap(?:\s+ajustado)?$/i.test((cov.name || '').trim())) return true;
   return text.includes('%') || text.includes('capital') || text.includes('roa') || text.includes('roe') || text.includes('margen') || text.includes('margin')
     || text.includes('rentabilidad') || text.includes('eficiencia');
 }
@@ -32,6 +56,7 @@ export interface CovenantPeriodPerformance {
   deltaPct: number | null;
   status: RatioStatus;
   previousStatus: RatioStatus | null;
+  breachLevel?: 1 | 2;
   movement: CovenantMovement;
   movementLabel: string;
   threshold: string;
@@ -106,8 +131,32 @@ function asObject<T extends Record<string, any>>(value: unknown): T {
   return {} as T;
 }
 
+// Algunos estados vienen con el tipo escrito ("Balance General", "Estado de Resultados") en lugar de la clave interna:
+// sin normalizar, ninguna cuenta del balance se encontraba (ABONITOS dic-23: sin capital ni cartera vencida).
+const canonicalTypeCache = new WeakMap<object, FinancialStatement_DB['rawLineItems']>();
+export function canonicalStatementType(type: string | undefined): string | undefined {
+  if (!type || type === 'balance_general' || type === 'estado_resultados') return type;
+  const t = type.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (/balance|situacion financiera|posicion financiera/.test(t)) return 'balance_general';
+  if (/resultado/.test(t)) return 'estado_resultados';
+  return type;
+}
 function rawLineItems(stmt: FinancialStatement_DB): FinancialStatement_DB['rawLineItems'] {
-  return asArray<FinancialStatement_DB['rawLineItems'][number]>((stmt as any).rawLineItems);
+  const items = asArray<FinancialStatement_DB['rawLineItems'][number]>((stmt as any).rawLineItems);
+  if (items.every(i => !i.statementType || i.statementType === 'balance_general' || i.statementType === 'estado_resultados')) return items;
+  const cached = canonicalTypeCache.get(items);
+  if (cached) return cached;
+  const fixed = items.map(i => ({ ...i, statementType: canonicalStatementType(i.statementType) as typeof i.statementType }));
+  canonicalTypeCache.set(items, fixed);
+  return fixed;
+}
+
+// Activo total − pasivo total, solo con renglones de total explícitos del balance (nunca la deuda como pasivo).
+function balanceIdentityEquity(stmt: FinancialStatement_DB): number | null {
+  const assets = findRaw(stmt, ['total activo', 'activos totales', 'suma del activo', 'activo total'], ['balance_general'], PARTIAL_TOTAL_RE);
+  // "Total pasivo y capital" es el total del balance, no el pasivo (CRESER abr-25 daba capital = 0).
+  const liabilities = findRaw(stmt, ['total de pasivo', 'total pasivo', 'suma del pasivo', 'pasivo total'], ['balance_general'], new RegExp(`${PARTIAL_TOTAL_RE.source}|capital|patrimonio`));
+  return assets !== null && liabilities !== null && assets > 0 && liabilities > 0 && Math.abs(assets - liabilities) > 0.5 ? assets - liabilities : null;
 }
 
 export const metricLabels: Record<string, string> = {
@@ -138,6 +187,7 @@ export const metricLabels: Record<string, string> = {
   pastDue30Portfolio: 'Cartera con atraso 30+ (loan tape)',
   loanLossReserves: 'Estimación preventiva',
   productiveAssets: 'Activos productivos',
+  ...TAPE_REF_LABELS,
 };
 
 interface LocalConcept {
@@ -148,10 +198,24 @@ interface LocalConcept {
 
 function localConcepts(clientId: string): LocalConcept[] {
   try {
-    return JSON.parse(localStorage.getItem(`finmonitor_defined_concepts_${clientId}`) || '[]');
+    return readClientConcepts(clientId, localStorage);
   } catch {
     return [];
   }
+}
+
+const resolvingConcepts = new WeakMap<FinancialStatement_DB, Set<string>>();
+export function evaluateDefinedConcept(concept: LocalConcept | undefined, stmt: FinancialStatement_DB): number | null {
+  if (!concept) return null;
+  let active = resolvingConcepts.get(stmt);
+  if (!active) { active = new Set(); resolvingConcepts.set(stmt, active); }
+  if (active.has(concept.id)) return null;
+  active.add(concept.id);
+  try {
+    // Una definición del analista requiere sus insumos; un dato ausente no se sustituye por cero.
+    if (concept.tokens.some(token => token.startsWith('ref:') && getMetric(stmt, token.slice(4)) === null)) return null;
+    return evaluateFormula(`expr:${JSON.stringify(concept.tokens)}`, stmt);
+  } finally { active.delete(concept.id); }
 }
 
 export function rawAccountKey(item: FinancialStatement_DB['rawLineItems'][number]): string {
@@ -467,9 +531,20 @@ function tapeReconcilesWithStatement(stmt: FinancialStatement_DB): boolean {
 }
 
 export function getMetric(stmt: FinancialStatement_DB, key: string): number | null {
+  return financialCalculationValue(stmt, key, () => getMetricUncached(stmt, key));
+}
+
+function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | null {
+  // Referencias de loan tape: solo el tape del mismo corte, sin respaldo del estado financiero ni correcciones de cuentas.
+  if (key.startsWith(TAPE_REF_PREFIX)) return tapeRefValue(stmt.clientId, stmt.periodDate, key);
   // Corrección del analista para este cliente ("el capital contable es la cuenta X"): manda sobre todo lo automático.
   const corrected = feedbackValue(stmt.clientId, rawLineItems(stmt), key);
   if (corrected !== null) return ABSOLUTE_KEYS.has(key) ? Math.abs(corrected) : corrected;
+  if (key === 'adjustedFinancialMargin') {
+    // Solo el concepto exacto y único definido por este cliente sustituye la detección de cuentas.
+    const definitions = localConcepts(stmt.clientId).filter(c => norm(c.name) === norm('Margen financiero ajustado'));
+    if (definitions.length) return definitions.length === 1 ? evaluateDefinedConcept(definitions[0], stmt) : null;
+  }
   // Cartera vencida y cartera administrada salen del loan tape del mismo corte cuando existe (regla del usuario).
   const fromTape = tapeMetric(stmt.clientId, stmt.periodDate, key);
   if (fromTape !== null && tapeReconcilesWithStatement(stmt)) return fromTape;
@@ -477,8 +552,8 @@ export function getMetric(stmt: FinancialStatement_DB, key: string): number | nu
   const raw = (names: string[], types?: string[]) => findRaw(stmt, names, types);
   switch (key) {
     case 'revenue': return firstValue(nz(m.revenue), findConsolidatedMetricValue(stmt, 'revenue'), raw(['ingresos', 'ventas', ...metricAliases('revenue')], ['estado_resultados']));
-    case 'interestIncome': return firstValue(findConsolidatedMetricValue(stmt, 'interestIncome'), raw(['ingresos por intereses', 'intereses cobrados', 'ingreso por interes', ...metricAliases('interestIncome')], ['estado_resultados']));
-    case 'feeIncome': return firstValue(findConsolidatedMetricValue(stmt, 'feeIncome'), raw(['ingresos por comisiones', 'comisiones cobradas', 'ingreso por comision', ...metricAliases('feeIncome')], ['estado_resultados']));
+    case 'interestIncome': return firstValue(findConsolidatedMetricValue(stmt, 'interestIncome'), findRawRequiringSubstring(stmt, ['ingresos por intereses', 'intereses cobrados', 'ingreso por interes', ...metricAliases('interestIncome')], ['estado_resultados']));
+    case 'feeIncome': return firstValue(findConsolidatedMetricValue(stmt, 'feeIncome'), findRawRequiringSubstring(stmt, ['ingresos por comisiones', 'comisiones cobradas', 'ingreso por comision', ...metricAliases('feeIncome')], ['estado_resultados']));
     // Arrendadoras: el ingreso principal es la renta, no los intereses; sin sumarla, los márgenes salen en cientos de %.
     case 'coreBusinessIncome': return firstValue(findConsolidatedMetricValue(stmt, 'coreBusinessIncome'), addValues(getMetric(stmt, 'interestIncome'), getMetric(stmt, 'feeIncome'), findRawRequiringSubstring(stmt, ['ingresos por renta', 'ingresos por arrendamiento'], ['estado_resultados'])), getMetric(stmt, 'revenue'));
     // Even the full alias "margen financiero ajustado" fuzzy-matches a plain
@@ -487,7 +562,7 @@ export function getMetric(stmt: FinancialStatement_DB, key: string): number | nu
     // threshold) — silently substituting the unadjusted margin for the
     // risk-adjusted one. This metric has no legitimate unadjusted fallback
     // (unlike adjustedOperatingIncome below), so require "ajustad" literally.
-    case 'adjustedFinancialMargin': return firstValue(findRawRequiringSubstring(stmt, ['ajustad', ...metricAliases('adjustedFinancialMargin')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedFinancialMargin'));
+    case 'adjustedFinancialMargin': return firstValue(findRawRequiringSubstring(stmt, ['margen financiero ajustado', ...metricAliases('adjustedFinancialMargin')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedFinancialMargin'));
     case 'adjustedOperatingIncome': return firstValue(raw(['utilidad o perdida de operacion', 'utilidad o pérdida de operación', 'utilidad de operacion', 'utilidad operativa ajustada', 'utilidad operacion ajustada', 'utilidad de operacion ajustada', 'resultado de operacion', ...metricAliases('adjustedOperatingIncome')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedOperatingIncome'));
     case 'adminSellingOperatingExpenses': return absoluteValue(firstValue(raw(['gastos de operacion total', 'gastos de operación total', 'gastos de operacion (total)', 'gastos de administracion venta y operacion', 'gastos adm venta opn', 'gastos administrativos', 'gastos de operacion', ...metricAliases('adminSellingOperatingExpenses')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adminSellingOperatingExpenses'),
       // "Gastos generales" solo si no hay otra cuenta de gasto operativo: en unos estados es el total (Pro Mujer, Besta) y en otros una parte (Fondo Monei).
@@ -501,8 +576,8 @@ export function getMetric(stmt: FinancialStatement_DB, key: string): number | nu
     }
     case 'netIncome': return firstValue(nz(m.netIncome), findConsolidatedMetricValue(stmt, 'netIncome'), raw(['utilidad neta', 'resultado neto', 'utilidad o perdida', 'utilidad (o perdida)', 'perdida del ejercicio', ...metricAliases('netIncome')], ['estado_resultados']));
     // Literal: el match aproximado confundía "activo a corto plazo" con "total activo" (razón corriente = 15x en arrendadoras sin clasificación).
-    case 'currentAssets': return firstValue(nz(m.currentAssets), findConsolidatedMetricValue(stmt, 'currentAssets'), findRawRequiringSubstring(stmt, ['activo circulante', 'activo corriente', 'total activo a corto plazo', 'activo a corto plazo', 'activo corto plazo'], ['balance_general']), raw(metricAliases('currentAssets'), ['balance_general']));
-    case 'currentLiabilities': return firstValue(nz(m.currentLiabilities), findConsolidatedMetricValue(stmt, 'currentLiabilities'), raw(['pasivo circulante', 'pasivo corriente', 'total pasivo a corto plazo', 'pasivo a corto plazo', ...metricAliases('currentLiabilities')], ['balance_general']));
+    case 'currentAssets': return firstValue(findConsolidatedMetricValue(stmt, 'currentAssets'), findRawRequiringSubstring(stmt, ['activo circulante', 'activo corriente', 'total activo a corto plazo', 'activo a corto plazo', 'activo corto plazo', ...metricAliases('currentAssets')], ['balance_general']), rawLineItems(stmt).length ? null : nz(m.currentAssets));
+    case 'currentLiabilities': return firstValue(findConsolidatedMetricValue(stmt, 'currentLiabilities'), findRawRequiringSubstring(stmt, ['pasivo circulante', 'pasivo corriente', 'total pasivo a corto plazo', 'pasivo a corto plazo', ...metricAliases('currentLiabilities')], ['balance_general']), rawLineItems(stmt).length ? null : nz(m.currentLiabilities));
     case 'totalDebt': {
       const st = getMetric(stmt, 'banksFundsShortTerm'), lt = getMetric(stmt, 'banksFundsLongTerm');
       // Si corto y largo plazo emparejan el MISMO renglón (un solo "Préstamos bancarios" sin plazo), se cuenta una vez.
@@ -524,17 +599,21 @@ export function getMetric(stmt: FinancialStatement_DB, key: string): number | nu
     case 'banksFundsShortTerm': return firstValue(findRaw(stmt, ['prestamos total corto plazo', 'préstamos total corto plazo', 'prestamos (total corto plazo)', 'prestamos corto plazo', 'préstamos corto plazo', 'bancos y fondos corto plazo', 'bancos y fondos cp', 'fondeo corto plazo', 'prestamos bancarios y de otros organismos de corto plazo', 'prestamos interbancarios y de otros organismos de corto plazo', ...metricAliases('banksFundsShortTerm')], ['balance_general'], ST_EXCLUDE_RE), findConsolidatedMetricValue(stmt, 'banksFundsShortTerm'));
     case 'banksFundsLongTerm': return firstValue(findRaw(stmt, ['prestamos total largo plazo', 'préstamos total largo plazo', 'prestamos (total largo plazo)', 'prestamos largo plazo', 'préstamos largo plazo', 'bancos y fondos largo plazo', 'bancos y fondos lp', 'fondeo largo plazo', 'prestamos bancarios y de otros organismos de largo plazo', 'prestamos interbancarios y de otros organismos de largo plazo', ...metricAliases('banksFundsLongTerm')], ['balance_general'], LT_EXCLUDE_RE), findConsolidatedMetricValue(stmt, 'banksFundsLongTerm'));
     case 'totalLiabilities': return firstValue(findRaw(stmt, ['total de pasivo', 'total, de pasivo', 'total pasivo', 'suma del pasivo', 'pasivo total', ...metricAliases('totalLiabilities')], ['balance_general'], PARTIAL_TOTAL_RE), findConsolidatedMetricValue(stmt, 'totalLiabilities'), getMetric(stmt, 'totalDebt'));
-    // Activos totales / capital contable en exactamente 0 = extracción fallida (Red Girasol abr-26), no un dato: se usa el renglón del balance.
+    // Un resumen con activo cero no sustituye el renglón del balance.
     case 'totalAssets': return firstValue(nz(m.totalAssets), findRaw(stmt, ['total activo', 'activos totales', 'suma del activo', ...metricAliases('totalAssets')], ['balance_general'], PARTIAL_TOTAL_RE), findConsolidatedMetricValue(stmt, 'totalAssets'));
     // "Total de Pasivo + Capital" NO es capital contable (tiene las palabras "total" y "capital"): ICAP salía 100% (Kredi jul-23).
     case 'equity': {
+      const reported = reportedEquity(stmt);
+      if (reported !== undefined) return reported;
       // Un "capital" igual al renglón combinado "pasivo + capital" (o "liabilities and capital") es el total del balance,
       // venga del mapeo, de las reglas de consolidación o del texto: se descarta.
       const combined = rawLineItems(stmt)
         .filter(i => /(pasivo|liabilit)/i.test(i.name) && /(capital|equity|patrimonio)/i.test(i.name) && typeof i.value === 'number')
         .map(i => i.value as number);
       const valid = (v: number | null | undefined) => (v === null || v === undefined || combined.some(c => Math.abs(c - v) < 0.5) ? null : v);
-      return firstValue(valid(nz(m.equity)), valid(findConsolidatedMetricValue(stmt, 'equity')), valid(findRaw(stmt, ['capital contable', 'patrimonio', 'suma del capital', 'total capital', ...metricAliases('equity')], ['balance_general'], /pasivo|liabilit/)));
+      return firstValue(valid(findConsolidatedMetricValue(stmt, 'equity')), valid(findRaw(stmt, ['capital contable', 'patrimonio', 'suma del capital', 'total capital', ...metricAliases('equity')], ['balance_general'], /pasivo|liabilit/)), rawLineItems(stmt).length === 0 ? valid(nz(m.equity)) : null,
+        // Sin renglón de capital: identidad del balance con los totales explícitos (activo total − pasivo total).
+        balanceIdentityEquity(stmt));
     }
     case 'cash': return firstValue(findConsolidatedMetricValue(stmt, 'cash'), raw(['efectivo', 'bancos', 'equivalentes de efectivo', ...metricAliases('cash')], ['balance_general']));
     case 'availableInvestments': return firstValue(raw(['inversiones temporales', 'inversiones disponibles', 'inversiones en valores', 'inversiones no comprometidas', ...metricAliases('availableInvestments')], ['balance_general']), findConsolidatedMetricValue(stmt, 'availableInvestments'));
@@ -550,7 +629,7 @@ export function getMetric(stmt: FinancialStatement_DB, key: string): number | nu
     default: {
       if (key.startsWith('concept:')) {
         const concept = localConcepts(stmt.clientId).find(c => c.id === key.slice('concept:'.length));
-        return concept ? evaluateFormula(`expr:${JSON.stringify(concept.tokens)}`, stmt) : null;
+        return concept ? evaluateDefinedConcept(concept, stmt) : null;
       }
       if (key.startsWith('account:')) {
         const accountKey = key.slice('account:'.length);
@@ -567,9 +646,19 @@ function div(a: number | null, b: number | null): number | null {
   return a / b;
 }
 
-// Covenant formulas intentionally treat missing references as 0; division by 0 still returns null via div().
-function metricValueOrZero(stmt: FinancialStatement_DB, key: string): number {
-  return getMetric(stmt, key) ?? 0;
+// Sin datos de cartera no se puede afirmar una cartera sana. El cero reportado sí es válido.
+const REQUIRED_PORTFOLIO_REFS = new Set(['loanPortfolio', 'netPortfolio', 'managedPortfolio', 'pastDuePortfolio', 'pastDue30Portfolio']);
+export function hasMissingPortfolioFormulaInputs(formula: string, stmt: FinancialStatement_DB): boolean {
+  let refs: string[] = [];
+  if (formula.startsWith('ratio:')) refs = formula.slice(6).split('/');
+  if (formula.startsWith('expr:')) {
+    try { refs = (JSON.parse(formula.slice(5)) as string[]).filter(token => typeof token === 'string' && token.startsWith('ref:')).map(token => token.slice(4)); } catch { return false; }
+  }
+  return refs.some(key => REQUIRED_PORTFOLIO_REFS.has(key) && getMetric(stmt, key) === null);
+}
+function formulaMetricValue(stmt: FinancialStatement_DB, key: string): number | null {
+  // Todos los insumos de una fórmula son necesarios; un dato faltante nunca equivale a cero.
+  return getMetric(stmt, key);
 }
 
 // ── Anualización de ratios de resultados ─────────────────────────────────────
@@ -708,17 +797,37 @@ export function suggestedCovenants(statements: FinancialStatement_DB[]) {
     .map(r => ({
       name: r.label,
       formula: standardRatioFormula(r.key),
-      description: `Sugerido por cuentas detectadas: ${r.formula}. Valor actual ${r.value?.toLocaleString('es-MX', { maximumFractionDigits: 4 })}.`,
+      description: `Sugerido por cuentas detectadas: ${r.formula}.`,
       currentValue: r.value,
     }));
 }
 
-export function evaluateFormula(formula: string, stmt: FinancialStatement_DB): number | null {
+// ── Flujo del mes ────────────────────────────────────────────────────────────
+// Una referencia `month:<clave>` toma el flujo de UN mes: acumulado del corte menos el acumulado del mes anterior del
+// mismo año (enero = su propio acumulado). Si la serie ya es mensual se usa tal cual. Sin el mes anterior no se
+// prorratea ni se inventa: queda sin dato.
+export const MONTH_FLOW_PREFIX = 'month:';
+export function monthlyFlowValue(stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[], key: string): number | null {
+  const current = getMetric(stmt, key);
+  if (current === null) return null;
+  const year = parseInt(String(stmt.periodDate || '').slice(0, 4), 10);
+  const month = parseInt(String(stmt.periodDate || '').slice(5, 7), 10);
+  if (!year || !month) return null;
+  if (month === 1) return current;
+  if (incomeSpan(stmt, siblings).months === 1) return current;
+  const prevKey = `${year}-${String(month - 1).padStart(2, '0')}`;
+  const previous = siblings.find(s => s.id !== stmt.id && String(s.periodDate || '').slice(0, 7) === prevKey);
+  if (!previous) return null;
+  const prior = getMetric(previous, key);
+  return prior === null ? null : current - prior;
+}
+
+export function evaluateFormula(formula: string, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): number | null {
   const f = formula.trim();
   if (f.startsWith('expr:')) {
     try {
       const tokens = JSON.parse(f.slice('expr:'.length)) as string[];
-      return evaluateExpressionTokens(tokens, stmt);
+      return evaluateExpressionTokens(tokens, stmt, siblings);
     } catch {
       return null;
     }
@@ -726,9 +835,23 @@ export function evaluateFormula(formula: string, stmt: FinancialStatement_DB): n
   if (f.startsWith('ratio:')) {
     const body = f.slice('ratio:'.length);
     const [num, den] = body.split('/');
-    return div(metricValueOrZero(stmt, num), metricValueOrZero(stmt, den));
+    return div(formulaMetricValue(stmt, num), formulaMetricValue(stmt, den));
   }
   const low = f.toLowerCase();
+  // Covenants de contrato sin fórmula (se evalúan por nombre). Van antes de la regla genérica de "capital", que
+  // convertía "Pérdidas de Capital Contable" en apalancamiento.
+  const plain = low.normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const std = (key: string) => standardRatios(stmt).find(r => r.key === key)?.value ?? null;
+  if (/perdida/.test(plain) && /capital/.test(plain)) {
+    // Pérdida neta del ejercicio (acumulada al corte) ÷ capital contable; con utilidad, 0%.
+    const netIncome = getMetric(stmt, 'netIncome'), equity = getMetric(stmt, 'equity');
+    if (netIncome === null || equity === null || equity <= 0) return null;
+    return Math.max(0, -netIncome) / equity;
+  }
+  // Monto de utilidad neta del corte (como viene en el estado de resultados) contra un mínimo en pesos.
+  if (/^(utilidad|resultado) neto?a?\b/.test(plain.trim()) && !/\/|capital|activo|ingreso|margen|cartera/.test(plain)) return getMetric(stmt, 'netIncome');
+  if (/estimacion/.test(plain) || (/cobertura/.test(plain) && /vencid/.test(plain))) return std('past_due_coverage');
+  if (/vencid|morosidad|\bimor\b/.test(plain)) return std(/neta/.test(plain) ? 'net_past_due_portfolio' : /capital/.test(plain) ? 'past_due_to_equity' : 'past_due_portfolio');
   if (low.includes('deuda') && low.includes('ebitda')) return standardRatios(stmt).find(r => r.key === 'debt_ebitda')?.value ?? null;
   if (low.includes('dscr') || (low.includes('ebitda') && low.includes('interes'))) return standardRatios(stmt).find(r => r.key === 'dscr')?.value ?? null;
   if (low.includes('corriente') || low.includes('liquidez')) return standardRatios(stmt).find(r => r.key === 'current_ratio')?.value ?? null;
@@ -739,8 +862,9 @@ export function evaluateFormula(formula: string, stmt: FinancialStatement_DB): n
   return null;
 }
 
-function tokenValue(token: string, stmt: FinancialStatement_DB): number | null {
-  if (token.startsWith('ref:')) return metricValueOrZero(stmt, token.slice(4));
+function tokenValue(token: string, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): number | null {
+  if (token.startsWith(`ref:${MONTH_FLOW_PREFIX}`)) return monthlyFlowValue(stmt, siblings, token.slice(4 + MONTH_FLOW_PREFIX.length));
+  if (token.startsWith('ref:')) return formulaMetricValue(stmt, token.slice(4));
   if (token.startsWith('num:')) {
     const n = Number(token.slice(4));
     return Number.isFinite(n) ? n : null;
@@ -748,7 +872,7 @@ function tokenValue(token: string, stmt: FinancialStatement_DB): number | null {
   return null;
 }
 
-function evaluateExpressionTokens(tokens: string[], stmt: FinancialStatement_DB): number | null {
+function evaluateExpressionTokens(tokens: string[], stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): number | null {
   const values: number[] = [];
   const ops: string[] = [];
   const precedence: Record<string, number> = { '+': 1, '-': 1, '*': 2, '/': 2, '^': 3 };
@@ -794,7 +918,7 @@ function evaluateExpressionTokens(tokens: string[], stmt: FinancialStatement_DB)
       ops.push(token);
       continue;
     }
-    const value = tokenValue(token, stmt);
+    const value = tokenValue(token, stmt, siblings);
     if (value === null) return null;
     values.push(value);
   }
@@ -806,7 +930,9 @@ function evaluateExpressionTokens(tokens: string[], stmt: FinancialStatement_DB)
 }
 
 export function formulaLabel(formula: string, labels: Record<string, string> = {}): string {
-  const readableRef = (key: string) => labels[key] || metricLabels[key] || key;
+  if (formula === 'aforo:facility') return 'Colateral elegible ÷ deuda de la facility';
+  const plainRef = (key: string) => labels[key] || metricLabels[key] || key;
+  const readableRef = (key: string) => key.startsWith(MONTH_FLOW_PREFIX) ? `${plainRef(key.slice(MONTH_FLOW_PREFIX.length))} (del mes)` : plainRef(key);
   if (formula.startsWith('ratio:')) {
     const [num, den] = formula.slice('ratio:'.length).split('/');
     return num && den ? `${readableRef(num)} / ${readableRef(den)}` : formula;
@@ -824,15 +950,13 @@ export function formulaLabel(formula: string, labels: Record<string, string> = {
   }
 }
 
-// Percent-scale covenants (ICAP, márgenes, ROA/ROE, etc.) compute their value as
-// a 0-1 fraction but display it ×100 with a "%" suffix, so an analyst typing a
-// threshold like "15" naturally means "15%" (0.15), not the literal number 15.
-// Only rescale when the threshold wasn't already entered as a small fraction
-// (e.g. "0.15"), matching the >3 cutoff the UI uses to decide value display.
+// Las capturas nuevas declaran su unidad y guardan el porcentaje como fracción.
+// El símbolo % es explícito; la conversión por magnitud solo conserva compatibilidad con capturas antiguas.
 export function resolveCovenantThreshold(cov: Covenant_DB): number | null {
   const parsedThreshold = parseNullableFinancialNumber(cov.threshold);
   if (parsedThreshold === null) return null;
-  const impliedPercentThreshold = isPercentCovenant(cov) && Math.abs(parsedThreshold) > 3;
+  const declaredUnit = /Unidad de medición: (porcentaje|veces)/i.test(cov.description || '');
+  const impliedPercentThreshold = !declaredUnit && isPercentCovenant(cov) && Math.abs(parsedThreshold) > 3;
   return /%/.test(cov.threshold) || impliedPercentThreshold ? parsedThreshold / 100 : parsedThreshold;
 }
 
@@ -845,15 +969,30 @@ export function annualizedStandardKey(formula: string): string | null {
 
 // Rule: an indicator WITH a contractual limit is measured literally (the contract defines how it is tested); an indicator
 // WITHOUT a limit is pure monitoring and is compared on an annualized basis so periods of different length are comparable.
-export function evaluateCovenantForStatement(cov: Covenant_DB, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): { value: number | null; status: RatioStatus; formula: string; annualized?: boolean } {
-  const formula = cov.formulaByPeriod?.[stmt.period] || cov.formula || cov.name;
+export interface CovenantEvaluation { value: number | null; status: RatioStatus; formula: string; annualized?: boolean; breachLevel?: 1 | 2; rule?: CovenantPeriodRule }
+
+export function evaluateCovenantForStatement(cov: Covenant_DB, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): CovenantEvaluation {
+  const resolved = resolveCovenantPeriod(cov, stmt.periodDate, stmt.period);
+  const effective = resolved.covenant;
+  if (!resolved.applicable) return { value: null, status: cov.monitoringPaused ? 'pausado' : 'no_aplica', formula: effective.formula, rule: resolved.rule };
+  const result = evaluateCovenantBase(effective, stmt, siblings);
+  if (result.status === 'incumple') {
+    const second = resolved.rule?.level2 ? resolveCovenantThreshold({ ...effective, threshold: resolved.rule.level2 }) : null;
+    if (second !== null) result.breachLevel = result.value !== null && !meetsCovenantLimit(result.value, effective.operator, second) ? 2 : 1;
+  }
+  return { ...result, rule: resolved.rule };
+}
+
+function evaluateCovenantBase(cov: Covenant_DB, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[]): CovenantEvaluation {
+  const formula = cov.formula;
   const hasLimit = cov.operator !== 'none' && resolveCovenantThreshold(cov) !== null;
   const standardKey = hasLimit ? null : annualizedStandardKey(formula);
   if (standardKey) {
     const annual = standardRatios(stmt, siblings).find(r => r.key === standardKey)?.value ?? null;
-    return { value: annual, status: 'cumple', formula, annualized: true };
+    return { value: annual, status: cov.monitoringPaused ? 'pausado' : annual === null ? 'sin_dato' : 'cumple', formula, annualized: true };
   }
-  const value = evaluateFormula(formula, stmt);
+  const value = evaluateFormula(formula, stmt, siblings);
+  if (cov.monitoringPaused) return { value, status: 'pausado', formula };
   // Sin valor no hay cumplimiento que afirmar: antes salía "cumple" y escondía el incumplimiento del corte previo.
   if (value === null) return { value, status: 'sin_dato', formula };
   if (cov.operator === 'none') return { value, status: 'cumple', formula };
@@ -873,14 +1012,18 @@ export function evaluateCovenantForStatement(cov: Covenant_DB, stmt: FinancialSt
   return { value, status: Math.abs((value - threshold) / threshold) < 0.15 ? 'alerta' : 'cumple', formula };
 }
 
-export function evaluateCovenantAuto(cov: Covenant_DB, statements: FinancialStatement_DB[]): { value: number | null; status: RatioStatus; mode: 'auto' | 'manual' } {
+export function evaluateCovenantAuto(cov: Covenant_DB, statements: FinancialStatement_DB[]): { value: number | null; status: RatioStatus; mode: 'auto' | 'manual'; breachLevel?: 1 | 2; rule?: CovenantPeriodRule } {
   const latest = [...statements].sort((a, b) => a.periodDate.localeCompare(b.periodDate)).at(-1);
-  if (!latest || cov.type !== 'financial') return { value: null, status: 'cumple', mode: cov.complianceStatus ? 'manual' : 'auto' };
+  if (cov.monitoringPaused) {
+    return { value: latest && cov.type === 'financial' && !cov.complianceStatus?.startsWith('manual:') ? evaluateCovenantForStatement(cov, latest, statements).value : null, status: 'pausado', mode: cov.complianceStatus ? 'manual' : 'auto' };
+  }
+  if (!latest || cov.type !== 'financial') return { value: null, status: cov.type === 'financial' ? 'sin_dato' : 'cumple', mode: cov.complianceStatus ? 'manual' : 'auto' };
+  if (resolveCovenantPeriod(cov, latest.periodDate, latest.period).applicable === false) return { ...evaluateCovenantForStatement(cov, latest, statements), mode: 'auto' };
   if (cov.complianceStatus?.startsWith('manual:')) {
     return { value: null, status: cov.complianceStatus.replace('manual:', '') as RatioStatus, mode: 'manual' };
   }
   const result = evaluateCovenantForStatement(cov, latest, statements);
-  return { value: result.value, status: result.status, mode: 'auto' };
+  return { value: result.value, status: result.status, mode: 'auto', ...(result.rule ? { rule: result.rule, breachLevel: result.breachLevel } : {}) };
 }
 
 // Which way is "better" for a covenant. With a real threshold the contract operator decides (gte/gt = higher is
@@ -921,12 +1064,16 @@ function movementFor(
   previousValue: number | null,
   status: RatioStatus,
   previousStatus: RatioStatus | null,
+  breachLevel?: 1 | 2,
+  previousBreachLevel?: 1 | 2,
 ): CovenantMovement {
   if (value === null) return 'insufficient';
   if (previousValue === null) return 'new';
-  const rank: Record<RatioStatus, number> = { cumple: 0, sin_dato: 0, alerta: 1, incumple: 2 };
-  if (previousStatus && rank[status] > rank[previousStatus]) return 'deterioration';
-  if (previousStatus && rank[status] < rank[previousStatus]) return 'betterment';
+  const rank: Record<RatioStatus, number> = { cumple: 0, sin_dato: 0, pausado: 0, no_aplica: 0, alerta: 1, incumple: 2 };
+  const currentRank = rank[status] + (status === 'incumple' && breachLevel === 2 ? 1 : 0);
+  const previousRank = previousStatus ? rank[previousStatus] + (previousStatus === 'incumple' && previousBreachLevel === 2 ? 1 : 0) : null;
+  if (previousRank !== null && currentRank > previousRank) return 'deterioration';
+  if (previousRank !== null && currentRank < previousRank) return 'betterment';
   const delta = value - previousValue;
   if (Math.abs(delta) < 0.000001) return 'stable';
   const direction = covenantDirection(cov);
@@ -948,30 +1095,37 @@ export function covenantPerformanceHistory(cov: Covenant_DB, statements: Financi
   const ordered = [...statements].sort((a, b) => a.periodDate.localeCompare(b.periodDate));
   let previousValue: number | null = null;
   let previousStatus: RatioStatus | null = null;
+  let previousFormula: string | null = null;
+  let previousBreachLevel: 1 | 2 | undefined;
   return ordered.map(stmt => {
     const result = evaluateCovenantForStatement(cov, stmt, ordered);
-    const delta = result.value !== null && previousValue !== null ? result.value - previousValue : null;
+    const changedFormula = previousFormula !== null && previousFormula !== result.formula;
+    const comparable = changedFormula ? null : previousValue;
+    const delta = result.value !== null && comparable !== null ? result.value - comparable : null;
     const deltaPct = delta !== null && previousValue !== null && previousValue !== 0 ? delta / Math.abs(previousValue) : null;
-    const movement = movementFor(cov, result.value, previousValue, result.status, previousStatus);
+    const effective = resolveCovenantPeriod(cov, stmt.periodDate, stmt.period).covenant;
+    const movement = movementFor(effective, result.value, comparable, result.status, changedFormula ? null : previousStatus, result.breachLevel, previousBreachLevel);
     const row: CovenantPeriodPerformance = {
       covenantId: cov.id,
       covenantName: cov.name,
       period: stmt.period,
       periodDate: stmt.periodDate,
       value: result.value,
-      previousValue,
+      previousValue: comparable,
       delta,
       deltaPct,
       status: result.status,
       previousStatus,
       movement,
-      movementLabel: movementLabel(movement),
-      threshold: cov.threshold,
-      operator: cov.operator,
+      movementLabel: result.status === 'no_aplica' ? 'No aplica' : changedFormula && result.value !== null ? 'Cambio de cálculo' : movementLabel(movement),
+      threshold: effective.threshold,
+      operator: effective.operator,
+      breachLevel: result.breachLevel,
       formula: result.formula,
     };
-    if (result.value !== null) previousValue = result.value;
-    previousStatus = result.status;
+    if (result.value !== null) { previousValue = result.value; previousFormula = result.formula; }
+    // El estado comparativo corresponde al mismo corte válido que previousValue.
+    if (result.value !== null && result.status !== 'no_aplica') { previousStatus = result.status; previousBreachLevel = result.breachLevel; }
     return row;
   });
 }
@@ -988,8 +1142,7 @@ export function latestCovenantPerformance(covenants: Covenant_DB[], statements: 
 export function isSelectedContractCovenant(cov: Covenant_DB, contractCovenantKeys: string[]): boolean {
   return contractCovenantKeys.some(key =>
     key === cov.id ||
-    key === `formula:${cov.formula}` ||
-    key === `name:${contractNameKey(cov.name)}`,
+    (!cov.transactionId && (key === `formula:${cov.formula}` || key === `name:${contractNameKey(cov.name)}`)),
   );
 }
 
@@ -999,7 +1152,7 @@ export function prioritizedLatestCovenantPerformance(
   contractCovenantKeys: string[] = [],
 ): PrioritizedCovenantPerformance[] {
   const covenantsById = new Map(covenants.map(cov => [cov.id, cov]));
-  const statusRank: Record<RatioStatus, number> = { incumple: 0, alerta: 1, cumple: 2, sin_dato: 3 };
+  const statusRank: Record<RatioStatus, number> = { incumple: 0, alerta: 1, cumple: 2, sin_dato: 3, pausado: 4, no_aplica: 5 };
   const movementRank: Record<CovenantMovement, number> = { deterioration: 0, betterment: 1, stable: 2, new: 3, insufficient: 4 };
   return latestCovenantPerformance(covenants, statements)
     .map(row => {
@@ -1015,7 +1168,7 @@ export function prioritizedLatestCovenantPerformance(
 }
 
 function compactPerformance(row: CovenantPeriodPerformance): string {
-  const current = (row.value ?? 0).toLocaleString('es-MX', { maximumFractionDigits: 2 });
+  const current = row.value === null ? 'N/D' : row.value.toLocaleString('es-MX', { maximumFractionDigits: 2 });
   const previous = row.previousValue === null ? 'sin comparativo' : row.previousValue.toLocaleString('es-MX', { maximumFractionDigits: 2 });
   return `${row.covenantName}: ${current} vs. ${previous} (${row.movementLabel.toLowerCase()}, ${row.status})`;
 }
@@ -1034,7 +1187,7 @@ export function buildCovenantAnalystInsight(performance: PrioritizedCovenantPerf
   const breaches = performance.filter(row => row.status === 'incumple');
   const warnings = performance.filter(row => row.status === 'alerta');
   const contractPriority = performance.filter(row =>
-    row.isContractCovenant &&
+    row.isContractCovenant && row.status !== 'no_aplica' &&
     (row.status !== 'cumple' || row.movement === 'deterioration'),
   );
   const bullets: string[] = [];

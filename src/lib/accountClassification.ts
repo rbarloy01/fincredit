@@ -9,7 +9,9 @@ const nkey = normalizeAccountName;
 export function classifyAccount(statementType: string, accountName: string, sectionPath?: string | null): string {
   const type = statementType || 'otro';
   const path = nkey(sectionPath || '');
-  const name = nkey(accountName || '');
+  // "equIVAlentes" is not IVA; "IVA acreditable", "impuestos a favor", prepaid insurance and the loan-loss reserve are assets.
+  const name = nkey(accountName || '').replace(/equivalente/g, 'equiv');
+  const isAssetWording = /(acreditable|poracreditar|afavor|porrecuperar|pagadosporanticipado|pagadoporanticipado|pagosanticipados|anticipoaproveedores|anticiposaproveedores|estimacionpreventiva|estimacionparacuentasincobrables)/.test(name);
   const isCapitalName = /(capitalsocial|capitalcontable|patrimonio|resultadoacumulado|utilidadretenida|resultadodelejercicio|resultadoneto|resultadodeejercicios|resultadosdeejercicios|reservasdecapital|aportacionesparafuturos|utilidaddelejercicio|perdidadelejercicio|superavit)/.test(name);
   const isPasivoName = /(pasivo|proveedor|acreedor|deuda|obligacion|prestamo|impuesto|seguro|social|imss|isr|iva|ptu|provision|cuentas?porpagar|cxp)/.test(name);
   if (type === 'estado_resultados' || path.includes('estadoresultado')) return 'Estado de Resultados';
@@ -53,6 +55,7 @@ export function classifyAccount(statementType: string, accountName: string, sect
 
   // Liability wording takes precedence over a generic "capital" mention, as in
   // "Pasivo y capital". Only explicit equity account names belong in CAPITAL.
+  if (isAssetWording) return 'ACTIVO';
   if (isPasivoName && !isCapitalName) return 'PASIVO';
   if (isCapitalName || name.includes('capital')) return 'CAPITAL';
   if (/(activo|caja|banco|efectivo|disponibilidad|cliente|cuentas?porcobrar|inventario|propiedad|equipo|intangible)/.test(name)) return 'ACTIVO';
@@ -61,6 +64,44 @@ export function classifyAccount(statementType: string, accountName: string, sect
   if (path.includes('activo')) return 'ACTIVO';
   if (type === 'balance_general') return 'Balance General sin clasificar';
   return 'Otros';
+}
+
+// Business rule (2026-10-20): in a Balance General extracted with role/parent, the hierarchy is the source's own statement
+// of where an account belongs, so it beats any name heuristic. Name-only guessing misfiled 5,397 accounts in 462 statements
+// ("Efectivo y equivalentes" → PASIVO because "equIVAlentes" contains "iva"; "Anticipo de clientes" → ACTIVO). Lines without a
+// sectionPath get one from their TOPMOST ancestor that names a single section ("Total activo", "Total pasivo", "Total capital
+// contable"); the combined "Total pasivo y capital" names two and is skipped.
+function singleSection(name: string): 'ACTIVO' | 'PASIVO' | 'CAPITAL' | null {
+  const k = nkey(name);
+  const a = k.includes('activo'); const p = k.includes('pasivo'); const c = k.includes('capital') || k.includes('patrimonio');
+  if (a && !p && !c) return 'ACTIVO';
+  if (p && !a && !c) return 'PASIVO';
+  if (c && !a && !p) return 'CAPITAL';
+  return null;
+}
+
+export function withHierarchySections<T extends { name: string; statementType?: string | null; sectionPath?: string | null; parent?: string | null }>(items: T[]): T[] {
+  const balance = items.filter(i => i.statementType === 'balance_general');
+  if (!balance.some(i => i.parent)) return items;
+  const byName = new Map(balance.map(i => [i.name, i]));
+  const sectionOf = (item: T): string | null => {
+    let found: string | null = null;
+    let cur: T | undefined = item;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.name)) {
+      seen.add(cur.name);
+      found = singleSection(cur.name) || found;
+      // a parent that is only named (not its own line) still says which section the account sits in
+      if (cur.parent && !byName.has(cur.parent)) found = singleSection(cur.parent) || found;
+      cur = cur.parent ? byName.get(cur.parent) : undefined;
+    }
+    return found;
+  };
+  return items.map(i => {
+    if (i.statementType !== 'balance_general' || i.sectionPath) return i;
+    const section = sectionOf(i);
+    return section ? { ...i, sectionPath: section } : i;
+  });
 }
 
 export type AccountSegment = 'ACTIVO' | 'PASIVO' | 'CAPITAL' | 'Estado de Resultados' | 'Flujo de Efectivo' | 'Otros';

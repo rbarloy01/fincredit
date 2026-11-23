@@ -60,6 +60,17 @@ body {
   box-shadow: 12px 0 40px rgba(7, 17, 31, 0.06) !important;
 }
 
+.mobile-nav-control, .mobile-nav-backdrop { display: none; }
+
+@media (max-width: 900px) {
+  .mobile-nav-control { display: inline-flex; align-items: center; justify-content: center; }
+  .mobile-nav-backdrop { display: block; position: fixed; inset: 0; z-index: 39; background: rgb(15 23 42 / 45%); }
+  .finmonitor-shell .app-sidebar { display: none; }
+  .finmonitor-shell .app-sidebar.is-open { display: flex; position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(17.5rem, 86vw); }
+  .finmonitor-shell .app-main { width: 100%; min-width: 0; }
+  .finmonitor-shell .app-topbar { padding-left: 1rem; padding-right: 1rem; }
+}
+
 .app-main {
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.42), transparent 180px),

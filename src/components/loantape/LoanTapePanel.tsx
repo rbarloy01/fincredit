@@ -1,3 +1,4 @@
+import { decodeLoanTapeCsv } from '../../lib/loanTapeCsv';
 import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { db, LoanTape_DB } from '../../db/index';
 import { Session } from '../../services/auth';
@@ -9,9 +10,10 @@ import {
   FileText, Bot, Plus, LayoutDashboard,
 } from 'lucide-react';
 import { assessLoanTapeImport, formatDuration } from '../../lib/statementQuality';
-import { activeRows, analyzeLoanTapesLocally, answerLoanTapeQuestion, buildLoanTapeDataProfile, loanTapePeriodDate, standardizeLoanTape, storedAnalysisFor, MAPPING_OVERRIDES_KEY, STANDARD_FIELD_LABELS, mappingHeaderKey, type MappingOverrides, type StandardLoanField } from '../../lib/loanTapeAnalytics';
+import { activeRows, analyzeLoanTapesLocally, answerLoanTapeQuestion, buildLoanTapeDataProfile, loanTapePeriodDate, standardizeLoanTape, storedAnalysisFor, MAPPING_OVERRIDES_KEY, STANDARD_FIELD_LABELS, mappingHeaderKey, validateMappingOverrides, type MappingOverrides, type StandardLoanField } from '../../lib/loanTapeAnalytics';
 import {
   createLoanTapeWorkspaceBlock,
+  refreshLoanTapeWorkspaceBlock,
   LoanTapeAnalystState,
   LoanTapeBlockType,
   normalizeLoanTapeAnalystState,
@@ -20,11 +22,12 @@ import WorkingOverlay from '../common/WorkingOverlay';
 import { lazyWithChunkRetry } from '../../lib/lazyWithChunkRetry';
 import { loadExportModule } from '../../lib/exportLoader';
 import LoanTapeCockpit from './LoanTapeCockpit';
-import { importLoanTapeSheets, reimportFromSource } from '../../lib/loanTapeImport';
+import { importLoanTapeSheets, reimportFromSource, type ImportResult } from '../../lib/loanTapeImport';
 import type { SourceTable } from '../../lib/sourceColumns';
 import { extractPdfText, isUsefulExtractedText } from '../../lib/documentParsing';
 import { sheetToRows } from '../../lib/sheetRows';
 import { syncTapePortfolio } from '../../lib/tapePortfolio';
+import { readLoanTapeOriginal, withRecoveredLoanTape, restoreLoanTapeReading, canAssessLoanTapeRisk } from '../../lib/loanTapeRecovery';
 
 const WorkspaceBlock = lazyWithChunkRetry(() => import('./LoanTapeWorkspaceBlock'), 'loan-tape-workspace-block');
 
@@ -116,20 +119,37 @@ function MappingEditor({ tape, mappingRows, clientId, onSaved }: { tape: LoanTap
   const [saving, setSaving] = useState(false);
   const fields = Object.keys(STANDARD_FIELD_LABELS) as StandardLoanField[];
   const pending = Object.keys(draft).length;
+  const [preview, setPreview] = useState<{ result: ImportResult; overrides: MappingOverrides } | null>(null);
+  const [mappingError, setMappingError] = useState('');
 
   const apply = async () => {
     setSaving(true);
+    setMappingError('');
     try {
       const saved = await db.getClientSetting<MappingOverrides>(clientId, MAPPING_OVERRIDES_KEY, {});
       const next: MappingOverrides = { ...saved };
       Object.entries(draft).forEach(([h, v]) => {
         const key = mappingHeaderKey(h);
-        if (!v) delete next[key];
+        if (!v || v === 'auto') delete next[key];
         else next[key] = v as StandardLoanField | 'ignore';
       });
-      await db.setClientSetting(clientId, MAPPING_OVERRIDES_KEY, next);
+      const conflicts = sources.flatMap(t => validateMappingOverrides(t.headers, next, true));
+      if (conflicts.length) throw new Error(conflicts.join('\n'));
       const res = reimportFromSource({ fileName: tape.fileName, extractedData: tape.extractedData }, next);
       if (!res) throw new Error('Este tape no tiene las columnas originales guardadas: vuelve a subir el archivo.');
+      if (!res.standardized.length || !res.standardized.some(r => r.outstanding_balance !== null)) throw new Error('El mapeo no produce créditos con saldo. Corrige las columnas antes de guardar.');
+      setPreview({ result: res, overrides: next });
+    } catch (e: any) {
+      setMappingError(e?.message || String(e));
+    } finally { setSaving(false); }
+  };
+
+  const saveMapping = async () => {
+    if (!preview || preview.result.reconciliation.severity === 'blocker') return;
+    setSaving(true);
+    setMappingError('');
+    try {
+      const res = preview.result;
       const profile = buildLoanTapeDataProfile(res.standardized, res.mappingReport);
       await db.updateLoanTape(tape.id, {
         extractedData: {
@@ -139,12 +159,14 @@ function MappingEditor({ tape, mappingRows, clientId, onSaved }: { tape: LoanTap
           _quality: assessLoanTapeImport({ mappingReport: res.mappingReport, readinessScore: profile.readinessScore, rows: res.standardized.length, missingCritical: (res.reconciliation.unmappedCriticalFields || []) as string[], blocker: res.reconciliation.severity === 'blocker' }),
         },
       });
+      await db.setClientSetting(clientId, MAPPING_OVERRIDES_KEY, preview.overrides);
       setDraft({});
+      setPreview(null);
       await onSaved();
       const warn = res.reconciliation.messages.filter(m => /^(⛔|⚠)/.test(m));
       alert(warn.length ? `Re-procesado con tu mapeo. Revisa:\n\n${warn.join('\n')}` : 'Re-procesado con tu mapeo. El cambio queda guardado para los siguientes archivos de este cliente.');
     } catch (e: any) {
-      alert(`No se pudo aplicar el mapeo: ${e?.message || e}`);
+      setMappingError(`No se pudo completar el guardado del mapeo: ${e?.message || e}`);
     } finally {
       setSaving(false);
     }
@@ -169,27 +191,42 @@ function MappingEditor({ tape, mappingRows, clientId, onSaved }: { tape: LoanTap
       <div className="flex items-start justify-between gap-3 mb-2">
         <div>
           <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Mapeo de columnas</p>
-          <p className="text-[11px] text-slate-500 mt-0.5">Corrige a qué campo va cada columna. Se guarda para este cliente y se aplica solo en los siguientes archivos.</p>
+          <p className="text-[11px] text-slate-500 mt-0.5">Corrige a qué campo va cada columna. Revisa ejemplos y confianza; compara el resultado antes de guardar en este archivo y en futuras cargas del cliente.</p>
         </div>
         <button onClick={apply} disabled={saving || !pending} className="flex-shrink-0 text-xs font-black text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 px-3 py-1.5 rounded-lg">
-          {saving ? 'Re-procesando…' : `Aplicar${pending ? ` (${pending})` : ''}`}
+          {saving ? 'Procesando…' : `Vista previa${pending ? ` (${pending})` : ''}`}
         </button>
       </div>
+      {mappingError && <p role="alert" className="my-3 text-xs text-rose-700 whitespace-pre-line">{mappingError}</p>}
+      {preview && <div className="my-3 rounded-xl border border-indigo-200 bg-indigo-50 p-3 space-y-2">
+        <p className="text-xs font-black text-indigo-900">Resultado de la corrección · todavía sin guardar</p>
+        <div className="grid grid-cols-2 gap-3 text-xs">
+          <p>Créditos: <b>{tape.extractedData?._standardized?.length ?? 0} → {preview.result.standardized.length}</b></p>
+          <p>Saldo: <b>{(tape.extractedData?._standardized || []).reduce((n: number, r: any) => n + (r.outstanding_balance || 0), 0).toLocaleString('es-MX')} → {preview.result.reconciliation.totalBalance.toLocaleString('es-MX')}</b></p>
+        </div>
+        {preview.result.reconciliation.messages.map((message, i) => <p key={i} className="text-xs text-slate-600">{message}</p>)}
+        {preview.result.reconciliation.severity === 'blocker' && <p className="text-xs font-bold text-rose-700">Resuelve las alertas bloqueantes antes de guardar.</p>}
+        <button onClick={saveMapping} disabled={saving || preview.result.reconciliation.severity === 'blocker'} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">Guardar mapeo y reprocesar</button>
+        <button onClick={() => setPreview(null)} disabled={saving} className="ml-3 text-xs font-bold text-slate-600">Seguir corrigiendo</button>
+      </div>}
       <div className="max-h-80 overflow-auto">
         <table className="w-full text-xs">
           <thead className="sticky top-0 bg-white">
-            <tr className="text-left text-slate-500"><th className="py-1 pr-2 font-black">Columna del archivo</th><th className="py-1 font-black">Se usa como</th></tr>
+            <tr className="text-left text-slate-500"><th className="py-1 pr-2 font-black">Columna del archivo</th><th className="py-1 pr-2 font-black">Ejemplos / confianza</th><th className="py-1 font-black">Se usa como</th></tr>
           </thead>
           <tbody>
             {headers.map(h => {
               const m = auto(h);
               const manual = m?.reasoning === 'Mapeo corregido por el analista';
+              const examples = sources.flatMap(t => { const i = t.headers.indexOf(h); return i < 0 ? [] : t.rows.slice(0, 5).map(r => r[i]); }).filter(v => v !== null && v !== '').slice(0, 3).map(String);
               return (
                 <tr key={h} className="border-t border-slate-100">
                   <td className="py-1 pr-2 font-semibold text-slate-700">{h}{manual && <span className="ml-1 text-[9px] font-black text-indigo-600 uppercase">corregido</span>}</td>
+                  <td className="py-1 pr-3 text-slate-500 max-w-52"><p className="truncate" title={examples.join(' · ')}>{examples.join(' · ') || 'Sin datos de muestra'}</p><p title={m?.reasoning} className={m?.confidence === 'high' ? 'text-emerald-700' : 'text-amber-700'}>{m ? `Confianza ${m.confidence === 'high' ? 'alta' : m.confidence === 'medium' ? 'media' : 'baja'}` : 'Sin asignar'}</p></td>
                   <td className="py-1">
-                    <select value={draft[h] ?? ''} onChange={e => setDraft(d => ({ ...d, [h]: e.target.value }))} className={`w-full border rounded-md px-1.5 py-1 ${draft[h] !== undefined ? 'border-indigo-400 bg-indigo-50' : 'border-slate-200'}`}>
+                    <select disabled={saving} aria-label={`Campo para ${h}`} value={draft[h] ?? ''} onChange={e => { const value = e.target.value; setDraft(d => { const next = { ...d }; if (value) next[h] = value; else delete next[h]; return next; }); setPreview(null); }} className={`w-full border rounded-md px-1.5 py-1 ${draft[h] !== undefined ? 'border-indigo-400 bg-indigo-50' : 'border-slate-200'}`}>
                       <option value="">{m ? `${STANDARD_FIELD_LABELS[m.target_term as StandardLoanField] || m.target_term} (actual)` : 'No se usa (actual)'}</option>
+                      <option value="auto">Volver a detección automática</option>
                       {fields.map(f => <option key={f} value={f}>{STANDARD_FIELD_LABELS[f]}</option>)}
                       <option value="ignore">— No usar esta columna —</option>
                     </select>
@@ -287,8 +324,15 @@ function ConcentrationStrip({ rows }: { rows?: any[] }) {
 const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, aiSettings, onTapesChange }) => {
   const [tapes, setTapes] = useState<LoanTape_DB[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [loadProgress, setLoadProgress] = useState({ completed: 0, total: 0 });
+  const loadController = useRef<AbortController | null>(null);
   const [uploading, setUploading] = useState(false);
   const [analyzing, setAnalyzing] = useState<string | null>(null);
+  const [downloadingOriginal, setDownloadingOriginal] = useState<string | null>(null);
+  const [recoveringOriginal, setRecoveringOriginal] = useState<string | null>(null);
+  const [originalPreview, setOriginalPreview] = useState<{ tapeId: string; result: ImportResult } | null>(null);
+  const [recoveryError, setRecoveryError] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [mappingOpen, setMappingOpen] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null);
@@ -344,7 +388,19 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
   };
 
   const loadTapes = async () => {
-    const list = await db.getLoanTapes(clientId);
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
+    setLoading(true); setLoadError('');
+    setLoadProgress({ completed: 0, total: 0 });
+    try {
+    const list = await db.getLoanTapes(clientId, {
+      signal: controller.signal,
+      onProgress: (completed, total) => {
+        if (!controller.signal.aborted) setLoadProgress({ completed, total });
+      },
+    });
+    if (controller.signal.aborted) return;
     let legacyBlocks: Record<string, any[]> = {};
     try {
       legacyBlocks = JSON.parse(localStorage.getItem('finmonitor_loan_tape_workspace') || '{}');
@@ -367,7 +423,13 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
         localStorage.removeItem('finmonitor_loan_tape_workspace');
       }
     }
-    const loadedStates = Object.fromEntries(hydratedList.map(tape => [tape.id, normalizeLoanTapeAnalystState(tape.analystState)]));
+    if (controller.signal.aborted) return;
+    const loadedStates = Object.fromEntries(hydratedList.map(tape => {
+      const state = normalizeLoanTapeAnalystState(tape.analystState);
+      const data = tape.extractedData;
+      const rows = Array.isArray(data?._standardized) ? data._standardized : [];
+      return [tape.id, { ...state, workspaceBlocks: state.workspaceBlocks.map(item => refreshLoanTapeWorkspaceBlock(item, rows, storedAnalysisFor(tape), data?._mappingReport || [])) }];
+    }));
     analystStatesRef.current = loadedStates;
     setAnalystStates(loadedStates);
     setTapes(hydratedList);
@@ -375,9 +437,14 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
     setLoading(false);
     // Resumen de cartera por corte para los indicadores financieros (cartera vencida directo del loan tape).
     void syncTapePortfolio(clientId, hydratedList);
+    } catch {
+      if (!controller.signal.aborted) setLoadError('No se pudieron cargar los archivos de cartera. Tus archivos no se borraron; vuelve a intentar la carga.');
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
   };
 
-  useEffect(() => { loadTapes(); }, [clientId]);
+  useEffect(() => { void loadTapes(); return () => loadController.current?.abort(); }, [clientId]);
 
   const saveLoanTapeFile = async (file: File) => {
     const startedAt = performance.now();
@@ -511,12 +578,14 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
 
     const buffer = await file.arrayBuffer();
     const XLSX = await import('xlsx');
-    const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+    const bytes = new Uint8Array(buffer);
+    const workbook = /\.csv$/i.test(file.name) ? XLSX.read(decodeLoanTapeCsv(bytes), { type: 'string' }) : XLSX.read(bytes, { type: 'array' });
     // Read EVERY sheet as array-of-arrays so the importer can detect the header row and
     // map each sheet by format profile (SIAC/CAUDEX/generic).
-    const sheets = workbook.SheetNames.map(name => ({
+    const sheets = workbook.SheetNames.map((name, i) => ({
       name,
       rows: sheetToRows<any[]>(XLSX, workbook.Sheets[name], { header: 1, blankrows: false, defval: null }),
+      hidden: Boolean(workbook.Workbook?.Sheets?.[i]?.Hidden),
     }));
 
     // Correcciones de mapeo que el analista ya hizo para este cliente: se aplican solas a cada archivo nuevo.
@@ -581,6 +650,59 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
     } finally {
       setUploading(false);
     }
+  };
+
+  const downloadOriginal = async (tape: LoanTape_DB) => {
+    if (!tape.sourceDocumentId) return;
+    setDownloadingOriginal(tape.id);
+    try {
+      const blob = await db.downloadSourceDocument(tape.sourceDocumentId);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = tape.fileName;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (error: any) {
+      alert(error?.message || 'No se pudo descargar el archivo original.');
+    } finally { setDownloadingOriginal(null); }
+  };
+
+  const previewOriginal = async (tape: LoanTape_DB) => {
+    if (!tape.sourceDocumentId) return;
+    setRecoveringOriginal(tape.id);
+    setRecoveryError('');
+    setOriginalPreview(null);
+    try {
+      const [blob, overrides] = await Promise.all([
+        db.downloadSourceDocument(tape.sourceDocumentId),
+        db.getClientSetting<MappingOverrides>(clientId, MAPPING_OVERRIDES_KEY, {}),
+      ]);
+      const result = await readLoanTapeOriginal(await blob.arrayBuffer(), tape.fileName, overrides);
+      setOriginalPreview({ tapeId: tape.id, result });
+    } catch (error: any) { setRecoveryError(error?.message || 'No se pudo releer el archivo original.'); }
+    finally { setRecoveringOriginal(null); }
+  };
+
+  const saveRecoveredReading = async (tape: LoanTape_DB, restore = false) => {
+    if (!restore && (!originalPreview || originalPreview.tapeId !== tape.id || originalPreview.result.reconciliation.severity === 'blocker')) return;
+    if (restore && !window.confirm('¿Restaurar la lectura anterior? La lectura actual también se conservará como antecedente.')) return;
+    setRecoveringOriginal(tape.id);
+    setRecoveryError('');
+    try {
+      const data = restore ? restoreLoanTapeReading(tape.extractedData, new Date().toISOString())
+        : withRecoveredLoanTape(tape.extractedData, originalPreview!.result, new Date().toISOString());
+      const rows = data._standardized || [];
+      const profile = buildLoanTapeDataProfile(rows, data._mappingReport || []);
+      data._quality = assessLoanTapeImport({ mappingReport: data._mappingReport || [], readinessScore: profile.readinessScore,
+        rows: rows.length, missingCritical: profile.unmappedCriticalFields, blocker: data._import?.severity === 'blocker' });
+      data._analysis = analyzeLoanTapesLocally(tapes.map(item => item.id === tape.id ? { ...item, extractedData: data } : item), tape.id);
+      await db.updateLoanTape(tape.id, { extractedData: data });
+      setOriginalPreview(null);
+      await loadTapes();
+      setExpanded(tape.id);
+    } catch (error: any) { setRecoveryError(error?.message || 'No se pudo guardar la lectura corregida.'); }
+    finally { setRecoveringOriginal(null); }
   };
 
   const handleAnalyze = async (tape: LoanTape_DB) => {
@@ -672,17 +794,21 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-12">
+      <div className="flex items-center justify-center gap-3 py-12">
         <svg className="animate-spin h-6 w-6 text-indigo-500" viewBox="0 0 24 24" fill="none">
           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
           <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
         </svg>
+        <span role="status" className="text-sm font-semibold text-slate-600">Cargando cartera{loadProgress.total ? `: ${loadProgress.completed} de ${loadProgress.total} archivos` : '…'}</span>
       </div>
     );
   }
 
   return (
     <div ref={panelRef} className="space-y-6">
+      {loadError && <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+        <p>{loadError}</p><button onClick={() => void loadTapes()} className="mt-2 font-bold underline">Reintentar carga</button>
+      </div>}
       <WorkingOverlay
         show={uploading || !!analyzing || !!exporting}
         title={exporting ? 'Exportando' : analyzing ? 'Analizando Loan Tape' : 'Procesando Loan Tape'}
@@ -699,12 +825,12 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
           exporting ? 'Listo en un momento...' : 'Preparando métricas...',
         ]}
       />
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-black text-slate-900">Loan Tape</h2>
-          <p className="text-slate-500 text-sm mt-0.5">{tapes.length} archivo{tapes.length !== 1 ? 's' : ''} cargado{tapes.length !== 1 ? 's' : ''}</p>
+          <p className="text-slate-500 text-sm mt-0.5">{loadError ? 'Carga de archivos pendiente' : `${tapes.length} archivo${tapes.length !== 1 ? 's' : ''} cargado${tapes.length !== 1 ? 's' : ''}`}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {tapes.length > 0 && view === 'archivos' && (
             <>
               <button onClick={() => handleExport('excel')} disabled={!!exporting} className="flex items-center gap-1.5 bg-white border border-slate-200 text-slate-600 font-bold px-3 py-2 rounded-xl text-xs hover:bg-slate-50 disabled:opacity-50 transition-all">
@@ -745,7 +871,7 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
         <LoanTapeCockpit tapes={tapes} clientName={clientName} />
       )}
 
-      {tapes.length === 0 && (
+      {!loadError && tapes.length === 0 && (
         <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center">
           <BarChart3 className="w-10 h-10 text-slate-300 mx-auto mb-3" />
           <p className="text-slate-500 font-semibold">Sin loan tapes cargados</p>
@@ -761,6 +887,7 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
           const rows: any[] = Array.isArray(data) ? data : (data?.rows || data?._standardized || []);
           const mappingRows: any[] = Array.isArray(data?._mappingReport) ? data._mappingReport : [];
           const standardizedRows: any[] = Array.isArray(data?._standardized) ? data._standardized : [];
+          const riskAvailable = canAssessLoanTapeRisk(standardizedRows);
           const analysis: StructuredLoanTapeAnalysis | null = storedAnalysisFor(tape, tapes);
           const hardValidationRows = (analysis?.validation || []).filter((item: any) => item.severity === 'high');
           const imp: any = (data && !Array.isArray(data)) ? data._import : null;
@@ -771,17 +898,17 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
 
           return (
             <div key={tape.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-              {/* Header row */}
-              <div className="flex items-center gap-4 px-6 py-4">
-                <button onClick={() => setExpanded(isExpanded ? null : tape.id)} className="text-slate-400 hover:text-slate-700 transition-colors">
+              {/* Archivo y acciones en filas separadas para conservar el ancho del nombre. */}
+              <div className="flex flex-wrap items-start gap-3 px-4 py-4 sm:px-6">
+                <button aria-label={`${isExpanded ? 'Ocultar' : 'Ver'} detalle de ${tape.name}`} onClick={() => setExpanded(isExpanded ? null : tape.id)} className="mt-2 shrink-0 text-slate-400 hover:text-slate-700 transition-colors">
                   {isExpanded ? <ChevronDown className="w-5 h-5" /> : <ChevronRight className="w-5 h-5" />}
                 </button>
                 <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 ${rawFileOnly ? 'bg-slate-100' : 'bg-emerald-100'}`}>
                   {rawFileOnly ? <FileText className="w-5 h-5 text-slate-500" /> : <FileSpreadsheet className="w-5 h-5 text-emerald-600" />}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="font-black text-slate-900 text-sm truncate">{tape.name}</h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="break-words font-black text-slate-900 text-sm">{tape.name}</h3>
                     <span className={`text-[10px] font-black px-2 py-0.5 rounded-md flex-shrink-0 ${
                       tape.tapeType === 'credito' ? 'bg-blue-100 text-blue-700' :
                       tape.tapeType === 'factoraje' ? 'bg-purple-100 text-purple-700' :
@@ -792,7 +919,7 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
                     Corte {fmtDate(periodDate)} · subido {fmtDate(tape.uploadDate)} · {rawFileOnly ? 'archivo guardado sin filas analíticas' : (() => { const std = Array.isArray(data?._standardized) ? data._standardized : []; const live = std.length ? activeRows(std).length : rows.length; return live < std.length ? `${std.length} registros · ${live} créditos vivos · ${std.length - live} liquidados` : `${rows.length} registros`; })()}
                   </p>
 	                  {imp && (
-	                    <p className={`text-[11px] font-bold mt-0.5 truncate ${imp.severity === 'blocker' && rows.length === 0 ? 'text-rose-600' : imp.severity === 'blocker' || imp.severity === 'warning' ? 'text-amber-600' : 'text-emerald-600'}`}
+	                    <p className={`text-[11px] font-bold mt-0.5 break-words ${imp.severity === 'blocker' && rows.length === 0 ? 'text-rose-600' : imp.severity === 'blocker' || imp.severity === 'warning' ? 'text-amber-600' : 'text-emerald-600'}`}
 	                       title={(imp.messages || []).join('\n')}>
 	                      {imp.severity === 'blocker' && rows.length > 0 ? 'Análisis parcial disponible · ' : ''}{(imp.messages || []).find((m: string) => /^(⛔|⚠)/.test(m)) || (imp.messages || [])[0]}
 	                    </p>
@@ -808,8 +935,15 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
                     );
                   })()}
                 </div>
-                <div className="flex items-center gap-3">
-                  {analysis && <StatusBadge status={analysis.overallStatus} />}
+                <div role="group" aria-label={`Acciones de ${tape.name}`} className="flex w-full flex-wrap items-center gap-2 border-t border-slate-100 pt-3 [&>button]:shrink-0">
+                  {analysis && (riskAvailable ? <StatusBadge status={analysis.overallStatus} /> : <span className="text-xs font-bold text-slate-500">Riesgo no evaluable</span>)}
+                  {tape.sourceDocumentId && <button type="button" onClick={() => void downloadOriginal(tape)} disabled={downloadingOriginal === tape.id} className="text-xs border border-slate-200 rounded-lg px-3 py-1.5 font-bold text-slate-600 disabled:opacity-50">
+                    {downloadingOriginal === tape.id ? 'Descargando…' : 'Descargar original'}
+                  </button>}
+                  {tape.sourceDocumentId && /\.(xlsx?|csv)$/i.test(tape.fileName) && <button type="button" onClick={() => void previewOriginal(tape)} disabled={recoveringOriginal !== null} className="text-xs border border-indigo-200 rounded-lg px-3 py-1.5 font-bold text-indigo-700 disabled:opacity-50">
+                    {recoveringOriginal === tape.id ? 'Releyendo…' : 'Releer original'}
+                  </button>}
+                  {!!data?._readingHistory?.length && <button type="button" onClick={() => void saveRecoveredReading(tape, true)} disabled={recoveringOriginal !== null} className="text-xs font-bold text-slate-600">Restaurar lectura anterior</button>}
                   <button
                     onClick={() => setMappingOpen(mappingOpen === tape.id ? null : tape.id)}
                     title="Corregir a qué campo va cada columna del archivo"
@@ -831,12 +965,21 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
                     ) : <BarChart3 className="w-3.5 h-3.5" />}
                     {analyzing === tape.id ? 'Analizando...' : analysis ? 'Actualizar análisis' : 'Analizar'}
                   </button>
-                  <button onClick={() => handleDelete(tape.id)} className="text-slate-300 hover:text-rose-500 transition-colors">
+                  <button aria-label={`Eliminar archivo ${tape.name}`} onClick={() => handleDelete(tape.id)} className="p-2 text-slate-400 hover:text-rose-500 transition-colors">
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
+              {originalPreview?.tapeId === tape.id && <div className="border-t border-indigo-100 bg-indigo-50 p-5 space-y-3">
+                <p className="font-black text-sm text-slate-800">Vista previa de relectura del original</p>
+                <p className="text-sm">{originalPreview.result.standardized.length} registros · saldo {new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(originalPreview.result.reconciliation.totalBalance)}</p>
+                <ul className="text-xs text-slate-600 space-y-1">{originalPreview.result.reconciliation.messages.map((message, index) => <li key={index}>{message}</li>)}</ul>
+                <p className="text-xs text-slate-500">Al guardar se conserva la lectura anterior y se actualiza este mismo loan tape. El original queda intacto.</p>
+                <button type="button" onClick={() => void saveRecoveredReading(tape)} disabled={recoveringOriginal !== null || originalPreview.result.reconciliation.severity === 'blocker'} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">Guardar lectura corregida</button>
+                <button type="button" onClick={() => setOriginalPreview(null)} className="ml-3 text-xs font-bold text-slate-600">Cancelar relectura</button>
+              </div>}
+              {recoveryError && <p role="alert" className="p-4 text-sm text-rose-700">{recoveryError}</p>}
               {mappingOpen === tape.id && (
                 <div className="border-t border-slate-100 bg-slate-50 px-6 py-5">
                   <MappingEditor tape={tape} mappingRows={mappingRows} clientId={clientId} onSaved={async () => { await loadTapes(); }} />
@@ -986,8 +1129,9 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div className="bg-white rounded-xl p-5 border border-slate-200 flex flex-col items-center justify-center">
                       <p className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2">Riesgo</p>
-                      <RiskGauge score={analysis.riskScore} />
-                      <div className="mt-2"><StatusBadge status={analysis.overallStatus} /></div>
+                      <span className="sr-only">Puntaje de riesgo</span>
+                      {riskAvailable ? <RiskGauge score={analysis.riskScore} /> : <span className="text-2xl font-black text-slate-500">N/D</span>}
+                      <div className="mt-2">{riskAvailable ? <StatusBadge status={analysis.overallStatus} /> : <span className="text-xs font-bold text-slate-500">No evaluable: falta detalle o cobertura de días de atraso</span>}</div>
                     </div>
                     <div className="md:col-span-2 bg-white rounded-xl p-5 border border-slate-200">
                       <div className="flex items-center gap-2 mb-2">

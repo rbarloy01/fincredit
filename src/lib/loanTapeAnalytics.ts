@@ -1,7 +1,8 @@
 import { LoanTape_DB } from '../db/index';
-import { imorBreakdown, liveLoansDetail, DPD_BUCKET_DEFS, DPD_CONSISTENCY, QUALITY_RULES, RISK_THRESHOLDS, checkDpdConsistency, classifyDpd, dpdRangeFromText, isStrongDpdText, resolveDpd, type DpdConsistency, type DpdSource } from './portfolioRules';
+import { imorBreakdown, liveLoansDetail, DPD_BUCKET_DEFS, DPD_CONSISTENCY, QUALITY_RULES, RISK_THRESHOLDS, checkDpdConsistency, classifyDpd, dpdRangeFromText, isStrongDpdEvidence, resolveDpd, type DpdConsistency, type DpdSource } from './portfolioRules';
 import { StructuredLoanTapeAnalysis } from '../services/ai';
 import { parseNullableFinancialNumber } from './numberParsing';
+import { TAPE_MIN_DPD_COVERAGE } from './tapePortfolioCache';
 
 export interface StandardLoan {
   loan_id: string | null;
@@ -25,6 +26,7 @@ export interface StandardLoan {
   source_granularity?: 'loan' | 'product_summary' | 'state_summary';
   source_share?: number | null;
   rate_base?: string | null;   // base de la tasa del crédito tal como la reporta el archivo ("TIIE", "Fija"…); ver loanTapeRates.ts
+  term_months?: number | null; // plazo original en meses
 }
 export type StandardLoanField = Exclude<keyof StandardLoan, 'source_granularity' | 'source_share' | 'dpd_source' | 'id_source' | 'installment' | 'rate_base'>;
 
@@ -36,9 +38,42 @@ export const STANDARD_FIELD_LABELS: Record<StandardLoanField, string> = {
   loan_id: 'ID de crédito', client: 'Cliente', amount: 'Monto original', outstanding_balance: 'Saldo insoluto',
   interest_rate: 'Tasa', loan_status: 'Estatus del crédito', start_date: 'Fecha de inicio', end_date: 'Fecha de vencimiento',
   loan_type: 'Producto', days_overdue: 'Días de atraso', currency: 'Moneda', industry: 'Giro / industria',
-  state: 'Estado (geográfico)', file_date: 'Fecha de corte', purpose: 'Destino del crédito',
+  state: 'Estado (geográfico)', file_date: 'Fecha de corte', purpose: 'Destino del crédito', term_months: 'Plazo (meses)',
 };
 export function mappingHeaderKey(header: string): string { return normalize(header); }
+
+// Evita asignaciones que contradicen el concepto de la columna, incluso en la recuperación de DPD.
+export function compatibleLoanTapeColumn(target: StandardLoanField, header: string): boolean {
+  const h = normalize(header);
+  if (target === 'amount') return !/(pagad|cobrad|amortizad|vencid|interes|moratori|comision|saldo|insoluto|pago|paid|collected|payment|past due|overdue)/.test(h);
+  if (target === 'days_overdue') {
+    if (/(fecha|date|saldo|monto|importe|capital|principal|balance|tasa|rate|interes)/.test(h)) return false;
+    if (/(plazo|term|duracion|vigencia)/.test(h) && !/(atras|mora|vencid|dpd|overdue|past due)/.test(h)) return false;
+    if (/(pagos|cuotas|mensualidades|amortizaciones|exhibiciones|rentas|payments|installments)/.test(h) && !/(dias|days|dpd)/.test(h)) return false;
+  }
+  // Plazo: meses (o días/semanas/quincenas, que se convierten). Pagos vencidos/pagados, montos, tasas y fechas no son plazo.
+  if (target === 'term_months') return /(plazo|term|tenor|^meses$|numero de meses|no meses)/.test(h) && !/(fecha|date|saldo|monto|importe|tasa|rate|atras|mora|vencid|pagad|transcurr|remanente|restante|gracia)/.test(h);
+  if (target === 'start_date' || target === 'end_date') {
+    if (/(corte|reporte|archivo|cutoff|report)/.test(h) || /^col \d+$/.test(h)) return false;
+    if (/(pagad|cobr|pago|reestructura|paid|payment|collection)/.test(h) && (target === 'start_date' || !/(pago final|vencimiento|teoric|programad|scheduled|maturity|final payment)/.test(h))) return false;
+    if (/(comision|monto|importe|saldo|tasa|tir|interes|iva|capital|pago mensual|renta|amount|balance|principal|rate)/.test(h) && !/(fecha|date)/.test(h)) return false;
+  }
+  return true;
+}
+
+export function validateMappingOverrides(headers: string[], overrides: MappingOverrides, checkConcepts = false): string[] {
+  const assigned = new Map<StandardLoanField, string>();
+  const errors: string[] = [];
+  for (const header of headers) {
+    const target = overrides[mappingHeaderKey(header)];
+    if (!target || target === 'ignore') continue;
+    if (checkConcepts && !compatibleLoanTapeColumn(target, header)) errors.push(`«${header}» no corresponde a ${STANDARD_FIELD_LABELS[target]}.`);
+    const previous = assigned.get(target);
+    if (previous) errors.push(`«${previous}» y «${header}» están asignadas a ${STANDARD_FIELD_LABELS[target]}. Elige una sola columna.`);
+    assigned.set(target, header);
+  }
+  return errors;
+}
 
 export interface MappingNote {
   source_header: string;
@@ -77,6 +112,7 @@ const FIELD_IMPACT: Record<StandardLoanField, string> = {
   currency: 'Se asume MXN si falta.',
   industry: 'Limita concentración por industria.',
   purpose: 'Limita el desglose por destino del crédito.',
+  term_months: 'Si falta se calcula con fecha de inicio y vencimiento; sin ninguno no hay análisis por plazo.',
   state: 'Limita concentración por estado.',
   file_date: 'Limita comparativos temporales si tampoco viene fecha en el nombre del archivo.',
 };
@@ -110,6 +146,7 @@ const SYNONYMS: Record<StandardLoanField, string[]> = {
   industry: ['industry', 'giro', 'sector', 'industria', 'actividad economica', 'ramo', 'sub grupo', 'subgrupo', 'sector economico'],
   state: ['state', 'provincia', 'entidad', 'estado residencia', 'estado de residencia', 'region', 'plaza', 'localidad'],
   file_date: ['file date', 'fecha archivo', 'fecha corte', 'fecha reporte', 'corte', 'periodo'],
+  term_months: ['plazo', 'plazo meses', 'plazo en meses', 'plazo original', 'plazo del credito', 'plazo contratado', 'plazo dias', 'plazo en dias', 'term', 'term months', 'loan term', 'tenor', 'meses', 'numero de meses', 'no meses'],
 };
 
 export const PAID_STATUSES = ['paid', 'fully paid', 'paid off', 'closed', 'canceled', 'cancelled', 'liquidated', 'liquidado', 'liquidada', 'pagado', 'pagada', 'settled', 'saldado', 'finiquitado'];
@@ -340,6 +377,7 @@ function valueSampleScore(target: StandardLoanField, values: any[]): number {
   if (target === 'loan_id') return uniquePct >= 0.8 ? 16 : 0;
   if (target === 'client') return textValues.length / sample.length >= 0.6 && uniquePct >= 0.15 ? 12 : 0;
   if (target === 'industry') return textValues.length / sample.length >= 0.6 ? 8 : 0;
+  if (target === 'term_months') return numberPct >= 0.75 && intPct >= 0.8 && avgAbs >= 1 && avgAbs <= 3700 ? 22 : 0;
   return 0;
 }
 
@@ -378,10 +416,10 @@ function headerHeuristicScore(target: StandardLoanField, norm: string): number {
 function headerMatchScore(target: StandardLoanField, norm: string): { score: number; confidence: MappingNote['confidence']; reasoning: string } {
   if (!norm) return { score: 0, confidence: 'low', reasoning: '' };
   const terms = SYNONYMS[target].map(normalize);
-  if (terms.includes(norm)) return { score: 100, confidence: 'high', reasoning: 'Header matched exact loan tape synonym' };
-  if (terms.some(t => t && (norm.includes(t) || (norm.length >= 4 && t.includes(norm))))) return { score: 75, confidence: 'medium', reasoning: 'Header matched fuzzy loan tape synonym' };
+  if (terms.includes(norm)) return { score: 100, confidence: 'high', reasoning: 'Coincidencia exacta con un sinónimo del campo' };
+  if (terms.some(t => t && (norm.includes(t) || (norm.length >= 4 && t.includes(norm))))) return { score: 75, confidence: 'medium', reasoning: 'Coincidencia parcial con un sinónimo del campo' };
   const heuristic = headerHeuristicScore(target, norm);
-  return heuristic ? { score: heuristic, confidence: 'low', reasoning: 'Header matched semantic loan tape pattern' } : { score: 0, confidence: 'low', reasoning: '' };
+  return heuristic ? { score: heuristic, confidence: 'low', reasoning: 'Coincidencia con el significado del encabezado' } : { score: 0, confidence: 'low', reasoning: '' };
 }
 
 // How many distinct loan-tape fields a candidate header row names. Used to find the real header under title/summary banners.
@@ -406,6 +444,8 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
   const normalized = headers.map(h => ({ header: h, norm: normalize(h) }));
 
   // Correcciones del analista primero: fijan el campo y sacan la columna del concurso automático.
+  const errors = validateMappingOverrides(headers, overrides);
+  if (errors.length) throw new Error(errors.join('\n'));
   const forced: Partial<Record<StandardLoanField, string>> = {};
   normalized.forEach(h => {
     const o = overrides[h.norm];
@@ -416,11 +456,13 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
 
   const capitalVigente = forced.outstanding_balance ? undefined : normalized.find(h => !used.has(h.header) && /capital.*vigente/.test(h.norm) && !/interes/.test(h.norm))?.header;
   const capitalVencido = forced.outstanding_balance ? undefined : normalized.find(h => !used.has(h.header) && /capital.*(vencid|moros|mosor)/.test(h.norm) && !/interes/.test(h.norm))?.header;
-  const installmentHeader = normalized.find(h => /^(renta|pago|mensualidad|cuota|amortizacion)( mensual| periodic[oa])?( con iva| sin iva)?$|^renta mensual|^pago mensual|^mensualidad/.test(h.norm))?.header;
-  const overdueAmountHeader = normalized.find(h => /^(monto|saldo|importe) (en )?(mora|vencid[oa])$/.test(h.norm))?.header;
+  const installmentHeader = normalized.find(h => !used.has(h.header) && /^(renta|pago|mensualidad|cuota|amortizacion)( mensual| periodic[oa])?( con iva| sin iva)?$|^renta mensual|^pago mensual|^mensualidad/.test(h.norm))?.header;
+  const overdueAmountHeader = normalized.find(h => !used.has(h.header) && /^(monto|saldo|importe) (en )?(mora|vencid[oa])$/.test(h.norm))?.header;
+
+  const hasCompleteBalance = normalized.some(h => !used.has(h.header) && /^(saldo (total|insoluto|actual|capital)|outstanding( balance)?|principal balance)( |$)/.test(h.norm) && !/(vencid|moros|vigente|interes)/.test(h.norm));
 
   const targetOrder: StandardLoanField[] = [
-    'days_overdue', 'outstanding_balance', 'amount', 'interest_rate', 'start_date', 'end_date',
+    'days_overdue', 'outstanding_balance', 'amount', 'interest_rate', 'start_date', 'end_date', 'term_months',
     'loan_id', 'client', 'loan_status', 'loan_type', 'purpose', 'currency', 'industry', 'state', 'file_date',
   ];
 
@@ -431,7 +473,10 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
       continue;
     }
     if (target === 'file_date') continue;
-    if (target === 'outstanding_balance' && capitalVigente && capitalVencido) continue;
+    if (target === 'outstanding_balance' && capitalVigente && capitalVencido) {
+      used.add(capitalVigente); used.add(capitalVencido);
+      continue;
+    }
     // Estado geográfico = la columna cuyos VALORES son estados de México (Red Girasol los trae en "Ciudad"); el nombre
     // del encabezado no basta: "Domicilio → Street / Municipality" se tomaban como estado.
     if (target === 'state') {
@@ -459,7 +504,10 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
       continue;
     }
     const candidates = normalized
-      .filter(h => !used.has(h.header))
+      .filter(h => !used.has(h.header) && compatibleLoanTapeColumn(target, h.header))
+      .filter(h => target !== 'outstanding_balance' || !hasCompleteBalance || !/capital.*(vigente|vencid|moros|mosor)/.test(h.norm))
+      // Un sinónimo exacto de otro campo no se consume por una coincidencia parcial.
+      .filter(h => headerMatchScore(target, h.norm).score === 100 || !targetOrder.some(other => other !== target && headerMatchScore(other, h.norm).score === 100))
       .map(h => {
         const headerScore = headerMatchScore(target, h.norm);
         const values = rows.map(row => row?.[h.header]);
@@ -513,7 +561,7 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
         source_header: best.header,
         target_term: target,
         confidence: best.headerScore.confidence === 'high' || best.score >= 85 ? 'high' : best.score >= 55 ? 'medium' : 'low',
-        reasoning: best.headerScore.reasoning || `Column inferred from value pattern (${best.valueScore} score)`,
+        reasoning: best.headerScore.reasoning || `Columna inferida por sus valores (puntaje ${best.valueScore})`,
       });
     }
   }
@@ -534,7 +582,7 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
   }
 
   if (capitalVigente && capitalVencido) {
-    notes.push({ source_header: `${capitalVigente} + ${capitalVencido}`, target_term: 'outstanding_balance', confidence: 'high', reasoning: 'Prioritized sum of capital vigente and capital vencido' });
+    notes.push({ source_header: `${capitalVigente} + ${capitalVencido}`, target_term: 'outstanding_balance', confidence: 'high', reasoning: 'Suma de capital vigente y capital vencido' });
   }
 
   return { mapping, notes, capitalVigente, capitalVencido, overdueAmountHeader, installmentHeader, lockedDpd: !!forced.days_overdue };
@@ -550,7 +598,7 @@ export interface DpdValidation extends DpdConsistency {
 // Regla de negocio (portfolioRules.checkDpdConsistency): si el archivo trae su propio bucket / estatus de cobranza,
 // la columna de días de atraso tiene que cuadrar con él. Si no cuadra, se prueba cada columna candidata y se queda la
 // que sí cuadra; si ninguna, se reporta para bloquear el import en vez de publicar una calidad de cartera falsa.
-function validateDpdColumn(headers: string[], rows: any[], mapping: Partial<Record<StandardLoanField, string>>, notes: MappingNote[], locked = false): DpdValidation | null {
+function validateDpdColumn(headers: string[], rows: any[], mapping: Partial<Record<StandardLoanField, string>>, notes: MappingNote[], locked = false, overrides: MappingOverrides = {}): DpdValidation | null {
   const evidenceHint = /(bucket|mora|atraso|retraso|cobranza|morosidad|dpd|antiguedad|vencid|estatus|status|estado|clasificacion|tramo|rango)/;
   const notEvidence = /(plazo|meses|residencia|producto|tasa|saldo|monto|importe|fecha|pagos|riesgo|modelo)/;
   const nonEmpty = (h: string) => rows.map(r => r?.[h]).filter(v => v !== null && v !== undefined && String(v).trim() !== '');
@@ -561,7 +609,7 @@ function validateDpdColumn(headers: string[], rows: any[], mapping: Partial<Reco
     .map(x => {
       const values = nonEmpty(x.h);
       const parsed = values.filter(v => typeof v === 'string' && dpdRangeFromText(v) !== null);
-      const strongShare = parsed.length ? parsed.filter(isStrongDpdText).length / parsed.length : 0;
+      const strongShare = parsed.length ? parsed.filter(value => isStrongDpdEvidence(value, x.h)).length / parsed.length : 0;
       return { h: x.h, coverage: values.length ? parsed.length / values.length : 0, strong: strongShare >= 0.5 };
     })
     .filter(x => x.coverage >= DPD_CONSISTENCY.minCoverage)
@@ -584,6 +632,7 @@ function validateDpdColumn(headers: string[], rows: any[], mapping: Partial<Reco
   // Columnas numéricas que podrían ser días de atraso (no montos), excepto la evidencia misma.
   const alternatives = headers
     .filter(h => h !== current && h !== evidence.h && !Object.values(mapping).includes(h))
+    .filter(h => !overrides[mappingHeaderKey(h)] && compatibleLoanTapeColumn('days_overdue', h))
     .filter(h => {
       const vals = nonEmpty(h).slice(0, 200).map(parseNumber).filter((v): v is number => v !== null);
       return vals.length >= 10 && vals.every(v => v >= 0 && v <= 3650 && Math.abs(v - Math.round(v)) < 1e-6);
@@ -602,17 +651,52 @@ function validateDpdColumn(headers: string[], rows: any[], mapping: Partial<Reco
   return current ? { ...currentCheck, evidenceHeader: evidence.h, dpdHeader: current, strong } : null;
 }
 
+// Business rule (2026-10-22): el PLAZO es el reportado por el archivo (en meses; "plazo en días/semanas/quincenas" se convierte);
+// si no viene, se calcula con inicio → vencimiento. Todo análisis de plazo usa termMonths() — nunca otra cuenta.
+export function termFromValue(raw: any, header: string): number | null {
+  const n = parseNumber(raw);
+  if (n === null || !Number.isFinite(n) || n <= 0) return null;
+  const h = normalize(header);
+  const months = /dias|days/.test(h) ? n / 30.4375 : /semana|week/.test(h) ? n / 4.345 : /quincena/.test(h) ? n / 2 : n;
+  // sin unidad se acepta hasta 3,700 (días): la regla de columna decide después si son días (mediana > 120)
+  const max = /(mes|month|mth|dia|day|semana|week|quincena)/.test(h) ? 600 : 3700;
+  return months > 0 && months <= max ? Math.round(months * 100) / 100 : null;
+}
+export function monthsBetweenISO(a: string | null | undefined, b: string | null | undefined): number | null {
+  if (!a || !b) return null;
+  const da = Date.parse(a), db = Date.parse(b);
+  if (!Number.isFinite(da) || !Number.isFinite(db) || db < da) return null;
+  return Math.round(((db - da) / 86400000 / 30.4375) * 100) / 100;
+}
+export function termMonths(r: Pick<StandardLoan, 'term_months' | 'start_date' | 'end_date'>): number | null {
+  return r.term_months && r.term_months > 0 ? r.term_months : monthsBetweenISO(r.start_date, r.end_date);
+}
+function addMonthsToISO(iso: string, months: number): string | null {
+  const d = new Date(iso + 'T00:00:00Z');
+  if (Number.isNaN(d.getTime())) return null;
+  d.setUTCMonth(d.getUTCMonth() + Math.round(months));
+  return d.toISOString().slice(0, 10);
+}
+// Completa plazo y vencimiento entre sí: plazo = inicio→vencimiento si falta; vencimiento = inicio + plazo si falta.
+export function completeTerms<T extends StandardLoan>(rows: T[]): T[] {
+  return rows.map(r => {
+    const term = r.term_months && r.term_months > 0 ? r.term_months : monthsBetweenISO(r.start_date, r.end_date);
+    const end = r.end_date || (r.start_date && term ? addMonthsToISO(r.start_date, term) : null);
+    return term === (r.term_months ?? null) && end === r.end_date ? r : { ...r, term_months: term, end_date: end };
+  });
+}
+
 export function standardizeLoanTape(rows: any[], fileName?: string, overrides: MappingOverrides = {}) {
   const headers = rows[0] ? Object.keys(rows[0]) : [];
   const { mapping, notes, capitalVigente, capitalVencido, overdueAmountHeader, installmentHeader, lockedDpd } = pickColumns(headers, rows, overrides);
-  const dpdValidation = validateDpdColumn(headers, rows, mapping, notes, lockedDpd);
+  const dpdValidation = validateDpdColumn(headers, rows, mapping, notes, lockedDpd, overrides);
   const fallbackFileDate = parseFileDate(fileName);
 
   const standardized: StandardLoan[] = rows.map(row => {
     const get = (key: StandardLoanField) => mapping[key] ? row[mapping[key] as string] : null;
     const capitalA = capitalVigente ? parseNumber(row[capitalVigente]) : null;
     const capitalB = capitalVencido ? parseNumber(row[capitalVencido]) : null;
-    const balance = capitalA !== null || capitalB !== null
+    const balance = capitalVigente && capitalVencido && (capitalA !== null || capitalB !== null)
       ? (capitalA || 0) + (capitalB || 0)
       : parseNumber(get('outstanding_balance'));
     const explicitDpd = parseNumber(get('days_overdue'));
@@ -644,6 +728,7 @@ export function standardizeLoanTape(rows: any[], fileName?: string, overrides: M
       currency: get('currency') ? String(get('currency')).trim() : 'MXN',
       industry: get('industry') ? String(get('industry')).trim() : null,
       purpose: get('purpose') ? String(get('purpose')).trim() : null,
+      term_months: termFromValue(get('term_months'), mapping.term_months || ''),
       state: get('state') ? String(get('state')).trim() : null,
       rate_base: rateBaseValue(row, headers),
       file_date: rowFileDate,
@@ -651,7 +736,38 @@ export function standardizeLoanTape(rows: any[], fileName?: string, overrides: M
   // Un renglón es crédito solo si trae algo que lo identifique (ID, cliente) o un saldo. Fórmulas copiadas hacia abajo
   // ("Meses", "Segmentación") dejaban filas fantasma; un renglón con SOLO un monto (sin ID, cliente ni saldo) es un
   // subtotal o un renglón vacío, no un crédito (Ventus: 9 "créditos" sin acreditado).
-  }).filter(row => [row.loan_id, row.client, row.outstanding_balance].some(v => v !== null && v !== undefined && v !== ''));
+  // Un 0 en ID/cliente/saldo es la celda vacía de una plantilla (Altea: 73 renglones en ceros), no un dato.
+  }).filter(row => [row.loan_id, row.client, row.outstanding_balance].some(v => v !== null && v !== undefined && v !== '' && v !== 0 && String(v).trim() !== '0'));
+
+  // Regla de negocio (2026-10-22): renglones de TOTALES sin etiqueta (Red Girasol sep-26: 3 renglones al pie sumaban $260M
+  // encima de los $242M reales; también Capital X, Kapital Flex, Astro, Gestiona, Peon, Oak, Omnicrédito, iLeasing).
+  const identified = standardized.filter(r => r.loan_id || r.client).length;
+  if (standardized.length >= 10 && identified / standardized.length >= 0.8) {
+    // Un renglón sin ID ni cliente es TOTAL solo si su saldo es la suma de los créditos de arriba (desde el subtotal anterior o
+    // desde el inicio), o si viene en el bloque de totales al pie (después de un total). Créditos reales sin ID se conservan.
+    const close = (a: number, b: number) => b > 0 && Math.abs(a - b) <= Math.max(1, b * 0.005);
+    let run = 0, grand = 0, footer = false; const drop = new Set<number>();
+    standardized.forEach((r, i) => {
+      const bal = r.outstanding_balance || 0;
+      if (r.loan_id || r.client) { if (!footer) { run += bal; grand += bal; } return; }
+      if (footer || close(bal, run) || close(bal, grand)) { drop.add(i); if (close(bal, grand)) footer = true; run = 0; return; }
+      run += bal; grand += bal;
+    });
+    if (drop.size) {
+      for (let i = standardized.length - 1; i >= 0; i--) if (drop.has(i)) standardized.splice(i, 1);
+      notes.push({ source_header: `${drop.size} renglón(es) sin ID ni cliente`, target_term: 'outstanding_balance', confidence: 'high', reasoning: 'Totales/subtotales descartados: su saldo es la suma de los créditos de arriba' });
+    }
+  }
+
+  // "Plazo" sin unidad: si la mediana pasa de 120 no son meses (10 años) sino días.
+  if (mapping.term_months && !/(mes|month|mth|dia|day|semana|week|quincena)/.test(normalize(mapping.term_months))) {
+    const vals = standardized.map(r => r.term_months).filter((v): v is number => v !== null && v !== undefined).sort((a, b) => a - b);
+    if (vals.length && vals[Math.floor(vals.length / 2)] > 120) {
+      standardized.forEach(r => { if (r.term_months) r.term_months = Math.round((r.term_months / 30.4375) * 100) / 100; });
+      const note = notes.find(n => n.target_term === 'term_months');
+      if (note) note.reasoning = `${note.reasoning} · en días (mediana > 120), convertido a meses`;
+    }
+  }
 
   return { standardized, mappingReport: notes, dpdValidation };
 }
@@ -696,14 +812,14 @@ function fmtPct(value: number) {
 }
 
 function trend(current: number, previous: number, higherIsWorse = false) {
-  if (!Number.isFinite(previous) || previous === 0 || Math.abs(current - previous) < 0.000001) return 'stable';
+  if (!Number.isFinite(current) || !Number.isFinite(previous) || Math.abs(current - previous) < 0.000001) return 'stable';
   const up = current > previous;
   if (higherIsWorse) return up ? 'down' : 'up';
   return up ? 'up' : 'down';
 }
 
 function fmtChange(current: number, previous: number, kind: 'money' | 'pct' | 'number') {
-  if (!Number.isFinite(previous) || previous === 0) return undefined;
+  if (!Number.isFinite(current) || !Number.isFinite(previous)) return undefined;
   const delta = current - previous;
   if (kind === 'money') return `${delta >= 0 ? '+' : ''}${fmtMoney(delta)}`;
   if (kind === 'pct') return `${delta >= 0 ? '+' : ''}${(delta * 100).toFixed(2)} pp`;
@@ -1206,13 +1322,13 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
   const pq: any = quality(previousRows);
   const dpd = latestIsSummary ? [] : dpdDistribution(latest);
   const total = sum(latest);
-  const previousTotal = sum(previousRows);
+  const previousTotal = previousRows.length ? sum(previousRows) : null;
   const loanCount = latestIsSummary ? null : new Set(latest.map(r => r.loan_id).filter(Boolean)).size;
   const latestPeriod = latest[0]?.file_date || null;
   const registrosLatest = new Set(analysisRows.filter(r => r.file_date === latestPeriod).map(r => r.loan_id).filter(Boolean)).size;
-  const previousLoanCount = new Set(previousRows.map(r => r.loan_id).filter(Boolean)).size;
+  const previousLoanCount = previousRows.length ? new Set(previousRows.map(r => r.loan_id).filter(Boolean)).size : null;
   const clientCount = latestIsSummary ? null : new Set(latest.map(r => r.client).filter(Boolean)).size;
-  const previousClientCount = new Set(previousRows.map(r => r.client).filter(Boolean)).size;
+  const previousClientCount = previousRows.length ? new Set(previousRows.map(r => r.client).filter(Boolean)).size : null;
   const validation = validate(selectedRows);
   const concentrations = {
     by_client: latestIsSummary ? [] : groupBy(latest, 'client', 20),
@@ -1222,20 +1338,22 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
     buckets_outstanding: buckets(latest, 'outstanding_balance'),
     buckets_amount: buckets(latest, 'amount'),
   };
-  const vencidaPct = latestIsSummary ? null : q.vencida?.pct || 0;
-  const atrasadaPct = latestIsSummary ? null : q.atrasada?.pct || 0;
-  const previousVencidaPct = pq.vencida?.pct || 0;
-  const previousAtrasadaPct = pq.atrasada?.pct || 0;
+  const riskAvailable = canAssessLoanTapeRisk(latest);
+  const previousRiskAvailable = canAssessLoanTapeRisk(previousRows);
+  const vencidaPct = riskAvailable ? q.vencida?.pct || 0 : null;
+  const atrasadaPct = riskAvailable ? q.atrasada?.pct || 0 : null;
+  const previousVencidaPct = previousRiskAvailable ? pq.vencida?.pct || 0 : null;
+  const previousAtrasadaPct = previousRiskAvailable ? pq.atrasada?.pct || 0 : null;
   const maxClientPct = concentrations.by_client[0]?.pct || 0;
-  const previousMaxClientPct = groupBy(previousRows, 'client', 1)[0]?.pct || 0;
-  const weightedDpd = weightedAverage(latest, 'days_overdue');
-  const previousWeightedDpd = weightedAverage(previousRows, 'days_overdue');
+  const previousMaxClientPct = groupBy(previousRows, 'client', 1)[0]?.pct ?? null;
+  const weightedDpd = riskAvailable ? weightedAverage(latest, 'days_overdue') : null;
+  const previousWeightedDpd = previousRiskAvailable ? weightedAverage(previousRows, 'days_overdue') : null;
   const weightedRate = weightedAverage(latest, 'interest_rate');
   const previousWeightedRate = weightedAverage(previousRows, 'interest_rate');
   const top10Pct = latestIsSummary ? null : topShare(latest, 10); // los 10 CRÉDITOS más grandes
   const top10ClientsPct = latestIsSummary ? null : concentrations.by_client.slice(0, 10).reduce((a, c) => a + c.pct, 0); // los 10 CLIENTES más grandes
   const zeroDpdPct = latestIsSummary ? 0 : dpd.find(d => d.bucket === '0 dias')?.pct || 0;
-  const previousTop10Pct = topShare(previousRows, 10);
+  const previousTop10Pct = previousRows.length ? topShare(previousRows, 10) : null;
   const missingDpdPct = latestIsSummary ? 0 : q.sin_dato?.pct || 0;
   const highValidation = validation.filter(item => item.severity === 'high');
   const validationPenalty = Math.min(15, highValidation.length / Math.max(selectedRows.length, 1) * 20);
@@ -1249,7 +1367,7 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
   const overallStatus = (vencidaPct || 0) > RISK_THRESHOLDS.vencidaAlert || riskScore >= 70 ? 'critical' : (vencidaPct || 0) >= RISK_THRESHOLDS.vencidaWarn || (atrasadaPct || 0) > RISK_THRESHOLDS.atrasadaWarn || riskScore >= 40 ? 'warning' : 'good';
   const dataProfile = buildLoanTapeDataProfile(selectedRows, selectedMappingReport);
   const anomalySet: any = latestIsSummary ? {} : anomalies(activeOrSelected);
-  const trendDirection = previousRows.length
+  const trendDirection = riskAvailable && previousRiskAvailable
     ? trend(((vencidaPct || 0) * 2) + (atrasadaPct || 0) + maxClientPct, (previousVencidaPct * 2) + previousAtrasadaPct + previousMaxClientPct, true)
     : 'stable';
 
@@ -1265,8 +1383,10 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
   const topClient = concentrations.by_client[0];
   const deteriorationIds = new Set((anomalySet.dpd_deterioration || []).map((item: any) => item.loan_id));
   const deteriorationBalance = sum(latest.filter(row => row.loan_id && deteriorationIds.has(row.loan_id)));
+  const previousDpdIds = new Set(previousRows.filter(row => row.loan_id && row.id_source !== 'inferred' && classifyDpd(row.days_overdue) !== 'sin_dato').map(row => row.loan_id));
+  const comparableDpd = riskAvailable && previousRiskAvailable && latest.some(row => row.loan_id && row.id_source !== 'inferred' && classifyDpd(row.days_overdue) !== 'sin_dato' && previousDpdIds.has(row.loan_id));
   const comparisonText = previous
-    ? ` Contra ${previous}, el saldo cambió ${fmtChange(total, previousTotal, 'money') || 'sin variación calculable'}, la cartera vencida ${fmtChange(vencidaPct, previousVencidaPct, 'pct') || 'sin variación calculable'} y ${anomalySet.dpd_deterioration?.length || 0} créditos deterioraron DPD por ${fmtMoney(deteriorationBalance)}.`
+    ? ` Contra ${previous}, el saldo cambió ${fmtChange(total, previousTotal, 'money') || 'sin variación calculable'}, la cartera vencida ${fmtChange(vencidaPct, previousVencidaPct, 'pct') || 'sin variación calculable'}${comparableDpd ? ` y ${anomalySet.dpd_deterioration?.length || 0} créditos deterioraron DPD por ${fmtMoney(deteriorationBalance)}` : '; sin comparativo de DPD por crédito'}.`
     : ' No existe un corte anterior comparable; la tendencia se habilitará al cargar otro periodo.';
   const concentrationText = topClient
     ? ` El mayor cliente es ${topClient.name} con ${fmtPct(topClient.pct)} del saldo; los 10 clientes más grandes concentran ${fmtPct(top10ClientsPct || 0)} y los 10 créditos más grandes ${fmtPct(top10Pct || 0)}.`
@@ -1276,9 +1396,9 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
     : null;
 
   return {
-    overallStatus,
-    riskScore,
-    executiveSummary: summaryText || `Cartera de ${loanCount} créditos vivos (${liveLoansDetail(Math.max(registrosLatest, loanCount || 0), loanCount || 0)}) y ${clientCount} clientes por ${fmtMoney(total)}: vigente ${fmtPct(q.vigente?.pct || 0)} (0-${QUALITY_RULES.vigenteMaxDpd} DPD; ${fmtPct(zeroDpdPct)} al corriente), atrasada ${fmtPct(atrasadaPct || 0)}, vencida ${fmtPct(vencidaPct || 0)}${missingDpdPct ? ` y ${fmtPct(missingDpdPct)} sin DPD` : ''}.${concentrationText}${comparisonText}`,
+    overallStatus: riskAvailable ? overallStatus : 'neutral',
+    riskScore: riskAvailable ? riskScore : null,
+    executiveSummary: summaryText || `Cartera de ${loanCount} créditos vivos (${liveLoansDetail(Math.max(registrosLatest, loanCount || 0), loanCount || 0)}) y ${clientCount} clientes por ${fmtMoney(total)}: ${riskAvailable ? `vigente ${fmtPct(q.vigente?.pct || 0)} (0-${QUALITY_RULES.vigenteMaxDpd} DPD; ${fmtPct(zeroDpdPct)} al corriente), atrasada ${fmtPct(atrasadaPct)}, vencida ${fmtPct(vencidaPct)}` : 'mora y riesgo no evaluables por falta de cobertura de DPD'}${missingDpdPct ? ` y ${fmtPct(missingDpdPct)} sin DPD` : ''}.${concentrationText}${comparisonText}`,
     trendDirection,
     portfolioQuality: q,
     dpd_distribution: dpd,
@@ -1289,12 +1409,12 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
       { name: 'Saldo total outstanding', latestValue: fmtMoney(total), previousValue: previousRows.length ? fmtMoney(previousTotal) : undefined, change: fmtChange(total, previousTotal, 'money'), trend: trend(total, previousTotal), status: 'neutral', congruent: true },
       { name: 'Créditos vivos (sin liquidados)', latestValue: loanCount === null ? 'N/D' : String(loanCount), previousValue: previousRows.length && loanCount !== null ? String(previousLoanCount) : undefined, change: loanCount === null ? undefined : fmtChange(loanCount, previousLoanCount, 'number'), trend: loanCount === null ? 'stable' : trend(loanCount, previousLoanCount), status: 'good', congruent: true },
       { name: 'Numero de clientes', latestValue: clientCount === null ? 'N/D' : String(clientCount), previousValue: previousRows.length && clientCount !== null ? String(previousClientCount) : undefined, change: clientCount === null ? undefined : fmtChange(clientCount, previousClientCount, 'number'), trend: clientCount === null ? 'stable' : trend(clientCount, previousClientCount), status: 'good', congruent: true },
-      { name: '% cartera vencida', latestValue: vencidaPct === null ? 'N/D' : fmtPct(vencidaPct), previousValue: previousRows.length && vencidaPct !== null ? fmtPct(previousVencidaPct) : undefined, change: vencidaPct === null ? undefined : fmtChange(vencidaPct, previousVencidaPct, 'pct'), trend: vencidaPct === null ? 'stable' : trend(vencidaPct, previousVencidaPct, true), status: vencidaPct !== null && vencidaPct > RISK_THRESHOLDS.vencidaAlert ? 'critical' : vencidaPct !== null && vencidaPct >= RISK_THRESHOLDS.vencidaWarn ? 'warning' : 'good', congruent: true },
-      { name: '% cartera atrasada', latestValue: atrasadaPct === null ? 'N/D' : fmtPct(atrasadaPct), previousValue: previousRows.length && atrasadaPct !== null ? fmtPct(previousAtrasadaPct) : undefined, change: atrasadaPct === null ? undefined : fmtChange(atrasadaPct, previousAtrasadaPct, 'pct'), trend: atrasadaPct === null ? 'stable' : trend(atrasadaPct, previousAtrasadaPct, true), status: atrasadaPct !== null && atrasadaPct > RISK_THRESHOLDS.atrasadaWarn ? 'warning' : 'good', congruent: true },
+      { name: '% cartera vencida', latestValue: vencidaPct === null ? 'N/D' : fmtPct(vencidaPct), previousValue: previousRows.length ? previousVencidaPct === null ? 'N/D' : fmtPct(previousVencidaPct) : undefined, change: vencidaPct === null ? undefined : fmtChange(vencidaPct, previousVencidaPct, 'pct'), trend: vencidaPct === null ? 'stable' : trend(vencidaPct, previousVencidaPct, true), status: vencidaPct === null ? 'neutral' : vencidaPct > RISK_THRESHOLDS.vencidaAlert ? 'critical' : vencidaPct !== null && vencidaPct >= RISK_THRESHOLDS.vencidaWarn ? 'warning' : 'good', congruent: true },
+      { name: '% cartera atrasada', latestValue: atrasadaPct === null ? 'N/D' : fmtPct(atrasadaPct), previousValue: previousRows.length ? previousAtrasadaPct === null ? 'N/D' : fmtPct(previousAtrasadaPct) : undefined, change: atrasadaPct === null ? undefined : fmtChange(atrasadaPct, previousAtrasadaPct, 'pct'), trend: atrasadaPct === null ? 'stable' : trend(atrasadaPct, previousAtrasadaPct, true), status: atrasadaPct === null ? 'neutral' : atrasadaPct > RISK_THRESHOLDS.atrasadaWarn ? 'warning' : 'good', congruent: true },
       { name: 'Concentracion max cliente', latestValue: fmtPct(maxClientPct), previousValue: previousRows.length ? fmtPct(previousMaxClientPct) : undefined, change: fmtChange(maxClientPct, previousMaxClientPct, 'pct'), trend: trend(maxClientPct, previousMaxClientPct, true), status: maxClientPct > RISK_THRESHOLDS.clientConcentrationAlert ? 'critical' : maxClientPct > RISK_THRESHOLDS.clientConcentrationWarn ? 'warning' : 'good', congruent: true },
       { name: 'Concentracion Top 10 clientes', latestValue: top10ClientsPct === null ? 'N/D' : fmtPct(top10ClientsPct), previousValue: undefined, change: undefined, trend: 'stable', status: top10ClientsPct !== null && top10ClientsPct > RISK_THRESHOLDS.top10Alert ? 'critical' : top10ClientsPct !== null && top10ClientsPct > RISK_THRESHOLDS.top10Warn ? 'warning' : 'good', congruent: true },
       { name: 'Concentracion Top 10 creditos', latestValue: top10Pct === null ? 'N/D' : fmtPct(top10Pct), previousValue: previousRows.length && top10Pct !== null ? fmtPct(previousTop10Pct) : undefined, change: top10Pct === null ? undefined : fmtChange(top10Pct, previousTop10Pct, 'pct'), trend: top10Pct === null ? 'stable' : trend(top10Pct, previousTop10Pct, true), status: top10Pct !== null && top10Pct > RISK_THRESHOLDS.top10Alert ? 'critical' : top10Pct !== null && top10Pct > RISK_THRESHOLDS.top10Warn ? 'warning' : 'good', congruent: true },
-      { name: 'DPD ponderado por saldo', latestValue: weightedDpd === null ? 'N/D' : `${weightedDpd.toFixed(2)} dias`, previousValue: previousWeightedDpd === null ? undefined : `${previousWeightedDpd.toFixed(2)} dias`, change: weightedDpd !== null && previousWeightedDpd !== null ? fmtChange(weightedDpd, previousWeightedDpd, 'number') : undefined, trend: weightedDpd !== null && previousWeightedDpd !== null ? trend(weightedDpd, previousWeightedDpd, true) : 'stable', status: weightedDpd !== null && weightedDpd > RISK_THRESHOLDS.waDpdAlert ? 'critical' : weightedDpd !== null && weightedDpd > RISK_THRESHOLDS.waDpdWarn ? 'warning' : 'good', congruent: true },
+      { name: 'DPD ponderado por saldo', latestValue: weightedDpd === null ? 'N/D' : `${weightedDpd.toFixed(2)} dias`, previousValue: previousWeightedDpd === null ? undefined : `${previousWeightedDpd.toFixed(2)} dias`, change: weightedDpd !== null && previousWeightedDpd !== null ? fmtChange(weightedDpd, previousWeightedDpd, 'number') : undefined, trend: weightedDpd !== null && previousWeightedDpd !== null ? trend(weightedDpd, previousWeightedDpd, true) : 'stable', status: weightedDpd === null ? 'neutral' : weightedDpd > RISK_THRESHOLDS.waDpdAlert ? 'critical' : weightedDpd !== null && weightedDpd > RISK_THRESHOLDS.waDpdWarn ? 'warning' : 'good', congruent: true },
       { name: 'Tasa ponderada por saldo', latestValue: weightedRate === null ? 'N/D' : fmtPct(weightedRate), previousValue: previousWeightedRate === null ? undefined : fmtPct(previousWeightedRate), change: weightedRate !== null && previousWeightedRate !== null ? `${weightedRate - previousWeightedRate >= 0 ? '+' : ''}${((weightedRate - previousWeightedRate) * 100).toFixed(2)} pp` : undefined, trend: weightedRate !== null && previousWeightedRate !== null ? trend(weightedRate, previousWeightedRate) : 'stable', status: 'good', congruent: true },
     ].concat(latestIsSummary ? [] : imorMetricRows(latest, previousRows))),
     findings,
@@ -1309,15 +1429,17 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
 // IMOR 90+ / 30+ total y por antigüedad (<16, 16-35, 36+ meses) contra el corte anterior.
 function imorMetricRows(latest: StandardLoan[], previous: StandardLoan[]) {
   const cur = imorBreakdown(latest);
+  const currentAvailable = canAssessLoanTapeRisk(latest);
+  const previousAvailable = canAssessLoanTapeRisk(previous);
   const prev = previous.length ? imorBreakdown(previous) : [];
   const rows: any[] = [];
   cur.filter(r => r.label !== 'Sin fecha de originación').forEach(r => {
     const p = prev.find(x => x.label === r.label);
     (['imor90', 'imor30'] as const).forEach(k => {
-      const v = r[k]; const pv = p ? p[k] : null;
+      const v = currentAvailable ? r[k] : null; const pv = previousAvailable && p ? p[k] : null;
       const name = `${k === 'imor90' ? 'IMOR 90+' : 'IMOR 30+'} · ${r.label === 'Total cartera' ? 'total' : r.label}`;
       rows.push({
-        name, latestValue: v === null ? 'N/D' : fmtPct(v), previousValue: pv === null || pv === undefined ? undefined : fmtPct(pv),
+        name, latestValue: v === null ? 'N/D' : fmtPct(v), previousValue: pv === null || pv === undefined ? previous.length ? 'N/D' : undefined : fmtPct(pv),
         change: v !== null && pv !== null && pv !== undefined ? fmtChange(v, pv, 'pct') : undefined,
         trend: v !== null && pv !== null && pv !== undefined ? trend(v, pv, true) : 'stable',
         status: v === null ? 'neutral' : k === 'imor90' ? (v > RISK_THRESHOLDS.vencidaAlert ? 'critical' : v >= RISK_THRESHOLDS.vencidaWarn ? 'warning' : 'good') : (v > RISK_THRESHOLDS.atrasadaWarn ? 'warning' : 'good'),
@@ -1341,6 +1463,15 @@ function withThresholds<T extends { name: string; contractLimit?: string }>(metr
   const byName = (name: string) => METRIC_THRESHOLDS[name]
     || (name.startsWith('IMOR 90+') ? METRIC_THRESHOLDS['% cartera vencida'] : name.startsWith('IMOR 30+') ? `Atención >${pctTxt(RISK_THRESHOLDS.atrasadaWarn)}` : undefined);
   return metrics.map(m => (byName(m.name) ? { ...m, contractLimit: byName(m.name) } : m));
+}
+
+// Sin detalle y cobertura de DPD no se puede afirmar que el riesgo de cartera es bueno.
+export function canAssessLoanTapeRisk(rows: StandardLoan[]): boolean {
+  const active = activeRows(rows);
+  if (!active.length || active.some(row => row.source_granularity && row.source_granularity !== 'loan')) return false;
+  const total = active.reduce((sum, row) => sum + (row.outstanding_balance || 0), 0);
+  const known = active.filter(row => classifyDpd(row.days_overdue) !== 'sin_dato').reduce((sum, row) => sum + (row.outstanding_balance || 0), 0);
+  return total > 0 && known / total >= TAPE_MIN_DPD_COVERAGE;
 }
 
 // La tabla de métricas compara contra el corte inmediato anterior: por eso se calcula con TODOS los tapes del

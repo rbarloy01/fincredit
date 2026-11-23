@@ -1,5 +1,12 @@
+import { replaceStatementTypes } from '../../lib/statementVersions';
+import { mergeAccountRows, undoAccountMerge, type AccountMergeSnapshot } from '../../lib/accountRowMerge';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import AccountFeedbackPanel from './AccountFeedbackPanel';
+import ConceptEditor from './ConceptEditor';
+import { incomeStatementVerticalBase, incomeStatementVerticalValue, incomeStatementVerticalPercent } from '../../lib/incomeStatementVertical';
+import { withFinancialCalculation, financialCalculationValue } from '../../lib/financialCalculation';
+import { indexFinancialStatementValues } from '../../lib/financialStatementValues';
+import { formatStandardMetricValue } from '../../lib/covenantFormat';
 import { db, FinancialStatement_DB, Covenant_DB } from '../../db/index';
 import { Session } from '../../services/auth';
 import { AISettings, extractFinancials, settingsForTask } from '../../services/ai';
@@ -9,7 +16,7 @@ import type { DefinedConcept, VerticalBaseConfig, StatementReconciliation } from
 import { loadExportModule } from '../../lib/exportLoader';
 import { reserveDownloadTarget } from '../../lib/browserDownload';
 import { CartesianGrid, LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
-import { evaluateFormula, formulaLabel, standardRatios } from '../../lib/financialMetrics';
+import { evaluateDefinedConcept, formulaLabel, standardRatios } from '../../lib/financialMetrics';
 import WorkingOverlay from '../common/WorkingOverlay';
 import { parseFinancialNumber } from '../../lib/numberParsing';
 import { classifyAccount, normalizeAccountName, reassignAccountItems, type AccountSegment } from '../../lib/accountClassification';
@@ -109,7 +116,7 @@ function mergeReviewStatements(statements: ReviewStatement[]): ReviewStatement[]
       periodDate: existing.periodDate || statement.periodDate,
       fileName: Array.from(fileNames).join(', '),
       sourceDocumentId: existing.sourceDocumentId || statement.sourceDocumentId,
-      items: mergeRawItems([...existing.items, ...statement.items]),
+      items: replaceStatementTypes(existing.items, statement.items),
     });
   }
 
@@ -136,11 +143,10 @@ function mergeRawItems(items: RawItem[]): RawItem[] {
       byAccount.set(key, { ...item, value: Number(item.value) || 0 });
       continue;
     }
-    const existingValue = Number(existing.value) || 0;
     const incomingValue = Number(item.value) || 0;
     byAccount.set(key, {
       ...existing,
-      value: existingValue === incomingValue ? existingValue : existingValue + incomingValue,
+      value: incomingValue,
       sectionPath: existing.sectionPath || item.sectionPath || null,
       statementType: existing.statementType || item.statementType || 'otro',
     });
@@ -263,7 +269,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
   const [editingRow, setEditingRow] = useState<{ key: string; name: string; statementType: StatementType } | null>(null);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(new Set());
   const [merging, setMerging] = useState(false);
-  const [lastMergeSnapshot, setLastMergeSnapshot] = useState<{ id: string; rawLineItems: RawItem[] }[] | null>(null);
+  const [lastMergeSnapshot, setLastMergeSnapshot] = useState<{ id: string; change: AccountMergeSnapshot<RawItem> }[] | null>(null);
   const [addingAccountOpen, setAddingAccountOpen] = useState(false);
   const [newAccountName, setNewAccountName] = useState('');
   const [newAccountType, setNewAccountType] = useState<StatementType>('balance_general');
@@ -280,10 +286,8 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
   const [accountMappings, setAccountMappings] = useState<Record<string, MappedField | ''>>({});
   const [verticalBaseOverrides, setVerticalBaseOverrides] = useState<VerticalBaseConfig>({});
   const [concepts, setConcepts] = useState<DefinedConcept[]>([]);
-  const [conceptName, setConceptName] = useState('');
-  const [conceptTokens, setConceptTokens] = useState<string[]>([]);
-  const [selectedConceptAccount, setSelectedConceptAccount] = useState('');
-  const [conceptNumber, setConceptNumber] = useState('');
+  const [savingConcept, setSavingConcept] = useState(false);
+  const [conceptError, setConceptError] = useState('');
   const [hiddenPeriodIds, setHiddenPeriodIds] = useState<Record<string, boolean>>({});
   const [chartMetrics, setChartMetrics] = useState<Record<string, boolean>>({
     revenue: true,
@@ -332,38 +336,46 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
   };
 
   const mergeSelectedRows = async (targetName: string, targetStatementType: StatementType) => {
-    const keysToMerge = selectedRowKeys;
+    if (merging || !targetName.trim()) return;
+    const keysToMerge = new Set<string>(selectedRowKeys);
     setMerging(true);
+    const snapshot: { id: string; change: AccountMergeSnapshot<RawItem> }[] = [];
     try {
-      const snapshot: { id: string; rawLineItems: RawItem[] }[] = [];
-      for (const stmt of statements) {
-        const matching = stmt.rawLineItems.filter(item => keysToMerge.has(`${item.statementType || 'otro'}||${item.name}`));
-        if (matching.length === 0) continue;
-        snapshot.push({ id: stmt.id, rawLineItems: stmt.rawLineItems });
-        const rest = stmt.rawLineItems.filter(item => !keysToMerge.has(`${item.statementType || 'otro'}||${item.name}`));
-        const mergedValue = matching.reduce((sum, item) => sum + (item.value || 0), 0);
-        const mergedItem = { ...matching[0], name: targetName, statementType: targetStatementType, value: mergedValue };
-        await db.updateStatement(stmt.id, { rawLineItems: [...rest, mergedItem] });
+      const current = await db.getStatements(clientId, { consolidate: false });
+      for (const stmt of current) {
+        const change = mergeAccountRows(stmt.rawLineItems, keysToMerge, targetName.trim(), targetStatementType);
+        if (!change) continue;
+        await db.updateStatement(stmt.id, { rawLineItems: change.after });
+        snapshot.push({ id: stmt.id, change });
+        setLastMergeSnapshot([...snapshot]);
       }
-      setLastMergeSnapshot(snapshot);
       setSelectedRowKeys(new Set());
-      await loadStatements();
+    } catch (error) {
+      alert(`No se pudo completar la fusión. ${error instanceof Error ? error.message : ''}`);
     } finally {
-      setMerging(false);
+      try { await loadStatements(); } finally { setMerging(false); }
     }
   };
 
   const undoLastMerge = async () => {
-    if (!lastMergeSnapshot) return;
+    if (!lastMergeSnapshot || merging) return;
     setMerging(true);
     try {
+      const plans = [];
       for (const entry of lastMergeSnapshot) {
-        await db.updateStatement(entry.id, { rawLineItems: entry.rawLineItems });
+        const current = await db.getStatementById(entry.id);
+        if (!current) throw new Error('Ya no existe uno de los estados financieros.');
+        plans.push({ entry, items: undoAccountMerge(current.rawLineItems, entry.change) });
+      }
+      for (const { entry, items } of plans) {
+        await db.updateStatement(entry.id, { rawLineItems: items });
+        setLastMergeSnapshot(prev => prev?.filter(item => item.id !== entry.id) || null);
       }
       setLastMergeSnapshot(null);
-      await loadStatements();
+    } catch (error) {
+      alert(`No se pudo deshacer la fusión. ${error instanceof Error ? error.message : ''}`);
     } finally {
-      setMerging(false);
+      try { await loadStatements(); } finally { setMerging(false); }
     }
   };
 
@@ -619,16 +631,18 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
     void db.setClientSetting(clientId, verticalBaseStorageKey, next);
   };
 
-  const persistConcepts = (next: DefinedConcept[]) => {
-    setConcepts(next);
-    void db.setClientSetting(clientId, conceptsStorageKey, next);
-  };
-
-  const addConcept = () => {
-    if (!conceptName.trim() || conceptTokens.length === 0) return;
-    persistConcepts([...concepts, { id: crypto.randomUUID(), name: conceptName.trim(), tokens: conceptTokens }]);
-    setConceptName('');
-    setConceptTokens([]);
+  const persistConcepts = async (next: DefinedConcept[]) => {
+    setSavingConcept(true); setConceptError('');
+    try {
+      await db.setClientSetting(clientId, conceptsStorageKey, next);
+      setConcepts(next);
+      const refreshed = [...statements];
+      setStatements(refreshed); onStatementsChange(refreshed);
+      return true;
+    } catch (error: any) {
+      setConceptError(`No se pudo guardar el concepto: ${error?.message || 'intenta de nuevo'}`);
+      return false;
+    } finally { setSavingConcept(false); }
   };
 
   const extractFile = async (file: File) => {
@@ -743,12 +757,12 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
       for (const statement of review.statements) {
         const existing = existingStatements.find(saved => saved.periodDate === statement.periodDate);
         if (existing) {
-          const rawLineItems = mergeRawItems([...existing.rawLineItems, ...statement.items]);
+          const rawLineItems = replaceStatementTypes(existing.rawLineItems, mergeRawItems(statement.items));
           await db.updateStatement(existing.id, {
-            sourceDocumentId: existing.sourceDocumentId || statement.sourceDocumentId,
-            sourceCompanyName: existing.sourceCompanyName || review.companyName,
+            sourceDocumentId: statement.sourceDocumentId || existing.sourceDocumentId,
+            sourceCompanyName: review.companyName || existing.sourceCompanyName,
             documentType: joinUnique([existing.documentType, review.documentType]) || existing.documentType || review.documentType,
-            period: existing.period || statement.period,
+            period: statement.period || existing.period,
             periodDate: existing.periodDate || statement.periodDate,
             fileName: joinUnique([existing.fileName, statement.fileName || review.fileName]),
             rawLineItems,
@@ -891,7 +905,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
     let active = true;
     loadExportModule().then(mod => {
       if (!active) return;
-      setReconciliations(visibleStatements.map(stmt => mod.computeStatementReconciliation(stmt, verticalBaseOverrides, concepts)));
+      setReconciliations(withFinancialCalculation(() => visibleStatements.map(stmt => mod.computeStatementReconciliation(stmt, verticalBaseOverrides, concepts))));
     });
     return () => { active = false; };
   }, [visibleStatements, verticalBaseOverrides, concepts]);
@@ -908,14 +922,15 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
     return out;
   }, [visibleStatements, statements, reconciliationByStatementId]);
   const latest = ratioStatements.at(-1) || visibleStatements.at(-1) || statements.at(-1);
-  const latestRatios = latest ? standardRatios(latest, statements) : [];
+  const latestRatios = useMemo(() => withFinancialCalculation(() => latest ? standardRatios(latest, statements) : []), [latest, statements, concepts]);
+  const statementValues = useMemo(() => indexFinancialStatementValues(statements), [statements]);
+  const conceptValues = useMemo(() => withFinancialCalculation(() => new Map(concepts.map(concept => [concept.id, new Map(visibleStatements.map(statement => [statement, evaluateDefinedConcept(concept, statement)]))]))), [concepts, visibleStatements, statements]);
   const uploadedFiles = new Set(statements.map(s => s.fileName).filter(Boolean));
   const conceptLabels: Record<string, string> = {};
   allNames.forEach(key => {
     const [statementType, name] = key.split('||');
     conceptLabels[`account:${statementType}::${name}`] = name;
   });
-  const conceptFormula = conceptTokens.length ? `expr:${JSON.stringify(conceptTokens)}` : '';
   const chartMetricFormat = Object.fromEntries(CHART_METRIC_DEFS.map(([key, , , format]) => [key, format])) as Record<string, ChartMetricFormat>;
   const selectedChartMetricDefs = CHART_METRIC_DEFS.filter(([key]) => chartMetrics[key]);
   const chartHasMoney = selectedChartMetricDefs.some(([, , , format]) => format === 'money');
@@ -923,11 +938,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
   const chartHasPct = selectedChartMetricDefs.some(([, , , format]) => format === 'pct');
   const chartAxisForFormat = (format: ChartMetricFormat) => format === 'money' ? 'money' : format;
   const formatMetricValue = (key: string, value: number) => {
-    const format = chartMetricFormat[key];
-    if (format === 'money') return fmtMoney(value);
-    if (format === 'pct') return fmtPct(value);
-    if (format === 'ratio') return fmtRatio(value);
-    return fmtNum(value);
+    return formatStandardMetricValue(key, value);
   };
   const formatChartAxisValue = (value: number, format: ChartMetricFormat) => {
     if (format === 'money') return fmtCompact(value);
@@ -935,22 +946,20 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
     if (format === 'ratio') return fmtRatio(value);
     return fmtNum(value);
   };
-  const chartData = useMemo(() => ratioStatements.map(stmt => {
+  const chartData = useMemo(() => withFinancialCalculation(() => ratioStatements.map(stmt => {
     const ratios = standardRatios(stmt, statements);
     const row: Record<string, string | number | null> = { period: stmt.period };
     CHART_METRIC_DEFS.forEach(([key]) => { row[key] = ratios.find(r => r.key === key)?.value ?? null; });
     return row;
-  }), [ratioStatements, statements]);
+  })), [ratioStatements, statements, concepts]);
   const previous = visibleStatements.length > 1 ? visibleStatements.at(-2) : undefined;
   const valueFor = (stmt: FinancialStatement_DB | undefined, key: string) => {
     if (!stmt) return null;
-    const matches = stmt.rawLineItems.filter(i => `${i.statementType || 'otro'}||${i.name}` === key);
-    if (matches.length === 0) return null;
-    return matches.reduce((sum, item) => sum + (Number(item.value) || 0), 0);
+    return statementValues.get(stmt)?.get(key) ?? null;
   };
   const verticalBaseSegments = ['Estado de Resultados'] as const;
   const verticalBaseDefaultLabel: Record<string, string> = {
-    'Estado de Resultados': 'Auto: Ingresos / Ventas',
+    'Estado de Resultados': 'Auto: Ventas / Ingresos del negocio',
   };
   const segmentForKey = (key: string) => {
     const [statementType, name] = key.split('||');
@@ -958,24 +967,20 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
   };
   const verticalBase = (stmt: FinancialStatement_DB | undefined, statementType: string, segment?: string) => {
     if (!stmt) return null;
-    const find = (names: string[]) => stmt.rawLineItems.find(i => {
-      const n = normalizeName(i.name);
-      return names.some(name => n.includes(normalizeName(name)));
-    })?.value ?? null;
-    if (statementType === 'balance_general' || segment === 'ACTIVO' || segment === 'PASIVO' || segment === 'CAPITAL' || segment === 'Balance General sin clasificar') {
-      return stmt.mappedData.totalAssets || find(['suma del activo', 'total activo', 'activos totales']);
-    }
+    return financialCalculationValue(stmt, `financialPanel:verticalBase:${statementType}:${segment || ''}`, () => {
+      const find = (names: string[]) => stmt.rawLineItems.find(i => {
+        const n = normalizeName(i.name);
+        return names.some(name => n.includes(normalizeName(name)));
+      })?.value ?? null;
+      if (statementType === 'balance_general' || segment === 'ACTIVO' || segment === 'PASIVO' || segment === 'CAPITAL' || segment === 'Balance General sin clasificar') {
+        return stmt.mappedData.totalAssets || find(['suma del activo', 'total activo', 'activos totales']);
+      }
 
-    const customKey = segment ? verticalBaseOverrides[segment] : '';
-    if (customKey) {
-      const custom = customKey.startsWith('concept:')
-        ? evaluateFormula(`expr:${JSON.stringify(concepts.find(c => c.id === customKey.slice('concept:'.length))?.tokens || [])}`, stmt)
-        : valueFor(stmt, customKey);
-      if (custom !== null) return custom;
-    }
-    if (segment === 'Estado de Resultados') return find(['total ingresos', 'ingresos', 'ventas']);
-    if (statementType === 'estado_resultados') return find(['total ingresos', 'ingresos', 'ventas']);
-    return null;
+      if (segment === 'Estado de Resultados' || statementType === 'estado_resultados') {
+        return incomeStatementVerticalValue(stmt, verticalBaseOverrides['Estado de Resultados'] || '', concepts);
+      }
+      return null;
+    });
   };
   const segmentFor = (key: string) => {
     const override = rowLayout.segmentOverride[key];
@@ -993,20 +998,20 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
       return ra !== rb ? ra - rb : defaultKeys.indexOf(a) - defaultKeys.indexOf(b);
     });
   };
-  const analysisRows = useMemo(() => visibleNames
+  const analysisRows = useMemo(() => withFinancialCalculation(() => visibleNames
     .map(key => {
       const [statementType, name] = key.split('||');
       const latestValue = valueFor(latest, key);
       const previousValue = valueFor(previous, key);
       const segment = segmentFor(key);
       const base = verticalBase(latest, statementType, segment);
-      const vertical = latestValue !== null && base ? latestValue / base : null;
+      const vertical = incomeStatementVerticalPercent(latestValue, base);
       const horizontal = latestValue !== null && previousValue !== null && previousValue !== 0 ? (latestValue - previousValue) / Math.abs(previousValue) : null;
       return { key, statementType, name, segment, latestValue, previousValue, vertical, horizontal };
     })
-    .filter(r => visibleStatements.some(s => valueFor(s, r.key) !== null)),
+    .filter(r => visibleStatements.some(s => valueFor(s, r.key) !== null))),
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  [visibleNames, sampleByKey, latest, previous, visibleStatements, verticalBaseOverrides, concepts, rowLayout]);
+  [visibleNames, sampleByKey, latest, previous, visibleStatements, verticalBaseOverrides, concepts, rowLayout, statementValues]);
   const groupedAnalysisRows = useMemo(() => SEGMENT_ORDER
     .map(segment => {
       const rows = analysisRows.filter(r => r.segment === segment);
@@ -1036,7 +1041,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
     );
   }
 
-  return (
+  return withFinancialCalculation(() => (
     <div ref={panelRef} className="space-y-6">
       <AccountFeedbackPanel
         clientId={clientId}
@@ -1390,11 +1395,12 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {verticalBaseSegments.map(segment => {
-              const options = allNames.filter(key => segmentForKey(key) === segment);
+              const options = allNames.filter(key => key.startsWith('estado_resultados||'));
               return (
                 <div key={segment}>
                   <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block mb-1.5">{segment}</label>
                   <select
+                    aria-label="Base vertical del estado de resultados"
                     value={verticalBaseOverrides[segment] || ''}
                     onChange={e => saveVerticalBase(segment, e.target.value)}
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-400"
@@ -1413,81 +1419,13 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
         </div>
 
         <div className="bg-white border border-slate-200 rounded-2xl p-5">
-          <div className="flex items-start justify-between gap-4 mb-4">
-            <div>
-              <h3 className="text-sm font-black text-slate-900 uppercase tracking-widest">Conceptos definidos</h3>
-              <p className="text-xs text-slate-400 mt-1">Crea conceptos con cuentas extraídas: suma, resta, división, multiplicación, potencia y paréntesis.</p>
-            </div>
-            <button
-              onClick={addConcept}
-              disabled={!conceptName.trim() || conceptTokens.length === 0}
-              className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-black px-3 py-2 rounded-xl text-xs"
-            >
-              <Plus className="w-3.5 h-3.5" /> Guardar
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-3 mb-4">
-            <input
-              value={conceptName}
-              onChange={e => setConceptName(e.target.value)}
-              placeholder="Nombre del concepto"
-              className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-indigo-400"
-            />
-            <div className="flex flex-wrap gap-2">
-              <select
-                value={selectedConceptAccount}
-                onChange={e => setSelectedConceptAccount(e.target.value)}
-                className="min-w-[260px] bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-700"
-              >
-                <option value="">Seleccionar cuenta extraída</option>
-                {allNames.map(key => {
-                  const [statementType, name] = key.split('||');
-                  return <option key={key} value={`ref:account:${statementType}::${name}`}>{typeLabel[(statementType as StatementType) || 'otro']} / {name}</option>;
-                })}
-              </select>
-              <button
-                onClick={() => {
-                  if (!selectedConceptAccount) return;
-                  setConceptTokens(t => [...t, selectedConceptAccount]);
-                  setSelectedConceptAccount('');
-                }}
-                className="px-3 py-2 rounded-xl text-xs font-black bg-slate-900 text-white"
-              >
-                Cuenta
-              </button>
-              {['+', '-', '*', '/', '^', '(', ')'].map(op => (
-                <button key={op} onClick={() => setConceptTokens(t => [...t, op])} className="w-9 py-2 rounded-xl text-xs font-black bg-slate-100 text-slate-700 border border-slate-200">
-                  {op}
-                </button>
-              ))}
-              <input
-                type="number"
-                value={conceptNumber}
-                onChange={e => setConceptNumber(e.target.value)}
-                placeholder="Número"
-                className="w-24 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold"
-              />
-              <button
-                onClick={() => {
-                  const n = Number(conceptNumber);
-                  if (!Number.isFinite(n)) return;
-                  setConceptTokens(t => [...t, `num:${conceptNumber}`]);
-                  setConceptNumber('');
-                }}
-                className="px-3 py-2 rounded-xl text-xs font-black bg-slate-100 text-slate-700 border border-slate-200"
-              >
-                Número
-              </button>
-              <button onClick={() => setConceptTokens(t => t.slice(0, -1))} className="px-3 py-2 rounded-xl text-xs font-black bg-white text-slate-500 border border-slate-200">
-                Borrar último
-              </button>
-            </div>
-          </div>
-
-          <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 text-xs font-mono text-slate-700 mb-4 min-h-10">
-            {conceptFormula ? formulaLabel(conceptFormula, conceptLabels) : 'Fórmula vacía'}
-          </div>
+          <ConceptEditor
+            allNames={allNames}
+            conceptLabels={conceptLabels}
+            savingConcept={savingConcept}
+            conceptError={conceptError}
+            onSave={(name, tokens) => persistConcepts([...concepts, { id: crypto.randomUUID(), name, tokens }])}
+          />
 
           {concepts.length > 0 && (
             <div className="overflow-x-auto">
@@ -1508,7 +1446,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
                         <td className="px-4 py-2 font-black text-slate-800">{concept.name}</td>
                         <td className="px-4 py-2 font-mono text-slate-500">{formulaLabel(formula, conceptLabels)}</td>
                         {visibleStatements.map(s => {
-                          const value = evaluateFormula(formula, s);
+                          const value = conceptValues.get(concept.id)?.get(s) ?? null;
                           return <td key={s.id} className="px-4 py-2 text-right font-mono text-slate-800">{value === null ? 'N/A' : fmtNum(value)}</td>;
                         })}
                         <td className="px-2 py-2 text-right">
@@ -1529,13 +1467,13 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
             <div className="px-5 py-3 border-b border-slate-100">
               <h3 className="text-sm font-black text-slate-900 uppercase tracking-widest">Análisis vertical y horizontal</h3>
-              <p className="text-xs text-slate-400 mt-1">Vertical por cada periodo; horizontal entre cada par consecutivo visible.</p>
+              <p className="text-xs text-slate-400 mt-1">En resultados: cada cuenta ÷ ventas/ingresos del mismo periodo. En formatos financieros sin ventas, la base suma intereses y comisiones cobradas cuando ambos están reportados. La base elegida aparece como 100%; sin base o con base cero se muestra N/D. Horizontal entre periodos consecutivos visibles.</p>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="bg-slate-50">
-                    <th className="text-left px-4 py-2 font-black text-slate-600 uppercase tracking-wider">Cuenta</th>
+                    <th style={{ backgroundColor: 'light-dark(var(--panel-solid, #fff), #08163a)' }} className="sticky left-0 z-10 min-w-[180px] text-left px-4 py-2 font-black text-slate-600 uppercase tracking-wider">Cuenta</th>
                     {visibleStatements.map(s => (
                       <React.Fragment key={s.id}>
                         <th className="text-right px-4 py-2 font-black text-slate-600 uppercase tracking-wider">{s.period}</th>
@@ -1553,20 +1491,34 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
                           {group.segment}
                         </td>
                       </tr>
+                      {group.segment === 'Estado de Resultados' && (
+                        <tr className="border-b border-indigo-100 bg-indigo-50/50">
+                          <td style={{ backgroundColor: 'light-dark(var(--panel-solid, #fff), #08163a)' }} className="sticky left-0 z-10 px-4 py-2 font-bold text-indigo-800">Base del análisis vertical</td>
+                          {visibleStatements.map(statement => {
+                            const base = incomeStatementVerticalBase(statement, verticalBaseOverrides['Estado de Resultados'] || '', concepts);
+                            const usable = incomeStatementVerticalPercent(base.value, base.value) !== null;
+                            return <React.Fragment key={statement.id}>
+                              <td className="px-4 py-2 text-right text-indigo-800">{base.label} · {base.value === null ? 'N/D' : fmtNum(base.value)}</td>
+                              <td className="px-4 py-2 text-right font-mono text-indigo-800">{usable ? '100.00%' : 'N/D'}</td>
+                            </React.Fragment>;
+                          })}
+                          {visibleStatements.slice(1).map(statement => <td key={statement.id} />)}
+                        </tr>
+                      )}
                       {group.rows.map((row, i) => (
                         <tr key={row.key} className={i % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'}>
-                          <td className="px-4 py-2 font-semibold text-slate-700">
+                          <td style={{ backgroundColor: 'light-dark(var(--panel-solid, #fff), #08163a)' }} className="sticky left-0 z-10 px-4 py-2 font-semibold text-slate-700">
                             <span className="block text-[9px] font-black uppercase tracking-wider text-indigo-500">{typeLabel[(row.statementType as StatementType) || 'otro'] || row.statementType}</span>
                             {row.name}
                           </td>
                           {visibleStatements.map(s => {
                             const value = valueFor(s, row.key);
                             const base = verticalBase(s, row.statementType, row.segment);
-                            const vertical = value !== null && base ? value / base : null;
+                            const vertical = incomeStatementVerticalPercent(value, base);
                             return (
                               <React.Fragment key={s.id}>
                                 <td className="px-4 py-2 text-right font-mono text-slate-900">{value === null ? '—' : fmtNum(value)}</td>
-                                <td className="px-4 py-2 text-right font-mono text-slate-700">{vertical === null ? 'N/A' : `${(vertical * 100).toFixed(2)}%`}</td>
+                                <td className="px-4 py-2 text-right font-mono text-slate-700">{vertical === null ? 'N/D' : `${(vertical * 100).toFixed(2)}%`}</td>
                               </React.Fragment>
                             );
                           })}
@@ -1637,7 +1589,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
         {lastMergeSnapshot && (
           <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-wrap items-center gap-3">
             <p className="text-xs font-black text-emerald-900">
-              Fusión aplicada a {lastMergeSnapshot.length} período(s). Si te equivocaste, puedes deshacerla y volver a intentar con otras cuentas.
+              Fusión aplicada a {lastMergeSnapshot.length} registro(s). Si te equivocaste, puedes deshacerla y volver a intentar con otras cuentas.
             </p>
             <button
               onClick={undoLastMerge}
@@ -1724,7 +1676,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
                       <div className="text-[10px] font-normal text-slate-400 mt-0.5">{s.fileName}</div>
                       {recon && (
                         <div className={`mt-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-black normal-case tracking-normal ${descuadre === null ? 'bg-slate-500/20 text-slate-300' : cuadra ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
-                          {descuadre === null ? 'Sin totales para cuadrar' : cuadra ? '✓ Cuadra' : `⚠ Descuadre ${fmtNum(descuadre)}`}
+                          {descuadre === null ? 'Sin totales para cuadrar' : cuadra ? descuadre >= 0.005 ? `Diferencia ${fmtNum(descuadre)} · dentro de tolerancia` : '✓ Cuadra' : `⚠ Descuadre ${fmtNum(descuadre)}`}
                         </div>
                       )}
                       {(() => {
@@ -2096,7 +2048,7 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
         </div>
       )}
     </div>
-  );
+  ));
 };
 
 export default FinancialPanel;

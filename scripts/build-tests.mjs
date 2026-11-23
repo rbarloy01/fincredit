@@ -13,6 +13,6 @@ const rawPlugin = {
 
 await build({
   entryPoints: readdirSync('tests').filter(f => f.endsWith('.test.ts')).map(f => `tests/${f}`),
-  bundle: true, platform: 'node', format: 'esm', outdir: '.test-build', external: ['exceljs'], plugins: [rawPlugin], logLevel: 'error',
+  bundle: true, platform: 'node', format: 'esm', outdir: '.test-build', external: ['exceljs', 'react', 'react-dom', 'react-dom/*', 'recharts', 'lucide-react'], plugins: [rawPlugin], logLevel: 'error',
   define: { 'import.meta.env.VITE_SUPABASE_URL': '"http://localhost"', 'import.meta.env.VITE_SUPABASE_ANON_KEY': '"test-key"' },
 });

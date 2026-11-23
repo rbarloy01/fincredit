@@ -1,19 +1,27 @@
+import { withFinancialCalculation } from '../../lib/financialCalculation';
+import { financialMonitoringCalendar, isMissingFinancialStatement } from '../../lib/financialMonitoringCalendar';
+import { tapePortfolioCached, TAPE_REFS } from '../../lib/tapePortfolioCache';
+import { formatCovenantValue, withCovenantUnit, formatCovenantRequirement as requirementLabel } from '../../lib/covenantFormat';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { covenantStatusClass } from '../common/covenantStatusStyles';
 import { useClientMonitored } from '../clients/MonitoringContext';
 import { db, Covenant_DB, CovenantAnnotation, FinancialStatement_DB, Transaction } from '../../db/index';
 import { Session } from '../../services/auth';
-import { Plus, ChevronDown, ChevronRight, MessageCircle, Send, TrendingUp, CheckCircle, AlertTriangle, XCircle, X, Trash2, Download, FileText, Star, Clipboard, BarChart3, ArrowDownRight, ArrowUpRight, RefreshCw, Pin } from 'lucide-react';
+import { Plus, ChevronDown, ChevronRight, MessageCircle, Send, TrendingUp, CheckCircle, AlertTriangle, XCircle, X, Trash2, Download, FileText, Star, BarChart3, ArrowDownRight, ArrowUpRight, RefreshCw, Pin } from 'lucide-react';
 import type { DefinedConcept } from '../../lib/export';
 import { loadExportModule } from '../../lib/exportLoader';
-import { accountOptions, buildCovenantAnalystInsight, buildCovenantInsightPrompt, evaluateCovenantAuto, evaluateCovenantForStatement, evaluateFormula, formulaLabel, getMetric, isPercentCovenant, prioritizedLatestCovenantPerformance, rawAccountKey, resolveCovenantThreshold, standardRatioFormula, standardRatios, suggestedCovenants } from '../../lib/financialMetrics';
+import { accountOptions, buildCovenantAnalystInsight, evaluateCovenantAuto, evaluateCovenantForStatement, evaluateFormula, formulaLabel, getMetric, isPercentCovenant, isSelectedContractCovenant, rawAccountKey, resolveCovenantThreshold, standardRatioFormula, standardRatios, suggestedCovenants, MONTH_FLOW_PREFIX } from '../../lib/financialMetrics';
 import { GlobalCovenantTemplate, loadOrgConsolidationRules, loadOrgGlobalCovenantTemplates } from '../../lib/accountConsolidation';
-import { matchesFacilityFilter } from '../../lib/facilityHistory';
-import { facilityLife, statementsDuringLife, type FacilityDisposition } from '../../lib/facilityLife';
-import { normalizeFinancialNumberString, parseNullableFinancialNumber } from '../../lib/numberParsing';
+import { mergeFinancialCovenants, financialCovenantsForFacility, covenantCreationFacility, financialCovenantLabel, financialCovenantCopies } from '../../lib/financialCovenantScope';
+import { covenantPerformanceReport, historicalCovenantResult } from '../../lib/covenantPerformanceReport';
+import { facilityLife, type FacilityDisposition } from '../../lib/facilityLife';
+import { parseNullableFinancialNumber } from '../../lib/numberParsing';
+import CovenantPeriodRulesEditor from './CovenantPeriodRulesEditor';
+import { resolveCovenantPeriod, withCovenantPeriodRules, type CovenantPeriodRule } from '../../lib/covenantPeriodRules';
 import CovenantBuilder, { type CovenantBuilderSave } from './CovenantBuilder';
 import { thresholdToStore } from '../../lib/covenantBuilder';
 import { parseFormulaText } from '../../lib/formulaText';
-import { buildFavoriteInsights, buildFavoritesPrompt, explainFormula, favoritesDefaultKey, favoritesSettingKey, indicatorKey, loadFavoriteKeys, summarizeFavorites, toggleFavorite, type FavoriteInsight } from '../../lib/indicatorInsights';
+import { buildFavoriteInsights, explainFormula, favoritesDefaultKey, favoritesSettingKey, indicatorKey, loadFavoriteKeys, summarizeFavorites, toggleFavorite, type FavoriteInsight } from '../../lib/indicatorInsights';
 
 const FavButton: React.FC<{ active: boolean; onClick: () => void; size?: string }> = ({ active, onClick, size = 'w-4 h-4' }) => (
   <button
@@ -45,6 +53,7 @@ const Sparkline: React.FC<{ series: Array<{ period: string; value: number | null
 const SEVERITY_STYLE: Record<FavoriteInsight['severity'], { label: string; chip: string; spark: string }> = {
   critico: { label: 'Crítico', chip: 'bg-rose-50 text-rose-700 border-rose-200', spark: 'text-rose-600' },
   atencion: { label: 'Atención', chip: 'bg-amber-50 text-amber-800 border-amber-200', spark: 'text-amber-600' },
+  no_aplica: { label: 'No aplica', chip: 'bg-slate-100 text-slate-600 border-slate-200', spark: 'text-slate-400' },
   sin_dato: { label: 'Sin dato', chip: 'bg-slate-100 text-slate-600 border-slate-200', spark: 'text-slate-400' },
   ok: { label: 'En rango', chip: 'bg-emerald-50 text-emerald-700 border-emerald-200', spark: 'text-emerald-600' },
 };
@@ -55,32 +64,30 @@ interface Props {
   clientId: string;
   clientName?: string;
   transactions?: Transaction[];
+  initialFacilityId?: string;
+  onFacilityChange?: (facilityId: string) => void;
   session: Session;
   statements: FinancialStatement_DB[];
   onCovenantsChange: (covenants: Covenant_DB[]) => void;
 }
 
-const StatusBadge: React.FC<{ status: 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado' }> = ({ status }) => {
+const StatusBadge: React.FC<{ status: 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado' | 'no_aplica'; trackingOnly?: boolean }> = ({ status, trackingOnly = false }) => {
   const monitored = useClientMonitored();
   if (!monitored || status === 'pausado') {
     return <span className="flex items-center gap-1 text-xs font-black px-2.5 py-1 rounded-full border bg-slate-100 text-slate-500 border-slate-200">SIN MONITOREO</span>;
   }
-  const map = {
-    cumple: 'bg-emerald-100 text-emerald-800 border-emerald-200',
-    alerta: 'bg-amber-100 text-amber-800 border-amber-200',
-    incumple: 'bg-rose-100 text-rose-800 border-rose-200',
-    sin_dato: 'bg-slate-100 text-slate-500 border-slate-200',
-    pausado: 'bg-slate-100 text-slate-500 border-slate-200',
-  };
+  if (status === 'no_aplica') return <span className="text-xs font-black text-slate-500">NO APLICA</span>;
+  if (trackingOnly) return <span className="text-xs font-black px-2.5 py-1 rounded-full border bg-slate-50 text-slate-500 border-slate-200">SEGUIMIENTO SIN LÍMITE</span>;
   const icons = {
     cumple: <CheckCircle className="w-3 h-3" />,
     alerta: <AlertTriangle className="w-3 h-3" />,
     incumple: <XCircle className="w-3 h-3" />,
     sin_dato: null,
     pausado: null,
+    no_aplica: null,
   };
   return (
-    <span className={`flex items-center gap-1 text-xs font-black px-2.5 py-1 rounded-full border ${map[status]}`}>
+    <span className={`flex items-center gap-1 text-xs font-black px-2.5 py-1 rounded-full border ${covenantStatusClass(status)}`}>
       {icons[status]}{status === 'sin_dato' ? 'SIN DATO' : status.toUpperCase()}
     </span>
   );
@@ -128,34 +135,6 @@ const frequencyLabels: Record<CovenantMeasurementFrequency, string> = {
   anual: 'Anual',
 };
 
-const operatorLabel = (operator: Covenant_DB['operator']) => (
-  operator === 'gte' ? '>=' :
-  operator === 'gt' ? '>' :
-  operator === 'lte' ? '<=' :
-  operator === 'lt' ? '<' :
-  'N/A'
-);
-
-const formatCovenantValue = (value: number | null, cov: Covenant_DB, config?: Partial<CovenantMeasurementConfig>) => {
-  if (value === null || !Number.isFinite(value)) return '0';
-  const mode = config?.displayMode || 'auto';
-  const shouldShowPercent = mode === 'percent' || (mode === 'auto' && isPercentCovenant(cov) && Math.abs(value) <= 3);
-  const fallbackDecimals = shouldShowPercent ? 1 : 2;
-  const decimals = Math.max(0, Math.min(6, Number.isFinite(config?.decimals) ? Number(config?.decimals) : fallbackDecimals));
-  const displayValue = shouldShowPercent ? value * 100 : value;
-  const formatted = displayValue.toLocaleString('es-MX', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  });
-  return shouldShowPercent ? `${formatted}%` : formatted;
-};
-
-const requirementLabel = (cov: Covenant_DB, config?: Partial<CovenantMeasurementConfig>) => {
-  if (cov.operator === 'none' || !cov.threshold) return 'Sin umbral';
-  const threshold = resolveCovenantThreshold(cov);
-  return `${operatorLabel(cov.operator)} ${threshold === null ? cov.threshold : formatCovenantValue(threshold, cov, config)}`;
-};
-
 const distanceToLimit = (value: number | null, cov: Covenant_DB) => {
   const threshold = resolveCovenantThreshold(cov);
   if (value === null || threshold === null || cov.operator === 'none') return null;
@@ -164,10 +143,10 @@ const distanceToLimit = (value: number | null, cov: Covenant_DB) => {
   return null;
 };
 
-const riskToneFromDistance = (distance: number | null, status: 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado') => {
+const riskToneFromDistance = (distance: number | null, status: 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado' | 'no_aplica') => {
   if (status === 'pausado') return 'Sin monitoreo';
   if (status === 'sin_dato') return 'Sin dato';
-  if (status === 'incumple') return 'Breach';
+  if (status === 'incumple') return 'Incumple';
   if (distance === null) return 'Sin límite';
   if (status === 'alerta' || distance <= 0) return 'Presión alta';
   return 'Con holgura';
@@ -179,11 +158,8 @@ const deltaDirectionLabel = (delta: number | null) => {
   return delta > 0 ? 'Subió' : 'Bajó';
 };
 
-const periodStatusClass = (status: 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado') => {
-  if (status === 'sin_dato' || status === 'pausado') return 'bg-slate-50 text-slate-400 border-slate-200';
-  if (status === 'incumple') return 'bg-rose-600 text-white border-rose-700';
-  if (status === 'alerta') return 'bg-amber-400 text-amber-950 border-amber-500';
-  return 'bg-emerald-600 text-white border-emerald-700';
+const periodStatusClass = (status: 'cumple' | 'alerta' | 'incumple' | 'sin_dato' | 'pausado' | 'no_aplica') => {
+  return covenantStatusClass(status, 'period');
 };
 
 function loadLocalNotes(): Record<string, CovenantAnnotation[]> {
@@ -196,9 +172,12 @@ function saveLocalNote(covenantId: string, note: CovenantAnnotation) {
   localStorage.setItem(LOCAL_NOTES_KEY, JSON.stringify(all));
 }
 
-const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', transactions = [], session, statements, onCovenantsChange }) => {
+const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', transactions = [], initialFacilityId = 'all', onFacilityChange, session, statements, onCovenantsChange }) => {
   const monitored = useClientMonitored();
   const [covenants, setCovenants] = useState<Covenant_DB[]>([]);
+  const [dataLoading, setDataLoading] = useState(true);
+  const [dataLoadError, setDataLoadError] = useState('');
+  const dataRequest = useRef(0);
   const [annotations, setAnnotations] = useState<Record<string, CovenantAnnotation[]>>({});
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -210,16 +189,21 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   const [refreshing, setRefreshing] = useState(false);
   const [savingAction, setSavingAction] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string>('');
+  const [shareCovenant, setShareCovenant] = useState<Covenant_DB | null>(null);
+  const [shareTargets, setShareTargets] = useState<string[]>([]);
+  const [shareError, setShareError] = useState('');
+  const [formulaPeriods, setFormulaPeriods] = useState<Record<string, string>>({});
   const [formulaDrafts, setFormulaDrafts] = useState<Record<string, string[]>>({});
+  const [monthFlowDraft, setMonthFlowDraft] = useState<Record<string, boolean>>({});
   const [limitDrafts, setLimitDrafts] = useState<Record<string, { operator: Covenant_DB['operator']; threshold: string }>>({});
   const [chatDrafts, setChatDrafts] = useState<Record<string, { prompt: string; result: string }>>({});
-  const [promptCopied, setPromptCopied] = useState(false);
   const [concepts, setConcepts] = useState<DefinedConcept[]>([]);
   const [globalTemplates, setGlobalTemplates] = useState<GlobalCovenantTemplate[]>([]);
   const [contractCovenants, setContractCovenants] = useState<string[]>([]);
   const [hiddenStandard, setHiddenStandard] = useState<string[]>([]);
   const [measurementConfig, setMeasurementConfig] = useState<CovenantMeasurementConfigMap>({});
-  const [facilityFilter, setFacilityFilter] = useState<'all' | 'general' | string>('all');
+  const [facilityFilter, setFacilityFilter] = useState<'all' | 'general' | string>(initialFacilityId);
+  const changeFacility = (id: string) => { setFacilityFilter(id); onFacilityChange?.(id); };
   const [favorites, setFavorites] = useState<string[]>([]);
   const [fmap, setFmap] = useState({ open: false, query: '', onlyFav: false, onlyIssues: false });
   const notesEndRef = useRef<HTMLDivElement>(null);
@@ -230,20 +214,30 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   );
   // Facility seleccionada: los indicadores se miden con los periodos de su vigencia (si ya terminó, se "remonta" a ellos).
   const [facilityDispositions, setFacilityDispositions] = useState<Record<string, FacilityDisposition[]>>({});
-  const [facilityStages, setFacilityStages] = useState<Record<string, { pipelineStage?: string }>>({});
+  const [facilityStages, setFacilityStages] = useState<Record<string, { pipelineStage?: string; closedAt?: string }>>({});
   useEffect(() => {
     db.getClientSetting<Record<string, FacilityDisposition[]>>(clientId, `finmonitor_transaction_dispositions_${clientId}`, {}).then(setFacilityDispositions).catch(() => undefined);
-    db.getClientSetting<Record<string, { pipelineStage?: string }>>(clientId, `finmonitor_transaction_pipeline_meta_${clientId}`, {}).then(setFacilityStages).catch(() => undefined);
+    db.getClientSetting<Record<string, { pipelineStage?: string; closedAt?: string }>>(clientId, `finmonitor_transaction_pipeline_meta_${clientId}`, {}).then(setFacilityStages).catch(() => undefined);
   }, [clientId]);
   const selectedFacility = transactions.find(tx => tx.id === facilityFilter) || null;
   const selectedLife = useMemo(
-    () => (selectedFacility ? facilityLife(selectedFacility, facilityDispositions[selectedFacility.id] || [], facilityStages[selectedFacility.id]?.pipelineStage) : null),
+    () => (selectedFacility ? facilityLife({ ...selectedFacility, closedAt: facilityStages[selectedFacility.id]?.closedAt }, facilityDispositions[selectedFacility.id] || [], facilityStages[selectedFacility.id]?.pipelineStage) : null),
     [selectedFacility, facilityDispositions, facilityStages],
   );
   const orderedStatements = useMemo(
-    () => (selectedLife ? statementsDuringLife(allOrderedStatements, selectedLife) : allOrderedStatements),
-    [allOrderedStatements, selectedLife],
+    () => financialMonitoringCalendar(allOrderedStatements, clientId, selectedLife, Object.keys(tapePortfolioCached(clientId) || {})),
+    [allOrderedStatements, selectedLife, clientId],
   );
+  const scopedStatements = useMemo(() => new Map(transactions.map(tx => [tx.id,
+    financialMonitoringCalendar(allOrderedStatements, clientId, facilityLife({ ...tx, closedAt: facilityStages[tx.id]?.closedAt }, facilityDispositions[tx.id] || [], facilityStages[tx.id]?.pipelineStage), Object.keys(tapePortfolioCached(clientId) || {})),
+  ])), [transactions, allOrderedStatements, facilityDispositions, facilityStages, clientId]);
+  // Reutilizar el calendario: reconstruirlo por cada celda bloqueaba el selector de facility.
+  const generalStatements = useMemo(() => financialMonitoringCalendar(allOrderedStatements, clientId, null, Object.keys(tapePortfolioCached(clientId) || {})), [allOrderedStatements, clientId]);
+  const statementsForCovenant = (cov: Covenant_DB) => cov.transactionId ? scopedStatements.get(cov.transactionId) || [] : generalStatements;
+  const editingPeriod = (cov: Covenant_DB) => {
+    const periods = statementsForCovenant(cov);
+    return periods.find(s => s.period === formulaPeriods[cov.id])?.period || periods.at(-1)?.period || '';
+  };
   const statementsFingerprint = useMemo(
     () => allOrderedStatements
       .map(stmt => `${stmt.id}:${stmt.period}:${stmt.periodDate}:${stmt.rawLineItems.length}:${stmt.rawLineItems.map(item => `${item.name}:${item.value}:${item.statementType || ''}`).join('|')}`)
@@ -269,43 +263,28 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   const isFav = (cov: Covenant_DB) => favorites.includes(indicatorKey(cov));
 
   const loadData = async () => {
-    await loadOrgConsolidationRules(session.userId);
-    const hidden = await db.getClientSetting<string[]>(clientId, hiddenStandardKey(clientId), []);
-    setHiddenStandard(hidden);
-    let all = await db.getCovenants(clientId);
-    let financial = all.filter(c => c.type === 'financial');
-    const latest = orderedStatements.at(-1);
-    if (latest) {
-      const missingStandard = standardRatios(latest)
-        .filter(r => !['revenue', 'ebitda'].includes(r.key))
-        .filter(r => !hidden.includes(standardRatioFormula(r.key)))
-        .filter(r => !financial.some(c => c.formula === standardRatioFormula(r.key) || clean(c.name) === clean(r.label)));
-      for (const ratio of missingStandard) {
-        await db.createCovenant({
-          clientId,
-          name: ratio.label,
-          type: 'financial',
-          formula: standardRatioFormula(ratio.key),
-          threshold: '',
-          operator: 'none',
-          description: ratio.formula,
-          isCustom: false,
-        });
-      }
-      if (missingStandard.length > 0) {
-        all = await db.getCovenants(clientId);
-        financial = all.filter(c => c.type === 'financial');
-      }
-    }
-    setCovenants(financial);
-    onCovenantsChange(all);
-    const annMap: Record<string, CovenantAnnotation[]> = {};
-    const localNotes = loadLocalNotes();
-    for (const cov of financial) {
-      const remote = await db.getAnnotations(cov.id);
-      annMap[cov.id] = [...remote, ...(localNotes[cov.id] || [])];
-    }
-    setAnnotations(annMap);
+    const request = ++dataRequest.current;
+    setDataLoading(true); setDataLoadError('');
+    try {
+      await loadOrgConsolidationRules(session.userId);
+      const [hidden, all] = await Promise.all([
+        db.getClientSetting<string[]>(clientId, hiddenStandardKey(clientId), []),
+        db.getCovenants(clientId),
+      ]);
+      if (request !== dataRequest.current) return false;
+      const financial = all.filter(c => c.type === 'financial');
+      setHiddenStandard(hidden); setCovenants(financial); onCovenantsChange(all);
+      const annMap: Record<string, CovenantAnnotation[]> = {};
+      const localNotes = loadLocalNotes();
+      const remoteNotes = await db.getAnnotationsForCovenants(financial.map(cov => cov.id));
+      if (request !== dataRequest.current) return false;
+      for (const cov of financial) annMap[cov.id] = [...(remoteNotes[cov.id] || []), ...(localNotes[cov.id] || [])];
+      setAnnotations(annMap);
+      return true;
+    } catch {
+      if (request === dataRequest.current) setDataLoadError('No se pudieron cargar los indicadores completos. No se puede confirmar el monitoreo con esta carga.');
+      return false;
+    } finally { if (request === dataRequest.current) setDataLoading(false); }
   };
 
   const flashNotice = (message: string) => {
@@ -316,14 +295,13 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   const refreshData = async () => {
     setRefreshing(true);
     try {
-      await loadData();
-      flashNotice('Datos recalculados');
+      if (await loadData()) flashNotice('Datos recalculados');
     } finally {
       setRefreshing(false);
     }
   };
 
-  useEffect(() => { loadData(); }, [clientId, statementsFingerprint]);
+  useEffect(() => { void loadData(); return () => { ++dataRequest.current; }; }, [clientId, statementsFingerprint]);
   useEffect(() => {
     db.getClientSetting<DefinedConcept[]>(clientId, `finmonitor_defined_concepts_${clientId}`, []).then(setConcepts);
   }, [clientId]);
@@ -351,7 +329,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
       const created = await db.createCovenant({
         clientId, transactionId: payload.transactionId || undefined, name: payload.name.trim(), type: 'financial', formula: payload.formula,
         threshold: payload.kind === 'none' ? '' : thresholdToStore(payload.limit, payload.unit), operator: payload.kind,
-        description: (payload.description || '').trim(), isCustom: true,
+        description: withCovenantUnit(payload.description, payload.unit), isCustom: true,
       });
       // the unit the analyst picked decides how the covenant is displayed, instead of being guessed from its name
       const nextConfig = { ...measurementConfig, [created.id]: { frequency: 'mensual' as const, startPeriod: '', displayMode: (payload.unit === 'percent' ? 'percent' : 'number') as CovenantDisplayMode } };
@@ -362,6 +340,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
       setShowForm(false);
       await loadData();
       flashNotice(`Covenant «${created.name}» creado`);
+      if (facilityFilter !== 'all') changeFacility(payload.transactionId || 'general');
     } catch (err: any) { alert(err.message); }
     finally { setSaving(false); }
   };
@@ -391,12 +370,15 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   const transactionName = (transactionId?: string) => transactions.find(tx => tx.id === transactionId)?.name || '';
 
   const toggleExpanded = (cov: Covenant_DB) => {
+    const latestPeriod = editingPeriod(cov);
+    const cut = statementsForCovenant(cov).find(item => item.period === latestPeriod);
+    const currentFormula = cut ? resolveCovenantPeriod(cov, cut.periodDate, cut.period).covenant.formula : cov.formula;
     const next = expanded === cov.id ? null : cov.id;
     setExpanded(next);
     if (next && !formulaDrafts[cov.id]?.length) {
       setFormulaDrafts(prev => ({
         ...prev,
-        [cov.id]: tokensFromFormula(cov.formulaByPeriod?.[latestPeriod] || cov.formula),
+        [cov.id]: tokensFromFormula(currentFormula),
       }));
     }
   };
@@ -447,6 +429,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   };
 
   const saveFormula = async (cov: Covenant_DB, scope: 'global' | 'period') => {
+    const latestPeriod = editingPeriod(cov);
     const tokens = formulaDrafts[cov.id] || [];
     if (tokens.length === 0) return;
     setSavingAction(`${cov.id}:formula:${scope}`);
@@ -474,6 +457,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   };
 
   const clearPeriodFormula = async (cov: Covenant_DB) => {
+    const latestPeriod = editingPeriod(cov);
     if (!latestPeriod) return;
     setSavingAction(`${cov.id}:clear-period`);
     const next = { ...(cov.formulaByPeriod || {}) };
@@ -490,18 +474,46 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
     }
   };
 
-  const saveTransactionLink = async (cov: Covenant_DB, transactionId: string) => {
-    await db.updateCovenant(cov.id, { transactionId: transactionId || null } as Partial<Covenant_DB>);
-    await loadData();
+  const saveTransactionLink = async (cov: Covenant_DB & { virtual?: boolean }, transactionId: string) => {
+    setSavingAction(`${cov.id}:facility`);
+    try {
+      if (cov.virtual) await materialize({ ...cov, transactionId: transactionId || undefined });
+      else await db.updateCovenant(cov.id, { transactionId: transactionId || null } as Partial<Covenant_DB>);
+      await loadData();
+      if (facilityFilter !== 'all') changeFacility(transactionId || 'general');
+      flashNotice(`Indicador asignado a ${transactionName(transactionId) || 'General del cliente'}.`);
+    } catch (error: any) {
+      flashNotice(`No se pudo cambiar la asignación: ${error.message}`);
+    } finally {
+      setSavingAction(null);
+    }
+  };
+
+  const shareWithFacilities = async () => {
+    if (!shareCovenant) return;
+    setSavingAction('share');
+    setShareError('');
+    let created = 0;
+    try {
+      const latest = await db.getCovenants(clientId);
+      const drafts = financialCovenantCopies(shareCovenant, shareTargets, transactions, latest);
+      for (const draft of drafts) { await db.createCovenant(draft); created++; }
+      await loadData();
+      flashNotice(`Indicador aplicado a ${created} transacción${created === 1 ? '' : 'es'}. Cada una conserva su límite y monitoreo.`);
+      setShareCovenant(null);
+    } catch (error: any) {
+      setShareError(`${created ? `Se guardaron ${created} aplicaciones. ` : ''}${error.message}`);
+      if (created) await loadData();
+    } finally { setSavingAction(null); }
   };
 
   const {
     options, standardVirtuals, allDisplayCovenants, displayCovenants, covenantRows,
     breachedCount, warningCount, calculatedCount, latestPerformance, analystInsight,
-    latestInsightPrompt, deteriorationCount, bettermentCount, noDataPerformanceCount,
+    deteriorationCount, bettermentCount, noDataPerformanceCount,
     covenantById, storylineRows, suggestions, globalSuggestions, mappedOptions, labelMap,
     performanceById,
-  } = useMemo(() => {
+  } = useMemo(() => withFinancialCalculation(() => {
     const options = accountOptions(orderedStatements);
     const standardVirtuals = latestStatement
       ? standardRatios(latestStatement)
@@ -509,7 +521,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
         .filter(r => !hiddenStandard.includes(standardRatioFormula(r.key)))
         .map(r => {
           const formula = standardRatioFormula(r.key);
-          const existing = covenants.find(c => c.formula === formula || clean(c.name) === clean(r.label));
+          const existing = covenants.find(c => !c.transactionId && c.formula === formula);
           return existing || ({
             id: `virtual:${r.key}`,
             clientId,
@@ -527,38 +539,36 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
           } as Covenant_DB & { virtual: true });
         })
       : [];
-    const allDisplayCovenants = [
-      ...standardVirtuals,
-      ...covenants.filter(c => !standardVirtuals.some(s => s.id === c.id || s.formula === c.formula || clean(s.name) === clean(c.name))),
-    ];
-    const displayCovenants = allDisplayCovenants.filter(cov => {
-      if (facilityFilter === 'all') return true;
-      if (facilityFilter === 'general') return !cov.transactionId;
-      return matchesFacilityFilter(cov, facilityFilter, transactions.length);
-    });
-    const covenantRows = displayCovenants.map(cov => ({ cov, ...evaluateCovenantAuto(cov, orderedStatements) }));
+    const allDisplayCovenants = mergeFinancialCovenants(standardVirtuals, covenants);
+    const displayCovenants = financialCovenantsForFacility(allDisplayCovenants, facilityFilter);
+    const covenantRows = displayCovenants.map(cov => ({ cov, ...evaluateCovenantAuto(cov, statementsForCovenant(cov)) }));
     const breachedCount = monitored ? covenantRows.filter(r => r.status === 'incumple').length : 0;
     const warningCount = monitored ? covenantRows.filter(r => r.status === 'alerta').length : 0;
     const calculatedCount = covenantRows.filter(r => r.value !== null).length;
-    const latestPerformance = prioritizedLatestCovenantPerformance(displayCovenants.filter(c => !c.monitoringPaused), orderedStatements, contractCovenants);
+    const { history: latestPerformance, monitored: monitoredPerformance } = covenantPerformanceReport(displayCovenants, statementsForCovenant, contractCovenants);
     const performanceById = new Map(latestPerformance.map(row => [row.covenantId, row]));
-    const analystInsight = buildCovenantAnalystInsight(latestPerformance);
-    const latestInsightPrompt = buildCovenantInsightPrompt(clientName, latestPerformance);
+    const insightPerformance = monitoredPerformance.map(row => {
+      const cov = displayCovenants.find(c => c.id === row.covenantId);
+      return cov ? { ...row, covenantName: financialCovenantLabel(cov, transactions) } : row;
+    });
+    const analystInsight = displayCovenants.length > 0 && displayCovenants.every(c => c.monitoringPaused)
+      ? { headline: 'Esta facility está sin monitoreo. Sus valores se conservan como historial.', bullets: ['Los indicadores de esta línea no cuentan como incumplimientos vigentes.'] }
+      : buildCovenantAnalystInsight(insightPerformance);
     const deteriorationCount = latestPerformance.filter(r => r.movement === 'deterioration').length;
     const bettermentCount = latestPerformance.filter(r => r.movement === 'betterment').length;
-    const noDataPerformanceCount = latestPerformance.filter(r => r.movement === 'insufficient').length;
+    const noDataPerformanceCount = latestPerformance.filter(r => r.movement === 'insufficient' && r.status !== 'no_aplica').length;
     const covenantById = new Map(displayCovenants.map(cov => [cov.id, cov]));
     // Storyline = the analyst's favorites (always, pinned first) + the highest-priority movements to fill up to 6.
-    const storylineAll = latestPerformance
+    const storylineAll = monitoredPerformance
       .map(row => ({ row, cov: covenantById.get(row.covenantId) }))
       .filter((item): item is { row: typeof latestPerformance[number]; cov: Covenant_DB } => !!item.cov);
     const favRows = storylineAll.filter(item => favorites.includes(indicatorKey(item.cov)));
     const otherRows = storylineAll.filter(item => !favorites.includes(indicatorKey(item.cov)));
     const storylineRows = [...favRows, ...otherRows.slice(0, Math.max(3, 6 - favRows.length))];
-    const suggestions = suggestedCovenants(orderedStatements).filter(s => !allDisplayCovenants.some(c => clean(c.name) === clean(s.name)));
+    const suggestions = suggestedCovenants(orderedStatements).filter(s => !displayCovenants.some(c => c.formula === s.formula));
     const globalSuggestions = globalTemplates
       .filter(t => t.active)
-      .filter(t => !allDisplayCovenants.some(c => clean(c.name) === clean(t.name) || (t.formula && c.formula === t.formula)));
+      .filter(t => !displayCovenants.some(c => t.formula && c.formula === t.formula));
     const mappedOptions = [
       { key: 'revenue', label: 'Mapped: Ingresos' },
       { key: 'ebitda', label: 'Mapped: EBITDA' },
@@ -571,35 +581,45 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
       { key: 'totalAssets', label: 'Mapped: Activos Totales' },
       ...concepts.map(c => ({ key: `concept:${c.id}`, label: `Concepto: ${c.name}` })),
     ];
-    const labelMap = Object.fromEntries([...mappedOptions, ...options.map(o => ({ key: `account:${o.key}`, label: o.label }))].map(o => [o.key, o.label]));
+    const labelMap = Object.fromEntries([...mappedOptions, ...options.map(o => ({ key: `account:${o.key}`, label: o.label })), ...TAPE_REFS.map(r => ({ key: r.key, label: `${r.label} (loan tape)` }))].map(o => [o.key, o.label]));
     return {
       options, standardVirtuals, allDisplayCovenants, displayCovenants, covenantRows,
       breachedCount, warningCount, calculatedCount, latestPerformance, analystInsight,
-      latestInsightPrompt, deteriorationCount, bettermentCount, noDataPerformanceCount,
+      deteriorationCount, bettermentCount, noDataPerformanceCount,
       covenantById, storylineRows, suggestions, globalSuggestions, mappedOptions, labelMap,
       performanceById,
     };
-  }, [orderedStatements, latestStatement, hiddenStandard, covenants, clientId, facilityFilter, transactions, contractCovenants, clientName, globalTemplates, concepts, monitored, favorites]);
+  }), [orderedStatements, latestStatement, hiddenStandard, covenants, clientId, facilityFilter, transactions, contractCovenants, clientName, globalTemplates, concepts, monitored, favorites, scopedStatements, allOrderedStatements]);
   const formatConfigFor = (cov: Covenant_DB) => measurementConfig[cov.id] || {};
   const fmtCov = (value: number | null, cov: Covenant_DB) => formatCovenantValue(value, cov, formatConfigFor(cov));
-  const reqLabel = (cov: Covenant_DB) => requirementLabel(cov, formatConfigFor(cov));
+  const latestRuleCovenant = (cov: Covenant_DB) => {
+    const latest = statementsForCovenant(cov).at(-1);
+    return latest ? resolveCovenantPeriod(cov, latest.periodDate, latest.period).covenant : cov;
+  };
+  const reqLabel = (cov: Covenant_DB) => requirementLabel(latestRuleCovenant(cov), formatConfigFor(cov));
+  const savePeriodRules = async (cov: Covenant_DB, rules: CovenantPeriodRule[]) => {
+    const real = await materialize(cov as Covenant_DB & { virtual?: boolean });
+    await db.updateCovenant(real.id, { formulaByPeriod: withCovenantPeriodRules(real, rules) });
+    await loadData();
+    flashNotice('Reglas por vigencia guardadas.');
+  };
   const favoriteInsights = useMemo(
-    () => buildFavoriteInsights(allDisplayCovenants, orderedStatements, favorites, (value, cov) => formatCovenantValue(value, cov, measurementConfig[cov.id] || {}), monitored),
-    [allDisplayCovenants, orderedStatements, favorites, measurementConfig, monitored],
+    () => displayCovenants.flatMap(cov => buildFavoriteInsights([cov], statementsForCovenant(cov), favorites, (value, item) => formatCovenantValue(value, item, measurementConfig[item.id] || {}), monitored)),
+    [displayCovenants, orderedStatements, favorites, measurementConfig, monitored, scopedStatements, allOrderedStatements],
   );
   const favoriteSummary = useMemo(() => summarizeFavorites(favoriteInsights, session.userName || 'El analista'), [favoriteInsights, session.userName]);
   const favoriteInsightById = useMemo(() => new Map(favoriteInsights.map(i => [i.covenantId, i])), [favoriteInsights]);
   const mapLabels = useMemo(() => Object.fromEntries(Object.entries(labelMap).map(([k, v]) => [k, String(v).replace(/^Mapped:\s*/, '')])), [labelMap]);
   const mapRows = useMemo(
-    () => allDisplayCovenants.filter(c => c.type === 'financial').map(cov => ({
+    () => displayCovenants.filter(c => c.type === 'financial').map(cov => ({
       cov,
-      explain: explainFormula(cov, latestStatement, mapLabels),
-      shown: latestStatement ? evaluateCovenantForStatement(cov, latestStatement, orderedStatements) : null,
+      explain: explainFormula(latestRuleCovenant(cov), statementsForCovenant(cov).at(-1), mapLabels, statementsForCovenant(cov)),
+      shown: statementsForCovenant(cov).at(-1) ? evaluateCovenantForStatement(cov, statementsForCovenant(cov).at(-1)!, statementsForCovenant(cov)) : null,
     })),
-    [allDisplayCovenants, latestStatement, orderedStatements, mapLabels],
+    [displayCovenants, latestStatement, orderedStatements, mapLabels, scopedStatements, allOrderedStatements],
   );
-  const contractKeysFor = (cov: Covenant_DB) => [cov.id, cov.formula ? `formula:${cov.formula}` : '', `name:${clean(cov.name)}`].filter(Boolean);
-  const isContractCovenant = (cov: Covenant_DB) => contractKeysFor(cov).some(key => contractCovenants.includes(key));
+  const contractKeysFor = (cov: Covenant_DB) => [cov.id];
+  const isContractCovenant = (cov: Covenant_DB) => isSelectedContractCovenant(cov, contractCovenants);
   const handleExport = async (format: 'excel' | 'pdf') => {
     setExporting(format);
     try {
@@ -630,7 +650,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
       persistHiddenStandard([...hiddenStandard, cov.formula]);
     } else {
       await db.deleteCovenant(cov.id);
-      if (!cov.isCustom) {
+      if (!cov.isCustom && !cov.transactionId) {
         persistHiddenStandard([...hiddenStandard, cov.formula]);
       }
     }
@@ -639,7 +659,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
 
   const addSuggestion = async (suggestion: ReturnType<typeof suggestedCovenants>[number]) => {
     await db.createCovenant({
-      clientId,
+      clientId, transactionId: covenantCreationFacility(facilityFilter),
       name: suggestion.name,
       type: 'financial',
       formula: suggestion.formula,
@@ -653,7 +673,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
 
   const addGlobalTemplate = async (template: GlobalCovenantTemplate) => {
     await db.createCovenant({
-      clientId,
+      clientId, transactionId: covenantCreationFacility(facilityFilter),
       name: template.name,
       type: 'financial',
       formula: template.formula,
@@ -668,7 +688,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   const materialize = async (cov: Covenant_DB & { virtual?: boolean }) => {
     if (!cov.virtual) return cov;
     return db.createCovenant({
-      clientId,
+      clientId, transactionId: cov.transactionId,
       name: cov.name,
       type: 'financial',
       formula: cov.formula,
@@ -699,7 +719,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
     const real = active ? cov : await materialize(cov);
     const keys = contractKeysFor(real);
     const next = active
-      ? contractCovenants.filter(key => !keys.includes(key) && key !== `formula:${cov.formula}` && key !== `name:${clean(cov.name)}`)
+      ? contractCovenants.filter(key => !keys.includes(key) && (cov.transactionId || (key !== `formula:${cov.formula}` && key !== `name:${clean(cov.name)}`)))
       : [...contractCovenants, ...keys];
     persistContractCovenants(next);
     if (cov.virtual) await loadData();
@@ -710,7 +730,11 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
     setSavingAction(`${cov.id}:limit`);
     try {
       const real = await materialize(cov);
-      const updates = { operator: draft.operator, threshold: normalizeFinancialNumberString(draft.threshold) };
+      const displayMode = measurementConfig[cov.id]?.displayMode;
+      const unit = displayMode === 'percent' || ((!displayMode || displayMode === 'auto') && isPercentCovenant(cov)) ? 'percent' : 'number';
+      const threshold = thresholdToStore(draft.threshold, unit);
+      if (draft.operator !== 'none' && !threshold) { flashNotice('Escribe un límite válido antes de guardar.'); return; }
+      const updates = { operator: draft.operator, threshold: draft.operator === 'none' ? '' : threshold, description: withCovenantUnit(real.description, unit) };
       await db.updateCovenant(real.id, updates);
       setCovenants(prev => {
         const exists = prev.some(item => item.id === real.id);
@@ -763,26 +787,18 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
     finally { setSendingNote(null); }
   };
 
-  const copyInsightPrompt = async () => {
-    try {
-      await navigator.clipboard.writeText(latestInsightPrompt + buildFavoritesPrompt(clientName, session.userName || 'el analista', favoriteInsights));
-      setPromptCopied(true);
-      window.setTimeout(() => setPromptCopied(false), 1800);
-    } catch {
-      setPromptCopied(false);
-      alert('No se pudo copiar el prompt. Copia el texto manualmente desde la caja.');
-    }
-  };
+  if (dataLoading) return <p role="status" className="p-6 text-sm text-slate-600">Cargando indicadores, límites y monitoreo…</p>;
+  if (dataLoadError) return <div role="alert" className="p-6 text-sm text-rose-700"><p>{dataLoadError}</p><button type="button" className="mt-2 font-bold underline" onClick={() => void loadData()}>Reintentar carga</button></div>;
 
-  return (
+  return withFinancialCalculation(() => (
     <div ref={panelRef} className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
         <div>
           <h2 className="text-lg font-black text-slate-900">Indicadores Financieros</h2>
-          <p className="text-slate-500 text-sm mt-0.5">{displayCovenants.length} de {allDisplayCovenants.length} covenant{allDisplayCovenants.length !== 1 ? 's' : ''} · métricas medidas contra estados financieros</p>
+          <p className="text-slate-500 text-sm mt-0.5">{displayCovenants.length} de {allDisplayCovenants.length} covenant{allDisplayCovenants.length !== 1 ? 's' : ''} · cortes mensuales con EEFF y loan tapes disponibles</p>
           {actionNotice && <p className="text-xs font-black text-emerald-700 mt-1">{actionNotice}</p>}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           <button
             onClick={refreshData}
             disabled={refreshing}
@@ -792,19 +808,20 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             Recalcular
           </button>
-          <label className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
+          <label className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2 min-w-0 max-w-full">
             <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest whitespace-nowrap">Facility</span>
             <select
               value={facilityFilter}
-              onChange={e => setFacilityFilter(e.target.value)}
+              aria-label="Filtrar indicadores por facility"
+              onChange={e => changeFacility(e.target.value)}
               disabled={transactions.length === 0}
-              className="bg-transparent text-xs font-black text-slate-700 outline-none disabled:text-slate-400 min-w-44"
+              className="bg-transparent text-xs font-black text-slate-700 outline-none disabled:text-slate-400 min-w-0 w-56 max-w-full"
             >
               {transactions.length === 0 ? (
                 <option value="all">Sin facilities registradas</option>
               ) : (
                 <>
-                  <option value="all">Todas las facilities</option>
+                  <option value="all">Todos (facilities y generales)</option>
                   <option value="general">General del cliente</option>
                   {transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}</option>)}
                 </>
@@ -840,15 +857,16 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
           <b>{selectedFacility.name}</b> · {selectedLife.status === 'terminada' ? 'Terminada' : selectedLife.status === 'vencida' ? 'Vencida' : selectedLife.status === 'vigente' ? 'Vigente' : 'Sin fecha fin'}
           {' '}· vigencia {selectedLife.start || '¿?'} → {selectedLife.end || 'sin fecha'}.{' '}
           {orderedStatements.length
-            ? `Indicadores medidos con ${orderedStatements.length} periodo${orderedStatements.length !== 1 ? 's' : ''} de su vigencia (${orderedStatements[0].periodDate} a ${orderedStatements.at(-1)!.periodDate})${selectedLife.status !== 'vigente' && selectedLife.status !== 'sin-fecha' ? '; el estatus es el del último periodo en que estuvo viva' : ''}.`
-            : 'No hay estados financieros con corte dentro de su vigencia.'}
+            ? `Indicadores medidos con ${orderedStatements.length} periodo${orderedStatements.length !== 1 ? 's' : ''} de su vigencia (${orderedStatements[0].periodDate} a ${orderedStatements.at(-1)!.periodDate})${selectedLife.status !== 'vigente' && selectedLife.status !== 'sin-fecha' ? '; se conservan los valores históricos y el monitoreo está pausado si la línea terminó' : ''}.`
+            : 'No hay cortes disponibles dentro de su vigencia.'}
         </div>
       )}
 
-      {allDisplayCovenants.length > 0 && displayCovenants.length === 0 && (
+      {(allDisplayCovenants.length > 0 || selectedFacility) && displayCovenants.length === 0 && (
         <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center">
-          <p className="text-slate-500 font-semibold">No hay indicadores financieros para esta facility.</p>
-          <p className="text-slate-400 text-sm mt-1">Cambia el filtro o asigna un covenant existente a esta facility desde su detalle.</p>
+          <p className="text-slate-500 font-semibold">Esta transacción aún no tiene indicadores financieros asignados.</p>
+          <p className="text-slate-400 text-sm mt-1">Configura sus indicadores y límites para evaluar el cumplimiento. También puedes aplicar uno existente desde «Aplicar también a otras transacciones».</p>
+          <button type="button" onClick={() => { setForm({ ...EMPTY, transactionId: covenantCreationFacility(facilityFilter) || '' }); setShowForm(true); }} className="mt-4 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-bold text-white hover:bg-indigo-500">Configurar indicadores de esta transacción</button>
         </div>
       )}
 
@@ -885,13 +903,6 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 Degradación, mejoras y focos de seguimiento se analizan aquí, no en el reporte de monitoreo.
               </p>
             </div>
-            <button
-              onClick={copyInsightPrompt}
-              className="flex items-center gap-1.5 bg-slate-900 text-white font-bold px-3 py-2 rounded-xl text-xs hover:bg-slate-800 transition-all"
-            >
-              <Clipboard className="w-3.5 h-3.5" />
-              {promptCopied ? 'Copiado' : 'Copiar prompt AI'}
-            </button>
           </div>
           <div className="p-5">
             <p className="text-sm font-black text-slate-900 leading-relaxed">{analystInsight.headline}</p>
@@ -942,12 +953,13 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 const cov = covenantById.get(ins.covenantId);
                 const style = SEVERITY_STYLE[ins.severity];
                 return (
-                  <div key={ins.key} className="grid grid-cols-1 gap-3 px-5 py-4 lg:grid-cols-[1.1fr_auto_2fr] lg:items-center">
+                  <div key={ins.covenantId} className="grid grid-cols-1 gap-3 px-5 py-4 lg:grid-cols-[1.1fr_auto_2fr] lg:items-center">
                     <div className="flex items-start gap-2 min-w-0">
                       {cov && <FavButton active onClick={() => toggleFav(cov)} />}
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <p className="text-sm font-black text-slate-900">{ins.name}</p>
+                          <span className="text-[10px] text-slate-500">{transactionName(cov?.transactionId) || 'General del cliente'}</span>
                           <span className={`rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-widest ${style.chip}`}>{style.label}</span>
                         </div>
                         <p className="mt-1 text-xs text-slate-500">{ins.period}: <span className="font-mono font-black text-slate-800">{cov ? fmtCov(ins.value, cov) : '—'}</span>
@@ -990,7 +1002,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
           </div>
           <div className="divide-y divide-slate-100">
             {storylineRows.map(({ row, cov }) => {
-              const distance = distanceToLimit(row.value, cov);
+              const distance = distanceToLimit(row.value, latestRuleCovenant(cov));
               const direction = deltaDirectionLabel(row.delta);
               const directionClass = row.delta === null || Math.abs(row.delta) < 0.000001
                 ? 'text-slate-500 bg-slate-50 border-slate-200'
@@ -1002,8 +1014,8 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 : row.movement === 'betterment'
                   ? 'text-emerald-700 bg-emerald-50 border-emerald-100'
                   : 'text-slate-600 bg-slate-50 border-slate-200';
-              const riskTone = monitored ? riskToneFromDistance(distance, row.status) : 'Sin límite';
-              const riskClass = riskTone === 'Breach'
+              const riskTone = row.status === 'no_aplica' ? 'No aplica' : monitored ? riskToneFromDistance(distance, row.status) : 'Sin límite';
+              const riskClass = riskTone === 'Incumple'
                 ? 'text-rose-700 bg-rose-50 border-rose-100'
                 : riskTone === 'Presión alta'
                   ? 'text-amber-700 bg-amber-50 border-amber-100'
@@ -1013,15 +1025,16 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
               const deltaText = row.delta === null
                 ? 'sin comparativo'
                 : `${row.delta > 0 ? '+' : ''}${fmtCov(row.delta, cov)}${row.deltaPct !== null ? ` (${row.deltaPct > 0 ? '+' : ''}${(row.deltaPct * 100).toFixed(2)}%)` : ''}`;
-              const previousText = row.previousValue === null ? '0' : fmtCov(row.previousValue, cov);
+              const previousText = fmtCov(row.previousValue, cov);
               const currentText = fmtCov(row.value, cov);
-              const distanceText = distance === null ? '0' : fmtCov(distance, cov);
+              const distanceText = fmtCov(distance, cov);
               return (
                 <div key={row.covenantId} className="grid grid-cols-1 gap-4 px-5 py-4 lg:grid-cols-[1.2fr_1fr_1.6fr] lg:items-center">
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
                       <FavButton active={isFav(cov)} onClick={() => toggleFav(cov)} size="w-3.5 h-3.5" />
                       <p className="text-sm font-black text-slate-900">{row.covenantName}</p>
+                      <span className="text-[10px] text-slate-500">{transactionName(cov.transactionId) || 'General del cliente'}</span>
                       {favoriteInsightById.has(row.covenantId) && <Sparkline series={favoriteInsightById.get(row.covenantId)!.series} className={SEVERITY_STYLE[favoriteInsightById.get(row.covenantId)!.severity].spark} />}
                       {row.isContractCovenant && <span className="text-[9px] font-black text-amber-700 bg-amber-50 border border-amber-100 rounded-full px-2 py-0.5">CONTRATO</span>}
                     </div>
@@ -1083,7 +1096,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                   Mapa de fórmulas
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Qué cuentas alimentan cada indicador en {latestStatement.period}, con su valor. Un insumo sin dato se toma como 0, por eso aquí se marca.
+                  Qué cuentas alimentan cada indicador en su último corte aplicable, con su valor. Si falta un insumo, la medición queda sin dato.
                 </p>
               </div>
               <div className="flex flex-shrink-0 items-center gap-2">
@@ -1110,7 +1123,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                         <th className="px-3 py-2 w-10"></th>
                         <th className="px-3 py-2">Indicador</th>
                         <th className="px-3 py-2">Fórmula</th>
-                        <th className="px-3 py-2">Insumos ({latestStatement.period})</th>
+                        <th className="px-3 py-2">Insumos del corte aplicable</th>
                         <th className="px-3 py-2 text-right">Resultado</th>
                         <th className="px-3 py-2">Avisos</th>
                       </tr>
@@ -1124,6 +1137,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                             <td className="px-3 py-2 align-top"><FavButton active={isFav(cov)} onClick={() => toggleFav(cov)} size="w-3.5 h-3.5" /></td>
                             <td className="px-3 py-2 align-top">
                               <p className="font-black text-slate-900">{cov.name}</p>
+                              <p className="text-[10px] text-slate-500">{transactionName(cov.transactionId) || 'General del cliente'} · {statementsForCovenant(cov).at(-1)?.period || 'Sin corte en vigencia'}</p>
                               <span className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-widest ${source === 'Contrato' ? 'border-amber-100 bg-amber-50 text-amber-700' : source === 'Propio' ? 'border-violet-100 bg-violet-50 text-violet-700' : 'border-slate-200 bg-slate-50 text-slate-500'}`}>{source}</span>
                             </td>
                             <td className="px-3 py-2 align-top font-mono text-[11px] text-slate-700">{explain.text}</td>
@@ -1132,7 +1146,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                                 ? <span className="text-[11px] font-semibold text-slate-400">{explain.kind === 'texto libre' ? 'Interpretada por palabras clave' : '—'}</span>
                                 : <div className="flex flex-wrap gap-1">{explain.inputs.map(input => (
                                   <span key={input.ref} title={`${input.kind}: ${input.ref}`} className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${input.missing ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
-                                    {input.label}: <span className="font-mono">{input.missing ? 'sin dato → 0' : money(input.value)}</span>
+                                    {input.label}: <span className="font-mono">{input.missing ? 'sin dato' : money(input.value)}</span>
                                   </span>
                                 ))}</div>}
                             </td>
@@ -1168,6 +1182,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
               <p className="text-xs text-slate-500 mt-1">
                 Último corte: {latestPeriod || 'N/D'} · {deteriorationCount} deterioro{deteriorationCount !== 1 ? 's' : ''} · {bettermentCount} mejora{bettermentCount !== 1 ? 's' : ''} · {noDataPerformanceCount} sin datos
               </p>
+              <p className="text-xs text-slate-500 mt-1">La evolución incluye el historial de transacciones cerradas; sus movimientos no generan incumplimientos vigentes.</p>
             </div>
           </div>
           {latestPerformance.length > 0 && (
@@ -1180,6 +1195,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 }`}>
                   <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">{row.movementLabel}</p>
                   <p className="text-sm font-black text-slate-900 mt-1 truncate">{row.covenantName}</p>
+                  <p className="text-[10px] text-slate-500">{transactionName(displayCovenants.find(c => c.id === row.covenantId)?.transactionId) || 'General del cliente'}</p>
                   <p className="text-xs text-slate-600 mt-2">
                     Actual <span className="font-mono font-black">{(() => {
                       const cov = displayCovenants.find(c => c.id === row.covenantId) || ({ id: row.covenantId, clientId, name: row.covenantName, type: 'financial', formula: row.formula, description: '', threshold: row.threshold, operator: row.operator, isCustom: true, createdAt: '' } as Covenant_DB);
@@ -1209,8 +1225,8 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                   <th className="text-left px-4 py-2 font-black text-slate-600 uppercase tracking-wider">Covenant</th>
                   <th className="text-left px-4 py-2 font-black text-slate-600 uppercase tracking-wider">Requisito</th>
                   <th className="text-left px-4 py-2 font-black text-slate-600 uppercase tracking-wider">Cambio último</th>
-                  {orderedStatements.slice(-6).map(s => (
-                    <th key={s.id} className="text-center px-4 py-2 font-black text-slate-600 uppercase tracking-wider whitespace-nowrap">{s.period}</th>
+                  {orderedStatements.map(s => (
+                    <th key={s.id} className="text-center px-4 py-2 font-black text-slate-600 uppercase tracking-wider whitespace-nowrap">{s.period}{isMissingFinancialStatement(s) && <span className="block text-xs font-normal normal-case">Sin EEFF · cartera según loan tape del mes</span>}</th>
                   ))}
                 </tr>
               </thead>
@@ -1227,6 +1243,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                           <Star className={`w-3.5 h-3.5 ${isContractCovenant(cov) ? 'fill-current' : ''}`} />
                         </button>
                         <span>{cov.name}</span>
+                        <span className="text-[10px] text-slate-500">{transactionName(cov.transactionId) || 'General del cliente'}</span>
                         {isContractCovenant(cov) && <span className="text-[9px] font-black text-amber-700 bg-amber-50 border border-amber-100 rounded-full px-2 py-0.5">CONTRATO</span>}
                       </div>
                     </td>
@@ -1236,7 +1253,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                     <td className="px-4 py-2">
                       {(() => {
                         const last = performanceById.get(cov.id);
-                        if (!last) return <span className="text-slate-400">N/A</span>;
+                        if (!last) return <span className="text-slate-400">Sin cortes en vigencia</span>;
                         return (
                           <div>
                             <span className={`font-black ${
@@ -1245,22 +1262,26 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                               'text-slate-500'
                             }`}>{last.movementLabel}</span>
                             <span className="block font-mono text-slate-500">
-                              {last.delta === null ? 'sin comparativo' : `${last.delta > 0 ? '+' : ''}${last.delta.toLocaleString('es-MX', { maximumFractionDigits: 2 })}`}
+                              {last.delta === null ? 'sin comparativo' : `${last.delta > 0 ? '+' : ''}${fmtCov(last.delta, cov).replace('%', ' p.p.')}`}
                               {last.deltaPct !== null ? ` (${(last.deltaPct * 100).toFixed(2)}%)` : ''}
                             </span>
                           </div>
                         );
                       })()}
                     </td>
-                    {orderedStatements.slice(-6).map(stmt => {
-                      const result = evaluateCovenantForStatement(cov, stmt, orderedStatements);
+                    {orderedStatements.map(stmt => {
+                      const ownStatements = statementsForCovenant(cov);
+                      if (!ownStatements.some(item => item.id === stmt.id)) return <td key={stmt.id} className="px-4 py-2 text-center text-xs text-slate-400">Fuera de vigencia</td>;
+                      const result = historicalCovenantResult(cov, stmt, ownStatements);
+                      const effective = resolveCovenantPeriod(cov, stmt.periodDate, stmt.period).covenant;
                       return (
                         <td key={stmt.id} className="px-4 py-2 text-center">
                           <div className={`inline-flex min-w-20 flex-col items-center rounded-lg border px-2.5 py-1.5 ${
-                            result.value === null || !monitored ? 'bg-slate-50 text-slate-400 border-slate-200' : periodStatusClass(result.status)
+                            result.value === null || effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? 'bg-slate-50 text-slate-400 border-slate-200' : periodStatusClass(result.status)
                           }`}>
                             <span className="font-mono font-black">{fmtCov(result.value, cov)}</span>
-                            <span className="text-[9px] font-black uppercase opacity-80">{!monitored || result.status === 'pausado' ? 'Sin monitoreo' : result.value === null ? 'Sin dato' : result.status}</span>
+                            <span className="text-[9px] font-black uppercase opacity-80">{cov.monitoringPaused || !monitored ? 'Histórico · ' : ''}{result.status === 'no_aplica' ? 'No aplica' : result.value === null ? 'Sin dato' : effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? 'Seguimiento sin límite' : result.status === 'incumple' && result.breachLevel ? `Incumple · nivel ${result.breachLevel}` : result.status}</span>
+                            {result.rule && <span className="text-[9px]">{result.rule.name} · {requirementLabel(effective, formatConfigFor(cov))}</span>}
                           </div>
                         </td>
                       );
@@ -1269,15 +1290,6 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 ))}
               </tbody>
             </table>
-          </div>
-          <div className="p-5 border-t border-slate-100 bg-white">
-            <label className="text-xs font-black text-slate-600 uppercase tracking-widest block mb-2">Prompt AI para insights</label>
-            <textarea
-              readOnly
-              value={latestInsightPrompt}
-              rows={6}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-mono text-slate-700 focus:outline-none"
-            />
           </div>
         </div>
       )}
@@ -1329,7 +1341,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
             {suggestions.slice(0, 6).map(s => (
               <div key={s.name} className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-sm font-black text-slate-900">{s.name}</p>
-                <p className="text-xs text-slate-500 mt-1">Actual: <span className="font-mono font-black">{s.currentValue?.toLocaleString('es-MX', { maximumFractionDigits: 4 })}</span></p>
+                <p className="text-xs text-slate-500 mt-1">Actual: <span className="font-mono font-black">{formatCovenantValue(s.currentValue, s)}</span></p>
                 <button onClick={() => addSuggestion(s)} className="mt-3 w-full bg-indigo-600 text-white rounded-lg px-3 py-2 text-xs font-black hover:bg-indigo-500">Agregar</button>
               </div>
             ))}
@@ -1345,9 +1357,26 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
         </div>
       )}
 
+      {shareCovenant && (
+        <div role="dialog" aria-label="Aplicar indicador a otras transacciones" className="rounded-2xl border border-indigo-200 bg-indigo-50 p-5 space-y-3">
+          <h3 className="font-black text-slate-900">Aplicar {shareCovenant.name} a otras transacciones</h3>
+          <p className="text-sm text-slate-600">Se usará la misma fórmula y el límite {reqLabel(shareCovenant)}. Cada transacción tendrá su propia vigencia, límite y monitoreo. La original conserva su historial; puedes editar los límites por separado después.</p>
+          <p className="text-xs text-slate-500">No se copian estatus manuales, notas ni ajustes de periodos del contrato original.</p>
+          {transactions.filter(tx => tx.id !== shareCovenant.transactionId).map(tx => <label key={tx.id} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={shareTargets.includes(tx.id)} onChange={e => setShareTargets(prev => e.target.checked ? [...prev, tx.id] : prev.filter(id => id !== tx.id))} />{tx.name}{tx.monitoringPaused ? ' · Sin monitoreo' : ''}</label>)}
+          {shareError && <p role="alert" className="text-sm text-rose-700">{shareError}</p>}
+          <div className="flex gap-3"><button type="button" disabled={savingAction === 'share' || !shareTargets.length} onClick={() => void shareWithFacilities()} className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">{savingAction === 'share' ? 'Guardando…' : 'Aplicar indicador'}</button><button type="button" disabled={savingAction === 'share'} onClick={() => setShareCovenant(null)} className="text-sm font-bold text-slate-600">Cancelar</button></div>
+        </div>
+      )}
+
       <div className="space-y-3">
         {displayCovenants.map(cov => {
-          const { value, status, mode } = evaluateCovenantAuto(cov, orderedStatements);
+          const covStatements = statementsForCovenant(cov);
+          const latestStatement = covStatements.at(-1);
+          const latestPeriod = editingPeriod(cov);
+          const editingStatement = covStatements.find(s => s.period === latestPeriod);
+          const editingFormula = editingStatement ? resolveCovenantPeriod(cov, editingStatement.periodDate, editingStatement.period).covenant.formula : cov.formula;
+          const { value, status, mode, breachLevel, rule } = evaluateCovenantAuto(cov, covStatements);
+          const effective = latestRuleCovenant(cov);
           const isExpanded = expanded === cov.id;
           const covAnnotations = (cov as any).virtual ? [] : (annotations[cov.id] || []);
           const limitDraft = limitDrafts[cov.id] || { operator: cov.operator, threshold: cov.threshold };
@@ -1361,7 +1390,9 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-3 flex-wrap">
                     <h4 className="font-black text-slate-900 text-sm">{cov.name}</h4>
-                    <StatusBadge status={status} />
+                    <StatusBadge status={status} trackingOnly={mode === 'auto' && (effective.operator === 'none' || resolveCovenantThreshold(effective) === null)} />
+                    {status === 'incumple' && breachLevel && <span className="text-xs font-black text-rose-700">Nivel {breachLevel}</span>}
+                    {rule && <span className="text-xs font-semibold text-slate-500">{rule.name}</span>}
                     {(cov as any).virtual && <span className="text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-100 rounded-full px-2 py-0.5">RATIO BASE</span>}
                     {isContractCovenant(cov) && <span className="text-[10px] font-black bg-amber-50 text-amber-700 border border-amber-100 rounded-full px-2 py-0.5">CONTRATO</span>}
                     {transactionName(cov.transactionId) && <span className="text-[10px] font-black bg-slate-100 text-slate-700 border border-slate-200 rounded-full px-2 py-0.5">{transactionName(cov.transactionId)}</span>}
@@ -1373,11 +1404,12 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                     </span>
                   </div>
                   <div className="flex items-center gap-3 mt-1 text-xs text-slate-500">
-                    {cov.formula && <span className="font-mono bg-slate-100 px-2 py-0.5 rounded">{formulaLabel(cov.formula, labelMap)}</span>}
+                    {cov.formula && <span className="font-mono bg-slate-100 px-2 py-0.5 rounded">{formulaLabel(effective.formula, labelMap)}</span>}
                     {cov.threshold && cov.operator !== 'none' && <span>{reqLabel(cov)}</span>}
                     <span className="font-bold text-slate-800">Actual: {fmtCov(value, cov)}</span>
                     <span className={`font-black ${mode === 'auto' ? 'text-indigo-600' : 'text-amber-600'}`}>{mode === 'auto' ? 'AUTO' : 'MANUAL'}</span>
-                    {orderedStatements.length === 0 && <span className="text-amber-500 font-semibold">Sin estados financieros cargados</span>}
+                    {covStatements.length === 0 && <span className="text-amber-500 font-semibold">Sin estados financieros en su vigencia</span>}
+                    {covStatements.at(-1) && <span>Corte: {covStatements.at(-1)!.period}</span>}
                   </div>
                   {cov.description && <p className="text-xs text-slate-500 mt-1 line-clamp-1">{cov.description}</p>}
                 </div>
@@ -1396,22 +1428,25 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                 </div>
               </div>
 
+              {transactions.length > 0 && (
+                <label className="flex flex-wrap items-center gap-3 px-6 pb-4 text-xs text-slate-500">
+                  <span className="font-bold">Asignado a</span>
+                  <select aria-label={`Facility de ${cov.name}`} disabled={savingAction === `${cov.id}:facility`} value={cov.transactionId || ''} onChange={e => void saveTransactionLink(cov, e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700">
+                    <option value="">General del cliente (sin facility)</option>
+                    {transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}</option>)}
+                  </select>
+                  <span>Cambiar esta selección mueve el registro.</span>
+                  {transactions.some(tx => tx.id !== cov.transactionId) && <button type="button" className="font-bold text-indigo-600 hover:underline" onClick={() => { setShareCovenant(cov); setShareTargets([]); setShareError(''); }}>Aplicar también a otras transacciones</button>}
+                </label>
+              )}
+
               {isExpanded && (
                 <div className="border-t border-slate-100 bg-slate-50">
-                  {transactions.length > 0 && !(cov as any).virtual && (
-                    <div className="px-6 py-4 border-b border-slate-100">
-                      <label className="text-xs font-bold text-slate-500 uppercase tracking-wider block mb-2">Facility / Transacción</label>
-                      <select value={cov.transactionId || ''} onChange={e => saveTransactionLink(cov, e.target.value)} className={inputClass}>
-                        <option value="">General del cliente</option>
-                        {transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}</option>)}
-                      </select>
-                    </div>
-                  )}
                   <div className="px-6 py-4 border-b border-slate-100">
-                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Medición contractual</p>
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Presentación del indicador</p>
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                       <label>
-                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Frecuencia</span>
+                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Frecuencia de referencia</span>
                         <select value={measurement.frequency} onChange={e => saveMeasurementConfig(cov as Covenant_DB & { virtual?: boolean }, { frequency: e.target.value as CovenantMeasurementFrequency })} className={inputClass}>
                           <option value="mensual">Mensual</option>
                           <option value="trimestral">Trimestral</option>
@@ -1420,7 +1455,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                         </select>
                       </label>
                       <label>
-                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Desde cuándo</span>
+                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Referencia desde</span>
                         <input type="month" value={measurement.startPeriod} onChange={e => saveMeasurementConfig(cov as Covenant_DB & { virtual?: boolean }, { startPeriod: e.target.value })} className={inputClass} />
                       </label>
                       <label>
@@ -1449,6 +1484,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                       </label>
                     </div>
                   </div>
+                  <CovenantPeriodRulesEditor key={`${cov.id}:${JSON.stringify(cov.formulaByPeriod)}`} covenant={cov} formulaLabel={formula => formulaLabel(formula, labelMap)} parseFormula={parsePromptToTokens} onSave={rules => savePeriodRules(cov, rules)} />
                   {cov.description && (
                     <div className="px-6 py-4 border-b border-slate-100">
                       <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Descripción</p>
@@ -1483,12 +1519,20 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                         {savingAction === `${cov.id}:limit` ? 'Guardando...' : 'Guardar umbral'}
                       </button>
                     </div>
-                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Editar fórmula</p>
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Editar fórmula global o excepción de un corte</p>
+                    <label className="block text-xs font-bold text-slate-600 mb-3">Corte para la excepción
+                      <select className={inputClass} value={latestPeriod} onChange={e => {
+                        const period = e.target.value;
+                        setFormulaPeriods(old => ({ ...old, [cov.id]: period }));
+                        const cut = covStatements.find(s => s.period === period);
+                        setFormulaDrafts(old => ({ ...old, [cov.id]: tokensFromFormula(cut ? resolveCovenantPeriod(cov, cut.periodDate, cut.period).covenant.formula : cov.formula) }));
+                      }}>{covStatements.map(s => <option key={s.id} value={s.period}>{s.period}</option>)}</select>
+                    </label>
                     <div className="rounded-xl bg-white border border-slate-200 p-4 mb-4 space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap gap-2">
                           <button onClick={() => setFormulaDrafts(p => ({ ...p, [cov.id]: tokensFromFormula(cov.formula) }))} className="h-8 rounded-md border border-slate-300 bg-white px-3 text-xs font-black text-slate-700 hover:bg-slate-50">Cargar global</button>
-                          <button onClick={() => setFormulaDrafts(p => ({ ...p, [cov.id]: tokensFromFormula(cov.formulaByPeriod?.[latestPeriod] || cov.formula) }))} disabled={!latestPeriod} className="h-8 rounded-md border border-slate-300 bg-white px-3 text-xs font-black text-slate-700 hover:bg-slate-50 disabled:opacity-40">Cargar periodo</button>
+                          <button onClick={() => setFormulaDrafts(p => ({ ...p, [cov.id]: tokensFromFormula(editingFormula) }))} disabled={!latestPeriod} className="h-8 rounded-md border border-slate-300 bg-white px-3 text-xs font-black text-slate-700 hover:bg-slate-50 disabled:opacity-40">Cargar periodo</button>
                         </div>
                         <div className="flex gap-2">
                           <button onClick={() => setFormulaDrafts(p => ({ ...p, [cov.id]: (p[cov.id] || []).slice(0, -1) }))} className="h-8 rounded-md border border-slate-300 bg-white px-3 text-xs font-black text-slate-600 hover:bg-slate-50">Borrar</button>
@@ -1501,8 +1545,8 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                           {(formulaDrafts[cov.id] || []).length === 0 ? <span className="text-slate-400">Carga o construye una fórmula</span> : formulaLabel(`expr:${JSON.stringify(formulaDrafts[cov.id])}`, labelMap)}
                         </div>
                       </div>
-                      {latestStatement && (formulaDrafts[cov.id] || []).length > 0 && (() => {
-                        const preview = evaluateFormula(`expr:${JSON.stringify(formulaDrafts[cov.id])}`, latestStatement);
+                      {editingStatement && (formulaDrafts[cov.id] || []).length > 0 && (() => {
+                        const preview = evaluateFormula(`expr:${JSON.stringify(formulaDrafts[cov.id])}`, editingStatement, statementsForCovenant(cov));
                         return (
                           <div className="rounded-lg border border-indigo-100 bg-indigo-50 px-3 py-2 text-xs text-indigo-900">
                             <span className="font-black uppercase tracking-widest text-indigo-500 mr-2">Preview {latestPeriod}</span>
@@ -1512,11 +1556,20 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                       })()}
                       <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_auto]">
                         <div>
-                          <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block mb-1.5">Cuenta o métrica</label>
-                          <select className={inputClass} onChange={e => e.target.value && setFormulaDrafts(p => ({ ...p, [cov.id]: [...(p[cov.id] || []), `ref:${e.target.value}`] }))} value="">
+                          <div className="flex items-center justify-between gap-2 mb-1.5">
+                            <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Cuenta o métrica</label>
+                            <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600" title="Para cuentas del estado de resultados acumulado: acumulado del corte menos el del mes anterior (enero = su acumulado). Sin el mes anterior queda sin dato.">
+                              <input type="checkbox" checked={!!monthFlowDraft[cov.id]} onChange={e => setMonthFlowDraft(p => ({ ...p, [cov.id]: e.target.checked }))} />
+                              Del mes
+                            </label>
+                          </div>
+                          <select className={inputClass} onChange={e => e.target.value && setFormulaDrafts(p => ({ ...p, [cov.id]: [...(p[cov.id] || []), `ref:${monthFlowDraft[cov.id] ? MONTH_FLOW_PREFIX : ''}${e.target.value}`] }))} value="">
                             <option value="">Insertar referencia</option>
                             {mappedOptions.map(o => <option key={o.key} value={o.key}>{o.label}</option>)}
                             {options.map(o => <option key={o.key} value={`account:${o.key}`}>{o.label}</option>)}
+                            <optgroup label="Loan tape (corte del mes · sin respaldo del EEFF)">
+                              {TAPE_REFS.map(r => <option key={r.key} value={r.key}>{r.label}</option>)}
+                            </optgroup>
                           </select>
                         </div>
                         <div>
@@ -1567,10 +1620,10 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                       </div>
                       {cov.formulaByPeriod?.[latestPeriod] && <p className="text-xs text-amber-600 font-bold mt-2">Este periodo usa fórmula específica.</p>}
                     </div>
-                    {latestStatement && refsFromFormula(cov.formulaByPeriod?.[latestPeriod] || cov.formula || cov.name).length > 0 && (
+                    {editingStatement && refsFromFormula(editingFormula || cov.name).length > 0 && (
                       <div className="rounded-xl bg-white border border-slate-200 p-3 mb-4">
                         <p className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2">
-                          Trazabilidad último periodo ({latestPeriod})
+                          Trazabilidad del corte ({latestPeriod})
                         </p>
                         <div className="overflow-x-auto">
                           <table className="w-full text-xs">
@@ -1582,16 +1635,16 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                               </tr>
                             </thead>
                             <tbody>
-                              {refsFromFormula(cov.formulaByPeriod?.[latestPeriod] || cov.formula || cov.name).map(ref => {
+                              {refsFromFormula(editingFormula || cov.name).map(ref => {
                                 const value = ref.startsWith('account:')
-                                  ? latestStatement.rawLineItems.find(item => `account:${rawAccountKey(item)}` === ref)?.value ?? null
-                                  : getMetric(latestStatement, ref);
+                                  ? editingStatement.rawLineItems.find(item => `account:${rawAccountKey(item)}` === ref)?.value ?? null
+                                  : getMetric(editingStatement, ref);
                                 return (
                                   <tr key={ref} className="border-t border-slate-100">
                                     <td className="px-3 py-2 font-mono text-slate-500">{ref}</td>
                                     <td className="px-3 py-2 font-bold text-slate-700">{labelMap[ref] || ref}</td>
                                     <td className="px-3 py-2 text-right font-mono font-black text-slate-900">
-                                      {(value ?? 0).toLocaleString('es-MX', { maximumFractionDigits: 2 })}
+                                      {value === null ? 'N/D' : value.toLocaleString('es-MX', { maximumFractionDigits: 2 })}
                                     </td>
                                   </tr>
                                 );
@@ -1676,7 +1729,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
         })}
       </div>
     </div>
-  );
+  ));
 };
 
 export default FinancialCovenantsPanel;

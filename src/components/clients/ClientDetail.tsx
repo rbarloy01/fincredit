@@ -1,5 +1,7 @@
-import React, { Suspense, useState, useEffect, useMemo } from 'react';
+import { REPORT_CLIENT_SECTIONS } from '../../lib/reportSections';
+import React, { Suspense, useState, useEffect, useMemo, useRef } from 'react';
 import { loadAccountFeedback } from '../../lib/accountFeedback';
+import { loadOrgConsolidationRules } from '../../lib/accountConsolidation';
 import { loadTapePortfolio } from '../../lib/tapePortfolio';
 import { db, Client, Transaction, FinancialStatement_DB, Covenant_DB, LoanTape_DB, InstitutionalLiability_DB, CustomField } from '../../db/index';
 import { Session } from '../../services/auth';
@@ -9,6 +11,7 @@ import { ChevronLeft, Building2, Trash2, Pencil } from 'lucide-react';
 import TransactionPanel from '../transactions/TransactionPanel';
 import FinancialCovenantsPanel from '../covenants/FinancialCovenantsPanel';
 import HacerNoHacerPanel from '../covenants/HacerNoHacerPanel';
+import ExternalCovenantsPanel from '../covenants/ExternalCovenantsPanel';
 import CreditUnderwritingPanel from '../monitoring/CreditUnderwritingPanel';
 import WorkingOverlay from '../common/WorkingOverlay';
 import CompanyOverviewPanel from './CompanyOverviewPanel';
@@ -21,6 +24,8 @@ const InstitutionalLiabilitiesPanel = lazyWithChunkRetry(() => import('../liabil
 const ClientReportView = lazyWithChunkRetry(() => import('../report/ReportView'), 'client-report-view');
 const CrmPanel = lazyWithChunkRetry(() => import('../crm/CrmPanel'), 'crm-panel');
 const AforoPanel = lazyWithChunkRetry(() => import('../aforo/AforoPanel'), 'aforo-panel');
+const CashFlowPanel = lazyWithChunkRetry(() => import('../financials/CashFlowPanel'), 'cash-flow-panel');
+const DunReconciliationPanel = lazyWithChunkRetry(() => import('../bureau/DunReconciliationPanel'), 'dun-reconciliation-panel');
 
 interface Props {
   clientId: string;
@@ -31,25 +36,12 @@ interface Props {
   onEdit?: (client: Client) => void;
 }
 
-type Tab = 'monitor' | 'crm' | 'company_overview' | 'transacciones' | 'estados' | 'auditoria' | 'loantape' | 'aforo' | 'pasivos_institucionales' | 'cov_financiero' | 'hacer_no_hacer' | 'reporte';
+type Tab = 'monitor' | 'crm' | 'company_overview' | 'transacciones' | 'estados' | 'flujo' | 'auditoria' | 'loantape' | 'aforo' | 'pasivos_institucionales' | 'dun' | 'cov_financiero' | 'hacer_no_hacer' | 'cov_externos' | 'reporte';
 
 import { QUALITY_SETTING_KEY, usableStatements, type StatementQualityRecord } from '../../lib/statementQuality';
 import { MonitoringProvider } from './MonitoringContext';
 import { clientStatusLabel, isClientMonitored, MONITORING_PAUSED_TEXT } from '../../lib/clientStatus';
-const TABS: { id: Tab; label: string }[] = [
-  { id: 'monitor', label: 'Underwriting' },
-  { id: 'crm', label: 'CRM' },
-  { id: 'company_overview', label: 'Company Overview' },
-  { id: 'transacciones', label: 'Transacciones' },
-  { id: 'estados', label: 'Estados Financieros' },
-  { id: 'auditoria', label: 'Conciliación' },
-  { id: 'loantape', label: 'Loan Tape' },
-  { id: 'aforo', label: 'Aforo' },
-  { id: 'pasivos_institucionales', label: 'Pasivos Institucionales' },
-  { id: 'cov_financiero', label: 'Indicadores Financieros' },
-  { id: 'hacer_no_hacer', label: 'Hacer / No Hacer' },
-  { id: 'reporte', label: 'Reporte' },
-];
+const TABS: { id: Tab; label: string }[] = [...REPORT_CLIENT_SECTIONS.map(section => ({ id: section.tab as Tab, label: section.tab === 'hacer_no_hacer' ? 'Hacer / No Hacer' : section.label })), { id: 'reporte', label: 'Reporte' }];
 
 const TabFallback = () => (
   <div className="flex items-center justify-center py-16">
@@ -70,51 +62,80 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
   const [institutionalLiabilities, setInstitutionalLiabilities] = useState<InstitutionalLiability_DB[]>([]);
   const [customFields, setCustomFields] = useState<CustomField[]>([]);
   const [activeTab, setActiveTab] = useState<Tab>('monitor');
+  const [indicatorFacilityId, setIndicatorFacilityId] = useState('all');
+  const [crmTransactionId, setCrmTransactionId] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
+  const [tapeLoadError, setTapeLoadError] = useState('');
+  const [tapesLoading, setTapesLoading] = useState(true);
+  const [tapeReload, setTapeReload] = useState(0);
+  const tapeRequest = useRef(0);
+  const detailRequest = useRef(0);
+  const [loadError, setLoadError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    const request = ++tapeRequest.current;
+    setTapeLoadError('');
+    setTapesLoading(true);
+    setLoanTapes([]);
+    void db.getLoanTapesForDetail(clientId).then(tapes => {
+      if (active && request === tapeRequest.current) setLoanTapes(tapes);
+    }).catch(() => {
+      if (active && request === tapeRequest.current) setTapeLoadError('No se pudo cargar la cartera. Los estados financieros y covenants siguen disponibles; la información que depende del loan tape puede estar incompleta.');
+    }).finally(() => { if (active && request === tapeRequest.current) setTapesLoading(false); });
+    return () => { active = false; };
+  }, [clientId, tapeReload]);
 
   const loadData = async () => {
+    const request = ++detailRequest.current;
     setLoading(true);
+    setLoadError('');
+    setClient(null);
     try {
       // Correcciones de cuentas del analista: se cargan antes de calcular cualquier indicador del cliente.
       // …y la cartera de los loan tapes por corte (cartera vencida / administrada de los indicadores).
-      await Promise.all([loadAccountFeedback(clientId).catch(() => null), loadTapePortfolio(clientId).catch(() => null)]);
-      const [c, txs, stmts, covs, tapes, liabilities, fields] = await timed('clientDetail.load', () => Promise.all([
+      await Promise.all([loadAccountFeedback(clientId).catch(() => null), loadTapePortfolio(clientId).catch(() => null), loadOrgConsolidationRules(session.userId), db.getClientSetting(clientId, `finmonitor_defined_concepts_${clientId}`, [])]);
+      const [c, txs, stmts, covs, liabilities, fields] = await timed('clientDetail.load', () => Promise.all([
         db.getClientById(clientId),
         db.getTransactions(clientId),
         db.getStatements(clientId),
         db.getCovenants(clientId),
-        db.getLoanTapesForDetail(clientId),
         db.getInstitutionalLiabilities(clientId),
         db.getCustomFields(clientId),
       ]));
-      if (c) setClient(c);
+      if (request !== detailRequest.current) return;
+      setClient(c || null);
       setTransactions(txs);
       setStatements(stmts);
       setCovenants(covs);
-      setLoanTapes(tapes);
       setInstitutionalLiabilities(liabilities);
       setCustomFields(fields);
       void Promise.all([
-        db.getClientSetting(clientId, `finmonitor_defined_concepts_${clientId}`, []),
         db.getClientSetting(clientId, `finmonitor_vertical_bases_${clientId}`, {}),
         db.getClientSetting(clientId, `finmonitor_contract_covs_${clientId}`, []),
         db.getClientSetting(clientId, `finmonitor_hidden_standard_covs_${clientId}`, []),
         db.getClientSetting(clientId, `finmonitor_eff_mappings_${clientId}`, {}),
       ]).catch(err => console.error('Error preloading client settings:', err));
     } catch (err) {
-      console.error('Error loading client data:', err);
+      if (request === detailRequest.current) setLoadError('No se pudo cargar la información del cliente. Intenta nuevamente.');
+      console.error('Error al cargar la información del cliente:', err);
     } finally {
-      setLoading(false);
+      if (request === detailRequest.current) setLoading(false);
     }
   };
 
-  useEffect(() => { loadData(); }, [clientId]);
+  useEffect(() => {
+    setIndicatorFacilityId('all');
+    setCrmTransactionId(undefined);
+    void loadData();
+    return () => { ++detailRequest.current; };
+  }, [clientId]);
 
   // Estados en revisión (puerta de calidad) no alimentan monitoreo, indicadores ni reporte hasta que se aprueben.
   useEffect(() => {
     let active = true;
-    db.getClientSetting<Record<string, StatementQualityRecord>>(clientId, QUALITY_SETTING_KEY, {}).then(records => { if (active) setQualityRecords(records || {}); });
+    db.getClientSetting<Record<string, StatementQualityRecord>>(clientId, QUALITY_SETTING_KEY, {}).then(records => { if (active) setQualityRecords(records || {}); }).catch(err => console.error('Error al cargar la revisión de estados:', err));
     return () => { active = false; };
   }, [clientId, statements]);
   const analysisStatements = useMemo(() => usableStatements(statements, qualityRecords), [statements, qualityRecords]);
@@ -141,7 +162,7 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
     }
   };
 
-  if (loading) {
+  if (loading || (client && client.id !== clientId)) {
     return (
       <div className="flex-1 flex items-center justify-center">
         <svg className="animate-spin h-8 w-8 text-indigo-500" viewBox="0 0 24 24" fill="none">
@@ -152,11 +173,12 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
     );
   }
 
-  if (!client) {
+  if (!client || loadError) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center">
         <Building2 className="w-12 h-12 text-slate-300 mb-4" />
-        <p className="text-slate-500">Cliente no encontrado</p>
+        <p role={loadError ? 'alert' : undefined} className="text-slate-500">{loadError || 'Cliente no encontrado'}</p>
+        {loadError && <button onClick={() => void loadData()} className="mt-4 text-indigo-600 font-bold">Reintentar</button>}
         <button onClick={onBack} className="mt-4 text-indigo-600 hover:text-indigo-700 text-sm font-bold">
           Volver al listado
         </button>
@@ -227,6 +249,10 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
         </div>
       </div>
 
+      {tapesLoading && <p role="status" className="mx-8 mt-6 text-sm text-slate-600">Cargando archivos de cartera… Los covenants y estados financieros están disponibles en sus pestañas.</p>}
+      {tapeLoadError && <div role="alert" className="mx-8 mt-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+        <p>{tapeLoadError}</p><button onClick={() => setTapeReload(n => n + 1)} className="mt-2 font-bold underline">Reintentar carga de cartera</button>
+      </div>}
       {/* Tab content */}
       <MonitoringProvider value={isClientMonitored(client)}>
       {!isClientMonitored(client) && (
@@ -237,7 +263,7 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
       )}
       <div className="p-8">
         <Suspense fallback={<TabFallback />}>
-          {activeTab === 'monitor' && (
+          {activeTab === 'monitor' && !tapesLoading && !tapeLoadError && (
             <CreditUnderwritingPanel
               client={client}
               transactions={transactions}
@@ -251,6 +277,7 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
             <CrmPanel
               clientId={clientId}
               session={session}
+              onOpenTransactions={transactionId => { setCrmTransactionId(transactionId); setActiveTab('transacciones'); }}
             />
           )}
           {activeTab === 'company_overview' && (
@@ -272,6 +299,10 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
               session={session}
               aiSettings={aiSettings}
               onCovenantsExtracted={() => loadData()}
+              initialTransactionId={crmTransactionId}
+              onOpenIndicators={transactionId => { setIndicatorFacilityId(transactionId); setActiveTab('cov_financiero'); }}
+              covenants={covenants}
+              statements={analysisStatements}
             />
           )}
           {activeTab === 'estados' && (
@@ -285,17 +316,26 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
               onCovenantsChange={setCovenants}
             />
           )}
+          {activeTab === 'flujo' && (
+            <CashFlowPanel
+              clientName={client.name}
+              statements={analysisStatements}
+              loanTapes={loanTapes}
+              liabilities={institutionalLiabilities}
+            />
+          )}
           {activeTab === 'loantape' && (
             <LoanTapePanel
               clientId={clientId}
               clientName={client.name}
               session={session}
               aiSettings={aiSettings}
-              onTapesChange={setLoanTapes}
+              onTapesChange={tapes => { tapeRequest.current += 1; setLoanTapes(tapes); setTapeLoadError(''); setTapesLoading(false); }}
             />
           )}
           {activeTab === 'aforo' && (
             <AforoPanel
+              onConfigureFacilities={() => setActiveTab('transacciones')}
               client={client}
               transactions={transactions}
               session={session}
@@ -318,8 +358,11 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
               onStatementsChange={setStatements}
             />
           )}
+          {activeTab === 'dun' && <DunReconciliationPanel client={client} statements={analysisStatements} liabilities={institutionalLiabilities} aiSettings={aiSettings} />}
           {activeTab === 'cov_financiero' && (
             <FinancialCovenantsPanel
+              initialFacilityId={indicatorFacilityId}
+              onFacilityChange={setIndicatorFacilityId}
               clientId={clientId}
               clientName={client.name}
               transactions={transactions}
@@ -337,7 +380,16 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
               onCovenantsChange={setCovenants}
             />
           )}
-          {activeTab === 'reporte' && (
+          {activeTab === 'cov_externos' && (
+            <ExternalCovenantsPanel
+              clientId={clientId}
+              client={client}
+              transactions={transactions}
+              session={session}
+              onCovenantsChange={setCovenants}
+            />
+          )}
+          {activeTab === 'reporte' && !tapesLoading && !tapeLoadError && (
             <ClientReportView
               client={client}
               statements={analysisStatements}

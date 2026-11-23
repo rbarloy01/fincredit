@@ -6,6 +6,8 @@ import { CRM_STAGES, CrmStage, collectOpenReminders, currentStage, isClosedStage
 import KanbanBoard from './KanbanBoard';
 import RemindersInbox from './RemindersInbox';
 import { Session } from '../../services/auth';
+import type { MasterOrgPipelineMeta } from '../../lib/pipelineAnalytics';
+import { isClientMonitored } from '../../lib/clientStatus';
 
 interface Props {
   onSelectClient: (clientId: string) => void;
@@ -19,14 +21,14 @@ function fmtCurrency(value: number, currency = 'MXN') {
   return `${prefix}${Math.round(value || 0).toLocaleString('es-MX')}`;
 }
 
-function pct(value: number) {
-  if (!Number.isFinite(value)) return '0%';
+function pct(value: number | null) {
+  if (value == null || !Number.isFinite(value)) return 'N/D';
   return `${Math.round(value)}%`;
 }
 
 function statusClass(value: string) {
   const normalized = value.toLowerCase();
-  if (normalized.includes('vencid') || normalized.includes('sin actividad')) return 'bg-rose-100 text-rose-800 border-rose-200';
+  if (normalized.includes('incumplimiento') || normalized.includes('default') || normalized.includes('vencid') || normalized.includes('sin actividad')) return 'bg-rose-100 text-rose-800 border-rose-200';
   if (normalized.includes('urgente') || normalized.includes('alta') || normalized.includes('pendiente')) return 'bg-amber-100 text-amber-800 border-amber-200';
   if (normalized.includes('complet')) return 'bg-emerald-100 text-emerald-800 border-emerald-200';
   return 'bg-slate-100 text-slate-700 border-slate-200';
@@ -111,6 +113,7 @@ function monitoringStatus(statements: FinancialStatement_DB[] = [], loanTapeCoun
 const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
   const [clients, setClients] = useState<Client[]>([]);
   const [transactionsByClient, setTransactionsByClient] = useState<Record<string, Transaction[]>>({});
+  const [pipelinesByClient, setPipelinesByClient] = useState<Record<string, MasterOrgPipelineMeta>>({});
   const [activitiesByClient, setActivitiesByClient] = useState<Record<string, CrmActivity[]>>({});
   const [contractFilesByTransaction, setContractFilesByTransaction] = useState<Record<string, ContractFile[]>>({});
   const [statementsByClient, setStatementsByClient] = useState<Record<string, FinancialStatement_DB[]>>({});
@@ -140,10 +143,14 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
           db.getCovenantsForClients(clientIds),
         ]);
         const transactionIds = Object.values(nextTransactions).flat().map(tx => tx.id);
-        const nextContractFiles = await db.getContractFilesMetaForTransactions(transactionIds);
+        const [nextContractFiles, nextPipelines] = await Promise.all([
+          db.getContractFilesMetaForTransactions(transactionIds),
+          db.getCrmPipelinesForClients(clientIds, nextTransactions),
+        ]);
         if (!active) return;
         setClients(nextClients);
         setTransactionsByClient(nextTransactions);
+        setPipelinesByClient(nextPipelines);
         setActivitiesByClient(nextActivities);
         setContractFilesByTransaction(nextContractFiles);
         setStatementsByClient(nextStatements);
@@ -270,8 +277,9 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
         createdAt: client.createdAt,
       }];
       return baseRows.map(tx => {
-        const amount = tx.originalAmount || client.totalCreditValue || 0;
-        const balance = client.currentDue || amount;
+        const linked = pipelinesByClient[client.id]?.monitoring.find(line => line.transactionId === tx.id);
+        const amount = transactions.length ? tx.originalAmount : client.totalCreditValue;
+        const balance = transactions.length ? linked?.saldoActual ?? null : client.currentDue ?? null;
         const contractFiles = contractFilesByTransaction[tx.id] || [];
         return {
           id: tx.id,
@@ -283,7 +291,10 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
           contract: tx.name || client.contractName || tx.creditType || 'Sin contrato',
           amount,
           balance,
-          utilization: amount ? (balance / amount) * 100 : 0,
+          utilization: balance !== null && amount > 0 ? (balance / amount) * 100 : null,
+          facilityStage: linked?.pipelineStage || '',
+          facilityStatus: !isClientMonitored(client) || linked?.monitoringPaused ? 'Sin monitoreo' : linked?.estatus || 'Sin estatus',
+          facilityAnalyst: linked?.analista || '',
           status,
           monitor,
           monitorDetail: `${statements.length} EEFF · ${loanTapeCount} loan tape${loanTapeCount === 1 ? '' : 's'}`,
@@ -306,9 +317,11 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
         row.urgent?.subject,
         row.urgent?.nextStep,
         row.status,
+        row.facilityStatus,
+        row.facilityStage,
       ].filter(Boolean).join(' ').toLowerCase().includes(q);
     }).sort((a, b) => a.sortKey - b.sortKey || rowDateSort(a.latest, b.latest) || a.client.name.localeCompare(b.client.name));
-  }, [clients, transactionsByClient, activitiesByClient, contractFilesByTransaction, statementsByClient, loanTapesByClient, search]);
+  }, [clients, transactionsByClient, pipelinesByClient, activitiesByClient, contractFilesByTransaction, statementsByClient, loanTapesByClient, search]);
 
   const openContractFile = async (file: ContractFile) => {
     setOpeningFileId(file.id);
@@ -335,13 +348,14 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
   };
 
   const exposure = rows.reduce((sum, row) => sum + row.amount, 0);
-  const balance = rows.reduce((sum, row) => sum + row.balance, 0);
+  const balance = rows.reduce((sum, row) => sum + (row.balance ?? 0), 0);
+  const missingBalances = rows.filter(row => row.balance === null).length;
   const risky = rows.filter(row => ['vencido', 'urgente', 'prioridad alta', 'sin actividad crm'].includes(row.status.toLowerCase())).length;
 
   const metrics = [
     { label: 'Clientes', value: clients.length.toLocaleString('es-MX'), icon: Building2, tone: 'slate' },
     { label: 'Monto autorizado', value: fmtCurrency(exposure), icon: TrendingUp, tone: 'blue' },
-    { label: 'Saldo actual', value: fmtCurrency(balance), icon: CheckCircle2, tone: 'emerald' },
+    { label: missingBalances ? 'Saldo conocido' : 'Saldo actual', value: missingBalances === rows.length && rows.length > 0 ? 'N/D' : `${fmtCurrency(balance)}${missingBalances ? ` · ${missingBalances} sin saldo` : ''}`, icon: CheckCircle2, tone: 'emerald' },
     { label: 'Alertas abiertas', value: risky.toLocaleString('es-MX'), icon: AlertTriangle, tone: 'rose' },
   ];
 
@@ -416,7 +430,7 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
         <div className="crm-card overflow-hidden p-3">
           <div className="mb-3 flex items-center justify-between px-1">
             <p className="text-xs font-black uppercase tracking-widest text-slate-600">Pipeline por etapa</p>
-            <p className="text-xs font-bold text-slate-400">Arrastra un cliente para cambiar su etapa · badges = alertas de monitoreo</p>
+            <p className="text-xs font-bold text-slate-400">Etapa comercial del cliente · cada línea muestra el estado de su transacción</p>
           </div>
           {loading ? (
             <p className="px-4 py-12 text-center text-sm font-bold text-slate-400">Cargando pipeline...</p>
@@ -425,6 +439,7 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
               clients={clients}
               activitiesByClient={activitiesByClient}
               signalsByClient={signalsByClient}
+              pipelinesByClient={pipelinesByClient}
               onSelectClient={onSelectClient}
               onMoveStage={handleMoveStage}
               movingId={movingId}
@@ -458,7 +473,7 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
           <table className="w-full min-w-[1280px] text-left text-sm">
             <thead className="bg-white">
               <tr>
-                {['Contrato', 'Cliente', 'RFC', 'Industria', 'Term Sheet', 'Monitoreo', 'Monto', 'Saldo Actual', '% Utilización', 'Estatus CRM', 'Analista', 'Última actualización', 'Siguiente paso'].map(header => (
+                {['Contrato', 'Cliente', 'RFC', 'Industria', 'Term Sheet', 'Documentación', 'Monto', 'Saldo Actual', '% Utilización', 'Estado de transacción', 'Analista', 'Última actividad CRM', 'Siguiente paso'].map(header => (
                   <th key={header} className="whitespace-nowrap border-b border-slate-200 px-4 py-3 text-[10px] font-black uppercase tracking-widest text-slate-500">{header}</th>
                 ))}
               </tr>
@@ -506,12 +521,13 @@ const CrmDashboardPage: React.FC<Props> = ({ onSelectClient, session }) => {
                     <span title={row.monitorDetail} className={`rounded-md border px-2 py-1 text-[10px] font-black uppercase tracking-wider ${monitorClass(row.monitor)}`}>{row.monitor}</span>
                   </td>
                   <td className="px-4 py-3 font-mono font-bold text-slate-700">{fmtCurrency(row.amount, row.transaction.currency || row.client.currency)}</td>
-                  <td className="px-4 py-3 font-mono font-bold text-slate-700">{fmtCurrency(row.balance, row.transaction.currency || row.client.currency)}</td>
+                  <td className="px-4 py-3 font-mono font-bold text-slate-700">{row.balance === null ? 'N/D' : fmtCurrency(row.balance, row.transaction.currency || row.client.currency)}</td>
                   <td className="px-4 py-3 font-mono font-bold text-slate-700">{pct(row.utilization)}</td>
                   <td className="px-4 py-3">
-                    <span className={`rounded-md border px-2 py-1 text-[10px] font-black uppercase tracking-wider ${statusClass(row.status)}`}>{row.status}</span>
+                    <span className={`rounded-md border px-2 py-1 text-[10px] font-black uppercase tracking-wider ${statusClass(row.facilityStatus)}`}>{row.facilityStatus}</span>
+                    {row.facilityStage && <p className="mt-1 text-xs text-slate-500">{row.facilityStage}</p>}
                   </td>
-                  <td className="px-4 py-3 font-bold text-slate-600">{row.urgent?.analystName || row.latest?.analystName || row.client.analystName || '-'}</td>
+                  <td className="px-4 py-3 font-bold text-slate-600">{row.facilityAnalyst || row.urgent?.analystName || row.latest?.analystName || row.client.analystName || '-'}</td>
                   <td className="max-w-sm px-4 py-3 text-xs font-semibold leading-5 text-slate-600">
                     {row.latest ? (
                       <>

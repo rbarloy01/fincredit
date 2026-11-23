@@ -16,6 +16,11 @@ export interface TapePortfolioPoint {
   waRate?: number | null;  // tasa REPORTADA ponderada de la cartera vigente (decimal; sobretasa en créditos a TIIE)
   variableShare?: number;  // % de la cartera vigente con tasa TIIE + sobretasa (loanTapeRates.ts)
   assumedVariable?: number; // de ese %, cuánto es supuesto (columna "sobretasa" sin base)
+  productMix?: Record<string, number>; // saldo vivo por producto canónico (benchmarkMath.classifyLoanProduct)
+  dpdBuckets?: Record<string, number> | null; // saldo por rango de atraso (DPD_BUCKET_DEFS de portfolioRules)
+  top1?: number | null;    // saldo del acreditado más grande
+  top10?: number | null;   // saldo de los 10 acreditados más grandes
+  originated?: number | null; // monto original de los créditos otorgados en el mes del corte
 }
 
 export type TapePortfolio = Record<string, TapePortfolioPoint>;
@@ -61,4 +66,41 @@ export function tapeMetric(clientId: string | undefined, periodDate: string | un
   if (key === 'managedPortfolio') return p.balance;
   if (key === 'pastDue30Portfolio') return p.pastDue30;
   return null;
+}
+
+// ── Referencias de loan tape para fórmulas (`tape:<clave>`) ──────────────────────────────────────────────────────────
+// Siempre salen del loan tape del MISMO corte; nunca usan el estado financiero de respaldo. Sin tape, o sin días de atraso
+// para las que dependen de ellos, quedan sin dato. Los rangos de atraso son los de portfolioRules (no se redefinen aquí).
+export const TAPE_REF_PREFIX = 'tape:';
+const DPD_BUCKETS: Array<{ key: string; label: string }> = [
+  { key: 'dpd_0', label: '0 días' }, { key: 'dpd_1_30', label: '1-30 días' }, { key: 'dpd_31_60', label: '31-60 días' },
+  { key: 'dpd_61_90', label: '61-90 días' }, { key: 'dpd_91_180', label: '91-180 días' }, { key: 'dpd_181_plus', label: '>180 días' },
+];
+export const tapeBucketKey = (min: number) => DPD_BUCKETS[[0, 1, 31, 61, 91, 181].indexOf(min)]?.key ?? null;
+export const TAPE_REFS: Array<{ key: string; label: string; needsDpd: boolean }> = [
+  { key: 'tape:balance', label: 'Cartera viva', needsDpd: false },
+  { key: 'tape:vigente', label: 'Cartera vigente (0-30 días)', needsDpd: true },
+  { key: 'tape:atrasada', label: 'Cartera atrasada (31-90 días)', needsDpd: true },
+  { key: 'tape:vencida', label: 'Cartera vencida (más de 90 días)', needsDpd: true },
+  { key: 'tape:pastDue30', label: 'Cartera con atraso de 31+ días', needsDpd: true },
+  ...DPD_BUCKETS.map(b => ({ key: `tape:${b.key}`, label: `Saldo con ${b.label} de atraso`, needsDpd: true })),
+  { key: 'tape:loans', label: 'Número de créditos vivos', needsDpd: false },
+  { key: 'tape:top1', label: 'Saldo del acreditado más grande', needsDpd: false },
+  { key: 'tape:top10', label: 'Saldo de los 10 acreditados más grandes', needsDpd: false },
+  { key: 'tape:originated', label: 'Monto originado en el mes', needsDpd: false },
+  { key: 'tape:waRate', label: 'Tasa ponderada de la cartera vigente', needsDpd: true },
+];
+export const TAPE_REF_LABELS: Record<string, string> = Object.fromEntries(TAPE_REFS.map(r => [r.key, `${r.label} (loan tape)`]));
+
+export function tapeRefValue(clientId: string | undefined, periodDate: string | undefined, key: string): number | null {
+  const ref = TAPE_REFS.find(r => r.key === key);
+  const p = tapePointForPeriod(clientId, periodDate);
+  if (!ref || !p || !(p.balance > 0)) return null;
+  if (ref.needsDpd && !isTapePointUsable(p)) return null;
+  const name = key.slice(TAPE_REF_PREFIX.length);
+  const raw = name.startsWith('dpd_') ? p.dpdBuckets?.[name]
+    : name === 'balance' ? p.balance : name === 'vigente' ? p.vigente : name === 'atrasada' ? p.atrasada : name === 'vencida' ? p.vencida
+    : name === 'pastDue30' ? p.pastDue30 : name === 'loans' ? p.loans : name === 'top1' ? p.top1 : name === 'top10' ? p.top10
+    : name === 'originated' ? p.originated : name === 'waRate' ? p.waRate : null;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }

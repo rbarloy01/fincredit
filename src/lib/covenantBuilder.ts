@@ -1,3 +1,4 @@
+import { parseCovenantLimit, withCovenantUnit } from './covenantFormat';
 // Logic behind the guided covenant builder: known indicators, how to store the limit, plain-language sentences and a live
 // per-period preview computed with the SAME evaluation the app uses once the covenant is saved.
 
@@ -41,14 +42,16 @@ export const knownIndicatorDirection = (ind: KnownIndicator): LimitKind => (rati
 
 // The limit is stored unambiguously: a percent limit is a fraction ("15" → "0.15") so it never depends on the covenant's name.
 export function thresholdToStore(input: string, unit: LimitUnit): string {
-  const n = Number(String(input).replace(/[%\s,]/g, ''));
-  if (!Number.isFinite(n) || String(input).trim() === '') return '';
-  if (unit === 'percent') return String(Math.round(n * 1e6) / 1e8);
-  return String(n);
+  const parsed = parseCovenantLimit(input, unit);
+  // Los porcentajes mayores a 300% se guardan explícitos para evitar ambigüedad con capturas antiguas.
+  return unit === 'percent' && parsed.store && Math.abs(Number(parsed.store)) > 3 ? `${Number(parsed.store) * 100}%` : parsed.store || '';
 }
 
 const KIND_WORDS: Record<Exclude<LimitKind, 'none'>, string> = { gte: 'mayor o igual a', gt: 'mayor que', lte: 'menor o igual a', lt: 'menor que' };
-export const limitText = (value: string, unit: LimitUnit) => (value.trim() ? `${value.trim().replace(/%$/, '')}${unit === 'percent' ? '%' : 'x'}` : '…');
+export const limitText = (value: string, unit: LimitUnit) => {
+  const parsed = parseCovenantLimit(value, unit);
+  return parsed.store === null ? '…' : `${Number(parsed.store) * (unit === 'percent' ? 100 : 1)}${unit === 'percent' ? '%' : 'x'}`;
+};
 
 export function limitSentence(name: string, kind: LimitKind, value: string, unit: LimitUnit): string {
   const label = name.trim() || 'El indicador';
@@ -57,8 +60,13 @@ export function limitSentence(name: string, kind: LimitKind, value: string, unit
 }
 
 export interface BuilderDraft { name: string; formula: string; kind: LimitKind; limit: string; unit: LimitUnit; description?: string }
-export interface PreviewRow { period: string; value: number | null; display: string; status: 'cumple' | 'alerta' | 'incumple' | 'sin_limite' | 'sin_dato' }
+export interface PreviewRow { period: string; value: number | null; display: string; status: 'cumple' | 'alerta' | 'incumple' | 'sin_limite' | 'sin_dato' | 'pausado' | 'no_aplica' }
 export interface BuilderPreview { rows: PreviewRow[]; warnings: string[]; computable: boolean }
+
+// Un indicador conocido puede configurarse antes del primer corte; la ausencia de datos no invalida su fórmula.
+export function canConfigureCovenantFormula(formula: string, preview: Pick<BuilderPreview, 'computable'>): boolean {
+  return !!formula.trim() && (preview.computable || KNOWN_INDICATORS.some(indicator => knownIndicatorFormula(indicator) === formula));
+}
 
 export const formatUnit = (value: number | null, unit: LimitUnit) => (value === null || !Number.isFinite(value) ? 'sin dato' : unit === 'percent' ? `${(value * 100).toFixed(2)}%` : `${value.toFixed(2)}x`);
 
@@ -68,7 +76,7 @@ export function previewDraft(draft: BuilderDraft, statements: FinancialStatement
   if (!draft.formula.trim()) return { rows: [], warnings: ['Aún no hay fórmula.'], computable: false };
   const temp = {
     id: 'preview', clientId: '', name: draft.name || 'Indicador', type: 'financial', formula: draft.formula, operator: draft.kind,
-    threshold: draft.kind === 'none' ? '' : thresholdToStore(draft.limit, draft.unit), description: '', isCustom: true, createdAt: '',
+    threshold: draft.kind === 'none' ? '' : thresholdToStore(draft.limit, draft.unit), description: withCovenantUnit(draft.description, draft.unit), isCustom: true, createdAt: '',
   } as unknown as Covenant_DB;
   const rows: PreviewRow[] = ordered.slice(-last).map(stmt => {
     const r = evaluateCovenantForStatement(temp, stmt, ordered);
@@ -77,8 +85,8 @@ export function previewDraft(draft: BuilderDraft, statements: FinancialStatement
   });
   const latest = ordered.at(-1);
   if (latest) {
-    const explained = explainFormula(temp, latest);
-    if (explained.missing.length) warnings.push(`Sin dato en ${latest.period}: ${explained.missing.join(', ')}. Se tomaría como 0 y el resultado puede estar mal.`);
+    const explained = explainFormula(temp, latest, {}, ordered);
+    if (explained.missing.length) warnings.push(`Sin dato en ${latest.period}: ${explained.missing.join(', ')}. Revisa esos insumos antes de afirmar cumplimiento.`);
     if (explained.kind === 'texto libre') warnings.push('Fórmula en texto libre: elige cuentas del estado para que sea auditable.');
   }
   const computable = rows.some(r => r.value !== null);

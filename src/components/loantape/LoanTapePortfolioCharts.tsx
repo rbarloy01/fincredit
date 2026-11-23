@@ -1,4 +1,5 @@
 import React from 'react';
+import WrappedTick from '../common/WrappedTick';
 import {
   ResponsiveContainer, ComposedChart, BarChart, PieChart, Pie, Bar, Line, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend,
@@ -24,7 +25,8 @@ const pctRange = (lo: number, hi: number) => `${(lo * 100).toFixed(2)}–${(hi *
 const termRange = (lo: number, hi: number) => `${Math.round(lo)}–${Math.round(hi)} m`;
 // X axis that never overprints: thin out and tilt the labels when there are many categories.
 const xAxisProps = (count: number) => ({ interval: (count > 8 ? 'preserveStartEnd' : 0) as 'preserveStartEnd' | 0, angle: count > 5 ? -30 : 0, textAnchor: (count > 5 ? 'end' : 'middle') as 'end' | 'middle', height: count > 5 ? 54 : 30, minTickGap: 12 });
-const shorten = (s: string, n = 22) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+// Los ejes parten los nombres en renglones (WrappedTick); solo se acortan nombres absurdamente largos.
+const shorten = (s: string, _n?: number) => (s && s.length > 70 ? s.slice(0, 69) + '…' : s);
 
 interface Props { portfolio: PortfolioAnalysis; clientName: string; onSeparateMember?: (memberName: string) => void }
 
@@ -44,7 +46,7 @@ export default function LoanTapePortfolioCharts({ portfolio: a, clientName, onSe
         <BarChart data={data} layout="vertical" margin={{ top: 4, right: 40, left: 8, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#eef2f7" horizontal={false} />
           <XAxis type="number" tick={axis} tickFormatter={moneyCompact} />
-          <YAxis type="category" dataKey="name" width={170} tick={{ ...axis, fontSize: 10 }} interval={0} />
+          <YAxis type="category" dataKey="name" width={180} interval={0} tick={<WrappedTick side="y" maxChars={28} />} />
           <Tooltip formatter={(v: any, _n: any, item: any) => [`${money(Number(v))} · ${pct1(item.payload.pct)}`, 'Saldo']} contentStyle={tooltipStyle} />
           <Bar dataKey="saldo" fill={color} radius={[0, 6, 6, 0]} />
         </BarChart>
@@ -90,10 +92,10 @@ export default function LoanTapePortfolioCharts({ portfolio: a, clientName, onSe
   const stacked = (rows: PortfolioAnalysis['products']) => (
     <div style={{ height: Math.max(180, rows.length * 34 + 60) }}>
       <ResponsiveContainer>
-        <BarChart data={rows.map(r => ({ name: shorten(r.name, 24), Vigente: r.vigPct, Atrasada: r.atrPct, Vencida: r.venPct }))} layout="vertical" stackOffset="expand" margin={{ top: 4, right: 16, left: 8, bottom: 0 }}>
+        <BarChart data={rows.map(r => ({ name: r.name, Vigente: r.vigPct, Atrasada: r.atrPct, Vencida: r.venPct }))} layout="vertical" stackOffset="expand" margin={{ top: 4, right: 16, left: 8, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#eef2f7" horizontal={false} />
           <XAxis type="number" tick={axis} tickFormatter={pct0} />
-          <YAxis type="category" dataKey="name" width={170} tick={{ ...axis, fontSize: 10 }} interval={0} />
+          <YAxis type="category" dataKey="name" width={180} interval={0} tick={<WrappedTick side="y" maxChars={28} />} />
           <Tooltip formatter={(v: any) => pct1(Number(v))} contentStyle={tooltipStyle} />
           <Legend wrapperStyle={{ fontSize: 11 }} />
           <Bar dataKey="Vigente" stackId="q" fill={AX.green} />
@@ -284,7 +286,7 @@ export default function LoanTapePortfolioCharts({ portfolio: a, clientName, onSe
                 <ResponsiveContainer>
                   <BarChart data={rateProduct} margin={{ top: 16, right: 8, left: 0, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#eef2f7" />
-                    <XAxis dataKey="name" tick={{ ...axis, fontSize: 10 }} interval={0} />
+                    <XAxis dataKey="name" interval={0} height={52} tick={<WrappedTick side="x" maxChars={16} />} />
                     <YAxis tick={axis} tickFormatter={pct0} />
                     <Tooltip formatter={(v: any) => [pct1(Number(v)), 'Tasa ponderada']} contentStyle={tooltipStyle} />
                     <Bar dataKey="tasa" fill={AX.deep} radius={[6, 6, 0, 0]} label={{ position: 'top', fontSize: 10, fill: AX.ink, formatter: (v: any) => pct1(Number(v)) }} />
@@ -315,7 +317,7 @@ export default function LoanTapePortfolioCharts({ portfolio: a, clientName, onSe
 
       {(a.termBuckets.length > 0 || a.maturity.length > 0) && (
         <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
-          {a.termBuckets.length > 0 && <ChartCard title="Distribución por plazo original" subtitle="Saldo por rango de plazo (meses)" fileName={`Plazos_${name}`}>{bucketCombo(bucketRows(a.termBuckets, termRange))}</ChartCard>}
+          {a.termBuckets.length > 0 && <ChartCard title="Distribución por plazo original" subtitle={`Saldo por rango de plazo (meses)${a.kpi.waTermMonths !== null ? ` · plazo ponderado ${a.kpi.waTermMonths.toFixed(2)} m` : ''}${a.kpi.waRemainingMonths !== null ? ` · remanente ${a.kpi.waRemainingMonths.toFixed(2)} m` : ''}`} fileName={`Plazos_${name}`}>{bucketCombo(bucketRows(a.termBuckets, termRange))}</ChartCard>}
           {a.maturity.length > 0 && <ChartCard title="Perfil de vencimientos por trimestre" subtitle="Saldo que vence en cada trimestre" fileName={`Vencimientos_${name}`}>{bucketCombo(a.maturity.map(m => ({ label: m.quarter, saldo: m.balance, pct: m.pct, count: m.count })))}</ChartCard>}
         </div>
       )}

@@ -129,7 +129,7 @@ export function buildCreditRiskFeatures(
 
   const previous = previousStatement(statements, latest);
   const covenantResults = covenants
-    .filter(cov => cov.type === 'financial')
+    .filter(cov => cov.type === 'financial' && !cov.monitoringPaused)
     .map(cov => evaluateCovenantForStatement(cov, latest));
   const covenantCount = Math.max(covenantResults.length, 1);
 

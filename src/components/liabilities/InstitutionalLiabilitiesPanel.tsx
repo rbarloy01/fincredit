@@ -22,6 +22,8 @@ import { extractPdfLines, extractPdfText, isUsefulExtractedText, renderPdfPrevie
 import { linesFromRows, linesFromText, parseLiabilityBreakdown, screenAiLiabilityRows, type LiabilityParseResult } from '../../lib/liabilityRules';
 import { loadLiabilityHistory, saveLiabilityHistory, upsertSnapshot } from '../../lib/liabilityHistory';
 import { sheetToRows } from '../../lib/sheetRows';
+import { parseRateFormula, withEffectiveRates, type MonthlySeries, type ReferenceSeries } from '../../lib/referenceRates';
+import { fetchReferenceSeries } from '../../lib/referenceRatesClient';
 
 interface Props {
   clientId: string;
@@ -178,8 +180,24 @@ const InstitutionalLiabilitiesPanel: React.FC<Props> = ({ clientId, clientName, 
 
   useEffect(() => { load(); }, [clientId]);
 
-  const analysis = useMemo(() => analyzeLiabilities(liabilities), [liabilities]);
-  const insights = useMemo(() => buildLiabilitiesInsights(liabilities), [liabilities]);
+  // TIIE de Banxico para los pasivos "TIIE + sobretasa": su tasa efectiva entra a toda la analítica (ver withEffectiveRates).
+  const [refRates, setRefRates] = useState<Partial<Record<ReferenceSeries, MonthlySeries>>>({});
+  const [refError, setRefError] = useState('');
+  useEffect(() => {
+    const series = new Set<ReferenceSeries>();
+    liabilities.forEach(l => { const f = parseRateFormula(l.rateDescription); if (f) series.add(f.series); });
+    if (!series.size) return;
+    const to = new Date().toISOString().slice(0, 10);
+    const from = new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10);
+    let alive = true;
+    Promise.all([...series].map(sr => fetchReferenceSeries(sr, from, to).then(v => [sr, v] as const)))
+      .then(pairs => { if (alive) { setRefRates(Object.fromEntries(pairs)); setRefError(''); } })
+      .catch(e => { if (alive) setRefError(e?.message || String(e)); });
+    return () => { alive = false; };
+  }, [clientId, liabilities.map(l => l.rateDescription || '').join('|')]); // eslint-disable-line react-hooks/exhaustive-deps
+  const effective = useMemo(() => withEffectiveRates(liabilities, refRates, new Date().toISOString().slice(0, 7)), [liabilities, refRates]);
+  const analysis = useMemo(() => analyzeLiabilities(effective.rows), [effective]);
+  const insights = useMemo(() => buildLiabilitiesInsights(effective.rows), [effective]);
   // Activo vs. pasivo: último corte del loan tape contra el fondeo institucional.
   const assetLiability = useMemo(() => {
     const tapes = loanTapes.filter(t => Array.isArray(t.extractedData?._standardized));
@@ -433,7 +451,7 @@ const InstitutionalLiabilitiesPanel: React.FC<Props> = ({ clientId, clientName, 
     const target = reserveDownloadTarget();
     try {
       const mod = await loadExportModule();
-      await mod.exportInstitutionalLiabilities(liabilities, clientName || 'Cliente', assetLiability, target);
+      await mod.exportInstitutionalLiabilities(effective.rows, clientName || 'Cliente', assetLiability, target);
     } catch (e: any) {
       alert(`Error al exportar: ${e?.message || e}`);
     } finally {
@@ -522,7 +540,9 @@ const InstitutionalLiabilitiesPanel: React.FC<Props> = ({ clientId, clientName, 
       ) : (
         <>
           <LiabilitiesCockpit
-            liabilities={liabilities}
+            liabilities={effective.rows}
+            rateInfo={effective.info}
+            rateError={refError}
             analysis={analysis}
             insights={insights}
             assetLiability={assetLiability}

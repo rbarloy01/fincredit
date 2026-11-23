@@ -6,6 +6,9 @@ import { evaluateCovenantAuto, isPercentCovenant, resolveCovenantThreshold, stan
 import { predictCreditRisk, CREDIT_RISK_DISCLAIMER } from '../../lib/creditRiskModel';
 import { forecastCovenants } from '../../lib/covenantForecastModel';
 import { loanTapePeriodDate, sortLoanTapesByPeriod, storedAnalysisFor } from '../../lib/loanTapeAnalytics';
+import { aforoCovenantForFacility } from '../../lib/aforoFacilities';
+import { aforoObservedRatio, hasRecordedAforo, recordedAforoStatus } from '../../lib/aforoMonitoring';
+import { resolveCovenantPeriod } from '../../lib/covenantPeriodRules';
 import { indicatorKey, loadFavoriteKeys } from '../../lib/indicatorInsights';
 
 interface Props {
@@ -71,7 +74,7 @@ function riskBandLabel(band: 'low' | 'medium' | 'high') {
 }
 
 function strongStatusClass(status: string) {
-  if (status === 'pausado') return 'bg-slate-200 text-slate-600 border-slate-300';
+  if (status === 'pausado' || status === 'sin_dato') return 'bg-slate-200 text-slate-600 border-slate-300';
   if (status === 'incumple') return 'bg-rose-600 text-white border-rose-700';
   if (status === 'alerta') return 'bg-amber-400 text-amber-950 border-amber-500';
   return 'bg-emerald-600 text-white border-emerald-700';
@@ -159,12 +162,16 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
     return null;
   }).filter((r): r is NonNullable<typeof r> => r !== null);
   const complianceScore = covenantResults.length === 0 ? null : Math.round(((covenantResults.length - breaches.length - warnings.length * 0.5) / covenantResults.length) * 100);
-  const primaryTransaction = transactions[0];
+  const primaryTransaction = transactions.find(tx => !tx.monitoringPaused);
+  const facilityMonitored = monitored && (transactions.length === 0 || !!primaryTransaction);
   const facilityAmount = primaryTransaction?.originalAmount || client.totalCreditValue || 0;
-  const utilization = facilityAmount > 0 ? tapeBalance / facilityAmount : null;
-  const remainingAvailability = facilityAmount > 0 ? Math.max(facilityAmount - tapeBalance, 0) : null;
-  const aforoRequired = parsePercentText(client.aforoRequerido);
-  const collateralCoverage = tapeBalance > 0 && client.currentDue > 0 ? tapeBalance / client.currentDue : null;
+  const registeredAforo = aforoCovenantForFacility(covenants, client.id, primaryTransaction?.id || '');
+  const aforoObservation = [...(client.aforoHistory || [])].filter(item => (item.transactionId === primaryTransaction?.id || (!item.transactionId && transactions.length === 1)) && hasRecordedAforo(item)).sort((a, b) => b.month.localeCompare(a.month))[0];
+  const collateralCoverage = registeredAforo ? aforoObservedRatio(aforoObservation) : null;
+  const aforoPeriod = registeredAforo ? resolveCovenantPeriod(registeredAforo, aforoObservation?.month || new Date().toISOString().slice(0, 10), aforoObservation?.month || '') : null;
+  const aforoRequirement = aforoPeriod?.covenant.threshold || registeredAforo?.threshold;
+  const aforoApplies = aforoPeriod?.applicable !== false;
+
   const highValidationIssues = tapeValidation.filter((issue: any) => issue?.severity === 'high').length;
   const anomalyCounts = {
     newLoans: tapeAnomalies.new_loans?.length || 0,
@@ -180,29 +187,28 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
       status: primaryTransaction || client.contractName ? 'cumple' : 'incumple',
     },
     {
-      label: 'Saldo tape vs línea',
-      value: utilization === null ? 'N/A' : pct(utilization),
-      status: utilization === null ? 'alerta' : utilization > 1 ? 'incumple' : utilization > 0.9 ? 'alerta' : 'cumple',
+      label: 'Aforo requerido',
+      value: !registeredAforo ? 'No registrado' : !aforoApplies ? 'No aplica' : aforoRequirement || 'Sin dato',
+      status: registeredAforo && aforoApplies && aforoRequirement ? 'cumple' : 'sin_dato',
     },
-    {
+    ...(registeredAforo ? [{
       label: 'Aforo / cobertura',
-      value: collateralCoverage === null ? (client.aforoRequerido || 'N/A') : `${collateralCoverage.toFixed(2)}x`,
-      status: collateralCoverage === null || aforoRequired === null ? 'alerta' : collateralCoverage >= aforoRequired ? 'cumple' : 'incumple',
-    },
+      value: collateralCoverage === null ? 'Sin dato' : `${collateralCoverage.toFixed(2)}x`,
+      status: aforoApplies ? recordedAforoStatus(aforoObservation) : 'sin_dato',
+    }] : []),
     {
       label: 'Vencimiento contrato',
       value: primaryTransaction?.maturityAt || 'Pendiente',
       status: primaryTransaction?.maturityAt ? (daysSince(primaryTransaction.maturityAt) > 0 ? 'incumple' : 'cumple') : 'alerta',
     },
   ];
-  const contractChecks = monitored ? contractChecksRaw : contractChecksRaw.map(c => ({ ...c, status: 'pausado' }));
+  const contractChecks = facilityMonitored ? contractChecksRaw : contractChecksRaw.map(c => ({ ...c, status: 'pausado' }));
   const alertsRaw = [
     ...breaches.map(r => ({ severity: 'critical', title: `Covenant incumplido: ${r.covenant.name}`, detail: r.value === null ? 'Sin valor calculable' : `Valor actual ${r.value.toLocaleString('es-MX', { maximumFractionDigits: 4 })}` })),
     ...(daysSince(latestStatement?.periodDate) > 45 ? [{ severity: 'warning', title: 'Estados financieros vencidos', detail: latestStatement ? `Último periodo hace ${daysSince(latestStatement.periodDate)} días` : 'Sin estados financieros cargados' }] : []),
     ...(loanTapes.length === 0 ? [{ severity: 'warning', title: 'Loan tape faltante', detail: 'No hay loan tape cargada para monitoreo' }] : []),
     ...(latestTape && !tapeAnalysis ? [{ severity: 'warning', title: 'Loan tape sin analizar', detail: 'Carga hecha, falta correr análisis de cartera' }] : []),
     ...(vencidaPct > 0 ? [{ severity: vencidaPct > 0.1 ? 'critical' : 'warning', title: 'Cartera vencida detectada', detail: `${(vencidaPct * 100).toFixed(2)}% del saldo con más de 90 DPD` }] : []),
-    ...(utilization !== null && utilization > 1 ? [{ severity: 'critical', title: 'Loan tape excede línea contratada', detail: `Utilización calculada ${pct(utilization)} sobre ${money(facilityAmount, client.currency)}` }] : []),
     ...(maxClient?.pct > 0.2 ? [{ severity: 'warning', title: 'Concentración alta por cliente', detail: `${maxClient.name}: ${pct(maxClient.pct)} del saldo` }] : []),
     ...(highValidationIssues > 0 ? [{ severity: 'warning', title: 'Calidad de datos del tape', detail: `${highValidationIssues} validaciones críticas en el archivo` }] : []),
     ...(transactions.length === 0 ? [{ severity: 'warning', title: 'Contrato/facility faltante', detail: 'No hay transacción registrada' }] : []),
@@ -507,10 +513,10 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-5">
           <div>
             <h3 className="text-sm font-black text-slate-900 uppercase tracking-widest flex items-center gap-2">
-              <Landmark className="w-4 h-4 text-indigo-600" />Contrato vs Loan Tape
+              <Landmark className="w-4 h-4 text-indigo-600" />Contrato vs Aforo
             </h3>
             <p className="text-xs text-slate-500 font-bold mt-1">
-              Reconciliación de línea contratada, saldo analizado, aforo y vencimiento.
+              Aforo observado de la facility frente al requisito contractual vigente en el periodo.
             </p>
           </div>
           <span className="text-xs font-black text-slate-500 bg-slate-100 rounded-full px-3 py-1">
@@ -524,18 +530,18 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
             <p className="text-xl font-black text-slate-900 mt-1">{facilityAmount ? money(facilityAmount, client.currency) : 'N/A'}</p>
           </div>
           <div className="rounded-xl bg-slate-50 p-4">
-            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Saldo loan tape</p>
-            <p className="text-xl font-black text-slate-900 mt-1">{money(tapeBalance, client.currency)}</p>
+            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Aforo requerido</p>
+            <p className="text-xl font-black text-slate-900 mt-1">{!registeredAforo ? 'No registrado' : !aforoApplies ? 'No aplica' : aforoRequirement || 'Sin dato'}</p>
           </div>
           <div className="rounded-xl bg-indigo-50 p-4">
-            <p className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">Utilización</p>
-            <p className="text-xl font-black text-indigo-900 mt-1">{pct(utilization)}</p>
-            <p className="text-[10px] text-indigo-600 font-bold mt-1">Disponible {remainingAvailability === null ? 'N/A' : money(remainingAvailability, client.currency)}</p>
+            <p className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">Periodo del aforo</p>
+            <p className="text-xl font-black text-indigo-900 mt-1">{aforoObservation?.month || 'Sin dato'}</p>
+            <p className="text-[10px] text-indigo-600 font-bold mt-1">{aforoObservation ? 'Último aforo registrado de esta facility' : 'Sin aforo registrado para esta facility'}</p>
           </div>
           <div className="rounded-xl bg-slate-50 p-4">
             <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Cobertura / Aforo</p>
-            <p className="text-xl font-black text-slate-900 mt-1">{collateralCoverage === null ? 'N/A' : `${collateralCoverage.toFixed(2)}x`}</p>
-            <p className="text-[10px] text-slate-500 font-bold mt-1">Req. {client.aforoRequerido || 'N/A'}</p>
+            <p className="text-xl font-black text-slate-900 mt-1">{!registeredAforo ? 'No registrado' : collateralCoverage === null ? 'Sin dato' : `${collateralCoverage.toFixed(2)}x`}</p>
+            <p className="text-[10px] text-slate-500 font-bold mt-1">{registeredAforo ? `Límite registrado: ${aforoRequirement || 'por vigencia'}` : 'Sin condición de aforo para esta facility'}</p>
           </div>
         </div>
 

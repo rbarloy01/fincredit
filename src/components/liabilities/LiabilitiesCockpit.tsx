@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import WrappedTick from '../common/WrappedTick';
 import {
   ResponsiveContainer, ComposedChart, BarChart, PieChart, Pie,
   Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell, ReferenceLine,
@@ -7,6 +8,8 @@ import type { InstitutionalLiability_DB } from '../../db/index';
 import type { LiabilitiesAnalysis, LiabilityInsight } from '../../lib/institutionalLiabilitiesAnalytics';
 import type { AssetLiabilityAnalysis } from '../../lib/assetLiabilityAnalysis';
 import ChartCard from '../loantape/ChartCard';
+import type { EffectiveRateInfo } from '../../lib/referenceRates';
+import { debtService12m, fixedVsVariable, maturityWallByLender, rateScenarios } from '../../lib/liabilityScenarios';
 
 const C = { green: '#059669', amber: '#f59e0b', red: '#ef4444', indigo: '#4f46e5', cyan: '#06b6d4', slate: '#94a3b8', lime: '#84cc16' };
 const SERIES = ['#4f46e5', '#06b6d4', '#059669', '#f59e0b', '#ef4444', '#64748b', '#8b5cf6', '#14b8a6'];
@@ -23,10 +26,17 @@ interface Props {
   insights: LiabilityInsight[];
   assetLiability: AssetLiabilityAnalysis | null;
   clientName: string;
+  rateInfo?: EffectiveRateInfo;
+  rateError?: string;
 }
 
-export default function LiabilitiesCockpit({ analysis: a, insights, assetLiability: al, clientName }: Props) {
+export default function LiabilitiesCockpit({ liabilities, analysis: a, insights, assetLiability: al, clientName, rateInfo, rateError }: Props) {
   const k = a.kpi;
+  const scen = useMemo(() => rateScenarios(liabilities, al ? { waRate: al.asset.waRate, annualInterestIncome: al.asset.annualInterestIncome } : null), [liabilities, al]);
+  const ds = useMemo(() => debtService12m(liabilities), [liabilities]);
+  const wall = useMemo(() => maturityWallByLender(liabilities), [liabilities]);
+  const mix = useMemo(() => fixedVsVariable(liabilities), [liabilities]);
+  const wallData = wall.quarters.map((q, i) => Object.fromEntries([['label', q], ...wall.lenders.map(r => [r.lender, r.amounts[i]])]));
   const sevTone = (v: number | null, warn: number, alert: number, higherIsBad = true) => {
     if (v === null) return 'text-slate-400';
     const bad = higherIsBad ? v >= alert : v <= alert;
@@ -34,9 +44,14 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
     return bad ? 'text-rose-600' : meh ? 'text-amber-600' : 'text-emerald-600';
   };
 
+  const tiie = rateInfo ? Object.entries(rateInfo.tiieBySeries) : [];
+  const tiieNote = rateError && rateInfo?.variableCount ? ` · TIIE no disponible (${rateError})` : tiie.length
+    ? ` · TIIE ${tiie.map(([s, t]) => `${s === 'tiie28' ? '28d' : s === 'tiie91' ? '91d' : 'fondeo'} ${t!.pct.toFixed(2)}% (${t!.month})`).join(', ')} + sobretasa`
+    : '';
   const kpis = [
     { k: 'Saldo pasivos', v: moneyM(k.totalBalance), d: <span className="text-slate-400">{k.facilities} facilities · {k.lenders} fondeadores</span> },
-    { k: 'Tasa pasiva pond.', v: pct2(k.waRate), d: <span className="text-slate-400">Costo anual {moneyM(k.annualInterest)}</span> },
+    { k: 'Tasa pasiva pond.', v: pct2(k.waRate), d: <span className="text-slate-400">Costo anual {moneyM(k.annualInterest)}{tiieNote}</span> },
+    ...(rateInfo && rateInfo.variableBalance > 0 ? [{ k: 'Deuda a TIIE', v: pctS(k.totalBalance ? rateInfo.variableBalance / k.totalBalance : null), d: <span className="text-slate-400">+100 pb TIIE = {moneyM(rateInfo.variableBalance * 0.01)} al año</span> }] : []),
     { k: 'Utilización', v: pctS(k.utilization), d: <span className="text-slate-400">Disponible {moneyM(k.available)}</span> },
     { k: 'Vence ≤ 12m', v: pctS(k.due12mPct), d: <span className={sevTone(k.due12mPct, 0.25, 0.5)}>{moneyM(k.due12mBalance)}</span> },
     { k: 'Concentración Top-1', v: pctS(k.top1Pct), d: <span className={sevTone(k.top1Pct, 0.5, 0.7)}>HHI {k.hhi.toFixed(3)}</span> },
@@ -52,7 +67,7 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-3">
         {kpis.map(t => (
           <div key={t.k} className="bg-white border border-slate-200 rounded-xl p-3">
             <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">{t.k}</p>
@@ -105,7 +120,7 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
                 <BarChart data={al.lenderSpreads.filter(l => l.spread !== null)} layout="vertical" margin={{ left: 10 }}>
                   <CartesianGrid strokeDasharray="3 3" horizontal={false} />
                   <XAxis type="number" fontSize={10} tickFormatter={(v: number) => `${(v * 100).toFixed(0)}pp`} />
-                  <YAxis type="category" dataKey="lender" fontSize={10} width={130} />
+                  <YAxis type="category" dataKey="lender" width={170} interval={0} tick={<WrappedTick side="y" maxChars={26} />} />
                   <Tooltip contentStyle={tooltipStyle} formatter={(v: number) => `${(v * 100).toFixed(2)} pp`} />
                   <ReferenceLine x={0} stroke="#94a3b8" />
                   <Bar dataKey="spread" name="Spread" radius={[0, 4, 4, 0]}>
@@ -154,7 +169,7 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
           <ResponsiveContainer width="100%" height={260}>
             <ComposedChart data={a.lenders.slice(0, 12)}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="lender" fontSize={10} interval={0} angle={-20} textAnchor="end" height={60} tickFormatter={(v: string) => (v.length > 14 ? v.slice(0, 14) + '…' : v)} />
+              <XAxis dataKey="lender" interval={0} height={52} tick={<WrappedTick side="x" maxChars={14} />} />
               <YAxis yAxisId="l" fontSize={10} tickFormatter={axisM} width={50} />
               <YAxis yAxisId="r" orientation="right" fontSize={10} tickFormatter={(v: number) => `${(v * 100).toFixed(0)}%`} domain={[0, 1]} width={40} />
               <Tooltip contentStyle={tooltipStyle} formatter={(v: number, n: string) => (n === '% acumulado' ? pctS(v) : moneyM(v))} />
@@ -175,11 +190,11 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="Calendario proyectado de amortización" subtitle="Capital a pagar por mes (36m) · línea = saldo remanente" fileName={`Calendario_${clientName}`} legend={[{ label: 'Capital', color: C.indigo }, { label: 'Saldo remanente', color: C.cyan }]}>
-          <ResponsiveContainer width="100%" height={260}>
-            <ComposedChart data={a.monthlySchedule}>
+        <ChartCard className="xl:col-span-2" title="Calendario proyectado de amortización" subtitle="Capital a pagar por mes (36m) · línea = saldo remanente" fileName={`Calendario_${clientName}`} legend={[{ label: 'Capital', color: C.indigo }, { label: 'Saldo remanente', color: C.cyan }]}>
+          <ResponsiveContainer width="100%" height={340}>
+            <ComposedChart data={a.monthlySchedule} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="label" fontSize={9} interval={2} />
+              <XAxis dataKey="label" fontSize={11} interval="preserveStartEnd" minTickGap={18} angle={-35} textAnchor="end" height={56} />
               <YAxis yAxisId="l" fontSize={10} tickFormatter={axisM} width={50} />
               <YAxis yAxisId="r" orientation="right" fontSize={10} tickFormatter={axisM} width={50} />
               <Tooltip contentStyle={tooltipStyle} formatter={(v: number) => moneyM(v)} />
@@ -208,7 +223,7 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
           <ResponsiveContainer width="100%" height={260}>
             <ComposedChart data={a.lenders.slice(0, 12)}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="lender" fontSize={10} interval={0} angle={-20} textAnchor="end" height={60} tickFormatter={(v: string) => (v.length > 14 ? v.slice(0, 14) + '…' : v)} />
+              <XAxis dataKey="lender" interval={0} height={52} tick={<WrappedTick side="x" maxChars={14} />} />
               <YAxis yAxisId="l" fontSize={10} tickFormatter={axisM} width={50} />
               <YAxis yAxisId="r" orientation="right" fontSize={10} tickFormatter={(v: number) => `${(v * 100).toFixed(0)}%`} width={40} />
               <Tooltip contentStyle={tooltipStyle} formatter={(v: number, n: string) => (n === 'Tasa' ? pct2(v) : moneyM(v))} />
@@ -227,6 +242,64 @@ export default function LiabilitiesCockpit({ analysis: a, insights, assetLiabili
               <Tooltip contentStyle={tooltipStyle} formatter={(v: number) => moneyM(v)} />
               <Legend />
               <Bar dataKey="currentBalance" name="Saldo" fill={C.cyan} radius={[4, 4, 0, 0]} />
+            </BarChart>
+          </ResponsiveContainer>
+        </ChartCard>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <ChartCard title="Escenarios de TIIE" subtitle={`Solo se mueve la deuda a TIIE${al ? ' · margen contra el interés anual de la cartera' : ''}`} fileName={`Escenarios_TIIE_${clientName}`}>
+          <table className="w-full text-sm">
+            <thead><tr className="text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-100">
+              <th className="text-left py-2">Choque TIIE</th><th className="text-right">Tasa pond.</th><th className="text-right">Costo anual</th><th className="text-right">Δ vs. hoy</th>{al && <th className="text-right">Spread vs. cartera</th>}{al && <th className="text-right">Margen anual</th>}
+            </tr></thead>
+            <tbody>{scen.map(r => (
+              <tr key={r.shockBp} className={`border-b border-slate-50 ${r.shockBp === 0 ? 'font-bold bg-slate-50' : ''}`}>
+                <td className="py-2">{r.shockBp === 0 ? 'Hoy' : `${r.shockBp > 0 ? '+' : ''}${r.shockBp} pb`}</td>
+                <td className="text-right">{pct2(r.waRate)}</td><td className="text-right">{moneyM(r.annualInterest)}</td>
+                <td className={`text-right ${r.deltaVsBase > 0 ? 'text-rose-600' : r.deltaVsBase < 0 ? 'text-emerald-600' : 'text-slate-400'}`}>{r.shockBp === 0 ? '—' : moneyM(r.deltaVsBase)}</td>
+                {al && <td className={`text-right ${(r.spreadVsAsset ?? 1) < 0.05 ? 'text-rose-600' : ''}`}>{pct2(r.spreadVsAsset)}</td>}
+                {al && <td className={`text-right ${(r.annualMargin ?? 1) < 0 ? 'text-rose-600' : ''}`}>{r.annualMargin === null ? 'N/D' : moneyM(r.annualMargin)}</td>}
+              </tr>))}</tbody>
+          </table>
+        </ChartCard>
+
+        <ChartCard title="Fija vs. variable" subtitle="Mezcla del fondeo por tipo de tasa" fileName={`Fija_variable_${clientName}`}>
+          <table className="w-full text-sm">
+            <thead><tr className="text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-100">
+              <th className="text-left py-2">Tipo</th><th className="text-right">Líneas</th><th className="text-right">Saldo</th><th className="text-right">% saldo</th><th className="text-right">Tasa pond.</th><th className="text-right">Plazo rem.</th>
+            </tr></thead>
+            <tbody>{mix.map(r => (
+              <tr key={r.label} className="border-b border-slate-50">
+                <td className="py-2 font-semibold">{r.label}</td><td className="text-right">{r.count}</td><td className="text-right">{moneyM(r.balance)}</td><td className="text-right">{pctS(r.pct)}</td>
+                <td className="text-right">{pct2(r.waRate)}</td><td className="text-right">{r.waRemainingMonths === null ? 'N/D' : `${r.waRemainingMonths.toFixed(2)} m`}</td>
+              </tr>))}</tbody>
+          </table>
+        </ChartCard>
+
+        <ChartCard className="xl:col-span-2" title="Servicio de deuda — próximos 12 meses" subtitle={`Capital del calendario + intereses con tasa efectiva · línea = acumulado${ds.unratedBalance > 0 ? ` · ${moneyM(ds.unratedBalance)} sin tasa no generan interés aquí` : ''}`} fileName={`Servicio_deuda_${clientName}`} legend={[{ label: 'Capital', color: C.indigo }, { label: 'Intereses', color: C.amber }, { label: 'Acumulado', color: C.cyan }]}>
+          <ResponsiveContainer width="100%" height={320}>
+            <ComposedChart data={ds.rows} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
+              <CartesianGrid strokeDasharray="3 3" vertical={false} />
+              <XAxis dataKey="label" fontSize={11} interval={0} angle={-30} textAnchor="end" height={56} />
+              <YAxis yAxisId="l" fontSize={10} tickFormatter={axisM} width={50} />
+              <YAxis yAxisId="r" orientation="right" fontSize={10} tickFormatter={axisM} width={50} />
+              <Tooltip contentStyle={tooltipStyle} formatter={(v: number) => moneyM(v)} />
+              <Bar yAxisId="l" dataKey="principal" name="Capital" stackId="ds" fill={C.indigo} />
+              <Bar yAxisId="l" dataKey="interest" name="Intereses" stackId="ds" fill={C.amber} radius={[3, 3, 0, 0]} />
+              <Line yAxisId="r" dataKey="cumulative" name="Acumulado" stroke={C.cyan} strokeWidth={2} dot={false} />
+            </ComposedChart>
+          </ResponsiveContainer>
+        </ChartCard>
+
+        <ChartCard className="xl:col-span-2" title="Muro de vencimientos por fondeador" subtitle="Capital que vence por trimestre (próximos 8) · riesgo de refinanciamiento" fileName={`Muro_vencimientos_${clientName}`} legend={wall.lenders.map((r, i) => ({ label: r.lender, color: SERIES[i % SERIES.length] }))}>
+          <ResponsiveContainer width="100%" height={320}>
+            <BarChart data={wallData} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
+              <CartesianGrid strokeDasharray="3 3" vertical={false} />
+              <XAxis dataKey="label" fontSize={11} interval={0} />
+              <YAxis fontSize={10} tickFormatter={axisM} width={50} />
+              <Tooltip contentStyle={tooltipStyle} formatter={(v: number) => moneyM(v)} />
+              {wall.lenders.map((r, i) => <Bar key={r.lender} dataKey={r.lender} stackId="w" fill={SERIES[i % SERIES.length]} />)}
             </BarChart>
           </ResponsiveContainer>
         </ChartCard>

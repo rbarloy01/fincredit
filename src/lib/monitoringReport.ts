@@ -1,0 +1,39 @@
+import type { Transaction } from '../db';
+
+// A saved historical selection must not silently turn the current report off.
+// Closed facilities remain available through the explicit report selector.
+export function defaultReportTransactionId(transactions: Pick<Transaction, 'id' | 'monitoringPaused'>[], savedId = ''): string {
+  const saved = transactions.find(tx => tx.id === savedId);
+  return (saved && !saved.monitoringPaused ? saved : transactions.find(tx => !tx.monitoringPaused) || saved || transactions[0])?.id || '';
+}
+
+export function fitReportPage(width: number, height: number, pageWidth = 210, pageHeight = 297, margin = 8) {
+  if (!(width > 0) || !(height > 0)) throw new Error('El reporte no tiene dimensiones válidas.');
+  const scale = Math.min((pageWidth - 2 * margin) / width, (pageHeight - 2 * margin) / height);
+  return { width: width * scale, height: height * scale, x: (pageWidth - width * scale) / 2, y: margin };
+}
+
+export function reportMonitoringPeriods(anchor: string, frequency: 'mensual' | 'trimestral' | 'semestral' | 'anual', count = 6): string[] {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(anchor)) return [];
+  const step = { mensual: 1, trimestral: 3, semestral: 6, anual: 12 }[frequency];
+  const [year, month] = anchor.split('-').map(Number);
+  return Array.from({ length: count }, (_, index) => new Date(Date.UTC(year, month - 1 - index * step, 1)).toISOString().slice(0, 7));
+}
+
+import type { Client, Covenant_DB, FinancialStatement_DB } from '../db';
+import { evaluateCovenantForStatement } from './financialMetrics';
+import { aforoObservedRatio, hasEvaluatedAforo, recordedAforoStatus } from './aforoMonitoring';
+import { resolveCovenantPeriod } from './covenantPeriodRules';
+
+// Aforo has its own recorded cuts. A missing financial statement must not erase it.
+export function reportCovenantEvaluation(cov: Covenant_DB, period: string, statements: FinancialStatement_DB[], scopedAforoHistory: Client['aforoHistory']): { value: number | null; status: string } {
+  if (cov.formula !== 'aforo:facility') {
+    const statement = statements.filter(item => item.periodDate.slice(0, 7) === period).sort((a, b) => b.periodDate.localeCompare(a.periodDate))[0];
+    return statement ? evaluateCovenantForStatement(cov, statement, statements) : { value: null, status: cov.monitoringPaused ? 'pausado' : 'sin_dato' };
+  }
+  const resolved = resolveCovenantPeriod(cov, period, period);
+  if (!resolved.applicable) return { value: null, status: cov.monitoringPaused ? 'pausado' : 'no_aplica' };
+  const entry = scopedAforoHistory.find(item => item.month.slice(0, 7) === period && (!item.transactionId || item.transactionId === cov.transactionId));
+  const value = aforoObservedRatio(entry);
+  return { value, status: cov.monitoringPaused ? 'pausado' : hasEvaluatedAforo(entry) || entry?.missingAsBreach ? recordedAforoStatus(entry) : 'sin_dato' };
+}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { isClientMonitored } from '../../lib/clientStatus';
 import { db, Client } from '../../db/index';
 import { Session } from '../../services/auth';
@@ -31,38 +31,52 @@ function fmtCurrency(value: number, currency: string): string {
 
 const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) => {
   const [clients, setClients] = useState<Client[]>([]);
-  const [watch, setWatch] = useState({ breaches: 0, overdueDocs: 0, missingTapes: 0, maturities: 0 });
+  const [watch, setWatch] = useState<{ breaches: number; overdueDocs: number; missingTapes: number } | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [watchError, setWatchError] = useState(false);
+  const [watchAttempt, setWatchAttempt] = useState(0);
+  const loadRequest = useRef(0);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const loadClients = async () => {
+    const request = ++loadRequest.current;
     setLoading(true);
+    setLoadError(false);
+    setWatch(null);
+    setWatchError(false);
     try {
       const list = await db.getClientsLight();
+      if (request !== loadRequest.current) return;
       setClients(list);
     } catch (err) {
-      console.error('Error loading clients:', err);
-      setClients([]);
-      setWatch({ breaches: 0, overdueDocs: 0, missingTapes: 0, maturities: 0 });
+      if (request !== loadRequest.current) return;
+      console.error('No se pudieron cargar los clientes:', err);
+      setLoadError(true);
     } finally {
-      setLoading(false);
+      if (request === loadRequest.current) setLoading(false);
     }
   };
 
-  useEffect(() => { loadClients(); }, []);
+  useEffect(() => {
+    void loadClients();
+    return () => { loadRequest.current += 1; };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    setWatch(null);
+    setWatchError(false);
+    if (loading || loadError) return () => { cancelled = true; };
     if (clients.length === 0) {
-      setWatch({ breaches: 0, overdueDocs: 0, missingTapes: 0, maturities: 0 });
+      setWatch({ breaches: 0, overdueDocs: 0, missingTapes: 0 });
       return () => { cancelled = true; };
     }
 
     const loadWatch = async () => {
       try {
-        // Batched: 3 queries total instead of 3 per client (N+1). Loan-tape existence
-        // comes from a client_id-only query — no extracted_data transfer.
+        // Las lecturas por lote evitan consultar cada cliente y no descargan el detalle de loan tapes.
         const ids = clients.map(c => c.id);
         const [statementsByClient, covenantsByClient, tapeClientIds] = await Promise.all([
           db.getStatementsForClients(ids),
@@ -81,15 +95,18 @@ const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) =
           if (daysNoFinancials > 45) overdueDocs += 1;
           if (!tapeClientIds.has(client.id)) missingTapes += 1;
         }
-        setWatch({ breaches, overdueDocs, missingTapes, maturities: 0 });
+        setWatch({ breaches, overdueDocs, missingTapes });
       } catch (err) {
-        if (!cancelled) console.error('Error loading portfolio indicators:', err);
+        if (!cancelled) {
+          console.error('No se pudieron cargar los indicadores del portafolio:', err);
+          setWatchError(true);
+        }
       }
     };
 
     void loadWatch();
     return () => { cancelled = true; };
-  }, [clients]);
+  }, [clients, loading, loadError, watchAttempt]);
 
   const handleDeleteClient = async (client: Client) => {
     if (session.role !== 'manager') return;
@@ -116,7 +133,10 @@ const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) =
   }), [clients, search]);
 
   const totalCredit = clients.reduce((s, c) => s + (c.totalCreditValue || 0), 0);
-  const hasAlerts = watch.breaches + watch.overdueDocs + watch.missingTapes > 0;
+  const hasAlerts = !!watch && watch.breaches + watch.overdueDocs + watch.missingTapes > 0;
+  const summaryPending = loading || (!loadError && !watch && !watchError);
+  const summaryError = loadError || watchError;
+  const watchValue = (value: number | undefined) => summaryError ? 'N/D' : summaryPending ? 'Cargando…' : value;
 
   return (
     <div className="portfolio-page flex-1 min-h-screen px-5 py-6 sm:px-8 lg:px-10">
@@ -130,12 +150,12 @@ const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) =
         <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
           <div>
             <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-[10px] font-black uppercase tracking-widest text-indigo-700">
-              <span className={`h-2 w-2 rounded-full ${hasAlerts ? 'bg-amber-500' : 'bg-emerald-500'}`} />
-              {hasAlerts ? 'Revisión requerida' : 'Portafolio estable'}
+              <span className={`h-2 w-2 rounded-full ${summaryPending || summaryError ? 'bg-slate-400' : hasAlerts ? 'bg-amber-500' : 'bg-emerald-500'}`} />
+              {summaryError ? 'Resumen no disponible' : summaryPending ? 'Cargando portafolio' : hasAlerts ? 'Revisión requerida' : 'Portafolio estable'}
             </div>
             <h1 className="text-3xl font-black tracking-tight text-slate-900 sm:text-4xl">Portafolio de Clientes</h1>
             <p className="mt-2 max-w-2xl text-sm font-semibold leading-6 text-slate-500">
-              {clients.length} cliente{clients.length !== 1 ? 's' : ''} registrado{clients.length !== 1 ? 's' : ''}, con alertas, documentos y exposición listos para revisión.
+              {loading ? 'Cargando clientes…' : loadError ? 'No se pudo consultar el portafolio.' : `${clients.length} cliente${clients.length !== 1 ? 's' : ''} registrado${clients.length !== 1 ? 's' : ''}.`}
             </p>
           </div>
           {session.role === 'manager' && (
@@ -153,23 +173,32 @@ const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) =
       <div className="grid grid-cols-1 gap-4 mb-6 sm:grid-cols-2 xl:grid-cols-4">
         <div className="stat-card bg-white border border-slate-200 rounded-2xl p-4">
           <p className="text-xs font-black text-slate-400 uppercase tracking-wider">Portafolio monitoreado</p>
-          <p className="text-2xl font-black text-slate-900 mt-1">{fmtCurrency(totalCredit, 'MXN')}</p>
+          <p className="text-2xl font-black text-slate-900 mt-1">{loading ? 'Cargando…' : loadError ? 'N/D' : fmtCurrency(totalCredit, 'MXN')}</p>
         </div>
         <div className="stat-card bg-white border border-rose-200 rounded-2xl p-4">
           <p className="text-xs font-black text-rose-500 uppercase tracking-wider flex items-center gap-1"><AlertTriangle className="w-3.5 h-3.5" />Breaches hoy</p>
-          <p className="text-2xl font-black text-rose-700 mt-1">{watch.breaches}</p>
+          <p className="text-2xl font-black text-rose-700 mt-1">{watchValue(watch?.breaches)}</p>
         </div>
         <div className="stat-card bg-white border border-amber-200 rounded-2xl p-4">
           <p className="text-xs font-black text-amber-600 uppercase tracking-wider flex items-center gap-1"><FileClock className="w-3.5 h-3.5" />EFF vencidos</p>
-          <p className="text-2xl font-black text-amber-700 mt-1">{watch.overdueDocs}</p>
+          <p className="text-2xl font-black text-amber-700 mt-1">{watchValue(watch?.overdueDocs)}</p>
         </div>
         <div className="stat-card bg-white border border-indigo-200 rounded-2xl p-4">
           <p className="text-xs font-black text-indigo-600 uppercase tracking-wider flex items-center gap-1"><CalendarClock className="w-3.5 h-3.5" />Loan tape faltante</p>
-          <p className="text-2xl font-black text-indigo-700 mt-1">{watch.missingTapes}</p>
+          <p className="text-2xl font-black text-indigo-700 mt-1">{watchValue(watch?.missingTapes)}</p>
         </div>
       </div>
 
-      {/* Search */}
+      {(loadError || watchError) && (
+        <div role="alert" className="mb-6 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <p>{loadError ? 'No se pudieron cargar los clientes.' : 'No se pudieron cargar los indicadores del portafolio. No se pueden confirmar sus alertas.'}</p>
+          <button type="button" onClick={() => loadError ? void loadClients() : setWatchAttempt(value => value + 1)} className="mt-2 font-bold underline">
+            {loadError ? 'Reintentar carga de clientes' : 'Reintentar indicadores'}
+          </button>
+        </div>
+      )}
+
+      {/* Búsqueda */}
       <div className="relative mb-6">
         <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
         <input
@@ -192,7 +221,7 @@ const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) =
       )}
 
       {/* Empty state */}
-      {!loading && filtered.length === 0 && (
+      {!loading && !loadError && filtered.length === 0 && (
         <div className="flex flex-col items-center justify-center py-24 text-center">
           <Building2 className="w-12 h-12 text-slate-300 mb-4" />
           {search ? (
@@ -218,7 +247,7 @@ const ClientList: React.FC<Props> = ({ session, onSelectClient, onNewClient }) =
       )}
 
       {/* Grid */}
-      {!loading && filtered.length > 0 && (
+      {!loading && !loadError && filtered.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-5">
           {filtered.map(client => (
             <div

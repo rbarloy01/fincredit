@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, FileWarning, GripVertical } from 'lucide-react';
 import { Client, CrmActivity } from '../../db/index';
 import { ClientSignal } from '../../lib/portfolioAnalytics';
+import type { MasterOrgPipelineMeta } from '../../lib/pipelineAnalytics';
+import { isClientMonitored } from '../../lib/clientStatus';
 import { CRM_STAGES, CrmStage, currentStage, groupClientsByStage } from '../../lib/crmPipeline';
 
 interface Props {
@@ -11,6 +13,7 @@ interface Props {
   onSelectClient: (clientId: string) => void;
   onMoveStage: (clientId: string, toStage: CrmStage) => void;
   movingId: string;
+  pipelinesByClient?: Record<string, MasterOrgPipelineMeta>;
 }
 
 const MonitorBadges: React.FC<{ signal?: ClientSignal }> = ({ signal }) => {
@@ -40,7 +43,7 @@ const MonitorBadges: React.FC<{ signal?: ClientSignal }> = ({ signal }) => {
   return <div className="mt-2 flex flex-wrap gap-1">{badges}</div>;
 };
 
-const KanbanBoard: React.FC<Props> = ({ clients, activitiesByClient, signalsByClient, onSelectClient, onMoveStage, movingId }) => {
+const KanbanBoard: React.FC<Props> = ({ clients, activitiesByClient, signalsByClient, onSelectClient, onMoveStage, movingId, pipelinesByClient = {} }) => {
   const [dragId, setDragId] = useState('');
   const [overStage, setOverStage] = useState<CrmStage | ''>('');
 
@@ -92,6 +95,11 @@ const KanbanBoard: React.FC<Props> = ({ clients, activitiesByClient, signalsByCl
                     </div>
                     {client.analystName && <p className="mt-0.5 truncate text-[11px] font-bold text-slate-400">{client.analystName}</p>}
                     <MonitorBadges signal={signal} />
+                    {(pipelinesByClient[client.id]?.monitoring || []).filter(line => line.transactionId && !line.orphaned).map(line => (
+                      <p key={line.transactionId} className="mt-1 truncate text-[11px] font-semibold text-slate-600" title={`${line.contrato} · ${line.pipelineStage} · ${line.estatus}`}>
+                        {line.contrato} · {line.pipelineStage} · {!isClientMonitored(client) || line.monitoringPaused ? 'Sin monitoreo' : line.estatus}
+                      </p>
+                    ))}
                   </div>
                 );
               })}

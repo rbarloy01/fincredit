@@ -20,6 +20,9 @@ import {
 } from 'recharts';
 import { db, Client, CustomField, FinancialStatement_DB, normalizeFinancialWriteValue, Transaction } from '../../db/index';
 import { standardRatios } from '../../lib/financialMetrics';
+import { benchmarkPeriodBasis, clientExposure, exposureWeightedAverage, legalEntityFromName, mainProductFromMix, monthsBetween, nearestUsableTapePoint, productFromText, periodFromCutoff, portfolioTicketRange, sanitizeBenchmarkRatio } from '../../lib/benchmarkMath';
+import { tapePortfolioCached } from '../../lib/tapePortfolioCache';
+import { isClientMonitored } from '../../lib/clientStatus';
 import { supabase } from '../../lib/supabase';
 import type { SheetDef } from '../../lib/export';
 import { loadExportModule } from '../../lib/exportLoader';
@@ -33,10 +36,11 @@ type BenchRow = {
   benchmarkValues?: Record<BenchmarkFilterKey, string>;
   yearsList?: string[];
   averageTicketValue?: number;
+  exposure?: number;
 };
 
 type RatioMetricMap = Record<string, number | null>;
-type RatioStat = { weightedAverage: number | null; average: number | null; median: number | null; observations: number };
+type RatioStat = { weightedAverage: number | null; weightedObservations: number; average: number | null; median: number | null; p25: number | null; p75: number | null; observations: number; excluded: number };
 type BenchmarkPeriodType = 'mensual' | 'acumulado';
 type PeriodComparabilityFilter = BenchmarkPeriodType | 'all';
 type BenchmarkPeriodStandardization = {
@@ -59,7 +63,9 @@ type BenchmarkFilterKey =
   | 'ticketRange'
   | 'statementType'
   | 'financialYears'
-  | 'creditGranted';
+  | 'creditGranted'
+  | 'clientSector'
+  | 'clientStatus';
 
 type FilterState = Record<BenchmarkFilterKey, string>;
 
@@ -78,6 +84,12 @@ const ratioKeys = [
   'past_due_coverage',
   'debt_coverage_productive_assets',
   'immediate_liquidity',
+  'past_due_30_portfolio',
+  'portfolio_yield',
+  'funding_cost',
+  'financial_spread',
+  'ifnb_financial_margin',
+  'ifnb_operating_efficiency',
 ];
 const ratioLabels: Record<string, string> = {
   debt_ebitda: 'Deuda/EBITDA',
@@ -94,6 +106,12 @@ const ratioLabels: Record<string, string> = {
   past_due_coverage: 'Cobertura cartera vencida',
   debt_coverage_productive_assets: 'Cobertura de deuda',
   immediate_liquidity: 'Liquidez inmediata',
+  past_due_30_portfolio: 'Cartera 30+ (IMOR 30)',
+  portfolio_yield: 'Rendimiento de cartera',
+  funding_cost: 'Costo de fondeo',
+  financial_spread: 'Spread financiero',
+  ifnb_financial_margin: 'Margen financiero',
+  ifnb_operating_efficiency: 'Eficiencia operativa',
 };
 
 const trendRatioKeys = ratioKeys;
@@ -101,7 +119,7 @@ const ratioFormulaDescriptions: Record<string, string> = {
   debt_ebitda: 'Deuda total / EBITDA',
   dscr: 'EBITDA / gasto financiero',
   current_ratio: 'Activo corriente / pasivo corriente',
-  leverage: '(Bancos y fondos CP + LP) / total activo',
+  leverage: 'Deuda con costo (bancos, fondos e inversionistas) / total activo',
   debt_equity: 'Deuda total / capital contable',
   capitalization: 'Capital contable / activos totales',
   adjusted_capitalization: 'Capital contable / cartera neta',
@@ -112,8 +130,14 @@ const ratioFormulaDescriptions: Record<string, string> = {
   past_due_coverage: 'Estimación preventiva / cartera vencida',
   debt_coverage_productive_assets: 'Activos productivos / total pasivo',
   immediate_liquidity: '(Bancos + inversiones disponibles) / pasivo corriente',
+  past_due_30_portfolio: 'Cartera con atraso de 31+ días (loan tape) / cartera administrada',
+  portfolio_yield: 'Ingresos por intereses anualizados / cartera administrada',
+  funding_cost: 'Gasto financiero anualizado / deuda con costo',
+  financial_spread: 'Rendimiento de cartera - costo de fondeo',
+  ifnb_financial_margin: 'Margen financiero ajustado / (ingresos por intereses + comisiones)',
+  ifnb_operating_efficiency: 'Gastos de administración, venta y operación / ingresos core (menos es mejor)',
 };
-const percentRatioKeys = new Set(['capitalization', 'adjusted_capitalization', 'roa', 'roe', 'past_due_portfolio', 'net_past_due_portfolio']);
+const percentRatioKeys = new Set(['capitalization', 'adjusted_capitalization', 'leverage', 'roa', 'roe', 'past_due_portfolio', 'net_past_due_portfolio', 'past_due_coverage', 'past_due_30_portfolio', 'portfolio_yield', 'funding_cost', 'financial_spread', 'ifnb_financial_margin', 'ifnb_operating_efficiency']);
 
 const BENCHMARK_FILTERS: Array<{ key: BenchmarkFilterKey; label: string; allLabel: string }> = [
   { key: 'legalEntity', label: 'Entidad jurídica', allLabel: 'Toda entidad' },
@@ -124,18 +148,20 @@ const BENCHMARK_FILTERS: Array<{ key: BenchmarkFilterKey; label: string; allLabe
   { key: 'geography', label: 'Cobertura geográfica', allLabel: 'Toda cobertura' },
   { key: 'originationChannel', label: 'Canal de originación', allLabel: 'Todo canal' },
   { key: 'maturityStage', label: 'Etapa de madurez', allLabel: 'Toda etapa' },
-  { key: 'ticketRange', label: 'Ticket promedio', allLabel: 'Todo ticket' },
+  { key: 'ticketRange', label: 'Ticket promedio de cartera', allLabel: 'Todo ticket' },
   { key: 'statementType', label: 'Tipo de EF', allLabel: 'Todo tipo EF' },
   { key: 'financialYears', label: 'Años de info financiera', allLabel: 'Todos los años' },
   { key: 'creditGranted', label: 'Crédito otorgado / contrato', allLabel: 'Todos los créditos' },
+  { key: 'clientSector', label: 'Giro de sus acreditados', allLabel: 'Todo giro' },
+  { key: 'clientStatus', label: 'Estatus del cliente', allLabel: 'Activos y dormidos' },
 ];
 
 const EMPTY_FILTERS = BENCHMARK_FILTERS.reduce((acc, filter) => ({ ...acc, [filter.key]: 'all' }), {} as FilterState);
-const DEFAULT_REPORT_DIMS: BenchmarkFilterKey[] = ['legalEntity', 'mainProduct', 'ticketRange'];
-const PRIMARY_FILTER_KEYS: BenchmarkFilterKey[] = ['legalEntity', 'mainProduct', 'ticketRange', 'statementType'];
+const DEFAULT_REPORT_DIMS: BenchmarkFilterKey[] = ['legalEntity', 'mainProduct'];
+const PRIMARY_FILTER_KEYS: BenchmarkFilterKey[] = ['clientStatus', 'legalEntity', 'mainProduct', 'clientSector'];
 const CHART_COLORS = ['#4f46e5', '#06b6d4', '#10b981', '#f59e0b', '#f43f5e', '#64748b', '#8b5cf6', '#14b8a6', '#84cc16', '#ef4444', '#0ea5e9', '#a855f7', '#22c55e', '#eab308'];
-const DEFAULT_KEY_RATIO_CHART_KEYS = ['debt_ebitda', 'dscr', 'current_ratio', 'capitalization', 'past_due_portfolio'];
-const DEFAULT_TREND_RATIO_KEYS = ['debt_ebitda', 'dscr', 'current_ratio'];
+const DEFAULT_KEY_RATIO_CHART_KEYS = ['capitalization', 'leverage', 'roe', 'past_due_portfolio', 'financial_spread'];
+const DEFAULT_TREND_RATIO_KEYS = ['capitalization', 'roe', 'past_due_portfolio'];
 const PERIOD_COMPARABILITY_OPTIONS: Array<{ value: PeriodComparabilityFilter; label: string }> = [
   { value: 'all', label: 'Mensual + acumulado' },
   { value: 'mensual', label: 'Solo mensual' },
@@ -277,25 +303,33 @@ function periodFromNumericText(raw: string) {
   return null;
 }
 
-function standardizeBenchmarkPeriod(stmt: FinancialStatement_DB): BenchmarkPeriodStandardization {
-  const periodo_original = stmt.period || stmt.periodDate || '';
-  const source = [stmt.period, stmt.periodDate, stmt.documentType].filter(Boolean).join(' ');
-  const numeric = periodFromNumericText(source);
-  const year = Number(yearFromText(source)) || numeric?.year || null;
-  const month = monthFromText(source) || periodFromQuarterOrHalf(source) || numeric?.month || (detectPeriodType(source) === 'acumulado' ? 12 : null);
-  const periodo_estandarizado = monthKeyFromParts(year, month);
+// Mes: de la fecha de corte; el texto solo si no hay fecha (benchmarkMath B1). Tipo: la base con la que se anualizan
+// los flujos (B2), calculada con los hermanos del cliente al cargar.
+const periodCache = new Map<string, BenchmarkPeriodStandardization>();
 
+function standardizeBenchmarkPeriod(stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): BenchmarkPeriodStandardization {
+  const periodo_original = stmt.period || stmt.periodDate || '';
+  const cutoff = periodFromCutoff(stmt.periodDate);
+  const source = [stmt.period, stmt.periodDate, stmt.documentType].filter(Boolean).join(' ');
+  const numeric = cutoff ? null : periodFromNumericText(source);
+  const year = cutoff?.year ?? (Number(yearFromText(source)) || numeric?.year || null);
+  const month = cutoff?.month ?? (periodFromQuarterOrHalf(source) || monthFromText(source) || numeric?.month || (detectPeriodType(source) === 'acumulado' ? 12 : null));
   return {
     periodo_original,
     mes: month,
     anio: year,
-    tipo_periodo: detectPeriodType(source),
-    periodo_estandarizado,
+    tipo_periodo: cutoff ? benchmarkPeriodBasis(stmt, siblings).type : detectPeriodType(source),
+    periodo_estandarizado: monthKeyFromParts(year, month),
   };
 }
 
 function periodStandardization(stmt: FinancialStatement_DB | undefined): BenchmarkPeriodStandardization | null {
-  return stmt ? standardizeBenchmarkPeriod(stmt) : null;
+  if (!stmt) return null;
+  const cached = periodCache.get(stmt.id);
+  if (cached) return cached;
+  const fresh = standardizeBenchmarkPeriod(stmt);
+  if (stmt.id) periodCache.set(stmt.id, fresh);
+  return fresh;
 }
 
 function fieldValue(fields: CustomField[], patterns: RegExp[]) {
@@ -327,14 +361,50 @@ function operationStart(row: BenchRow) {
   return fieldValue(row.fields, [/inicio.*oper/i, /fecha.*inicio/i, /start/i, /fundaci/i, /constituc/i]) || 'Sin dato';
 }
 
-function legalEntity(row: BenchRow) {
+const isBlankProfile = (v: string) => !v || ['n/a', 'na', 'sin dato', 's/d', '-'].includes(normalizeText(v).trim());
+
+function capturedLegalEntity(row: BenchRow) {
   const custom = fieldValue(row.fields, [/entidad.*jurid/i, /tipo.*entidad/i, /figura.*legal/i, /tipo.*sociedad/i]);
-  const source = firstValue([custom, row.client.industry], '');
+  return isBlankProfile(custom) ? '' : custom;
+}
+
+// Razón social del estado financiero más reciente que la traiga (benchmarkMath B5).
+function inferredLegalEntity(row: BenchRow) {
+  const names = [...row.statements].reverse().map(s => s.sourceCompanyName).filter(Boolean);
+  return names.map(n => legalEntityFromName(n)).find(Boolean) || legalEntityFromName(row.client.name) || '';
+}
+
+function legalEntity(row: BenchRow) {
+  const source = capturedLegalEntity(row) || inferredLegalEntity(row);
   const normalized = normalizeText(source);
   if (normalized.includes('sofom')) return 'SOFOM';
   if (normalized.includes('sofipo')) return 'SOFIPO';
   if (normalized.includes('sapi') || normalized.includes('s.a.p.i')) return 'SAPI';
   return source || 'Sin dato';
+}
+
+function latestTapePoint(row: BenchRow) {
+  const points = Object.values(tapePortfolioCached(row.client.id) || {});
+  return points.sort((a, b) => a.cutoff.localeCompare(b.cutoff)).at(-1) || null;
+}
+
+function capturedMainProduct(row: BenchRow) {
+  const custom = fieldValue(row.fields, [/producto.*principal/i, /producto/i, /tipo.*credito/i]);
+  return isBlankProfile(custom) ? '' : custom;
+}
+
+function inferredMainProduct(row: BenchRow) {
+  const fromTape = mainProductFromMix(latestTapePoint(row)?.productMix);
+  if (fromTape) return fromTape;
+  const latest = row.statements.at(-1);
+  // Cuentas de cartera/ingresos del último estado (no "pasivo por arrendamiento" ni "impuesto sobre la renta").
+  const portfolioLines = (latest?.rawLineItems || []).map(item => String((item as { name?: string }).name || ''))
+    .filter(name => /cartera|ingresos? por/i.test(name));
+  return productFromText([row.client.name, ...row.statements.map(s => s.sourceCompanyName), ...portfolioLines]) || '';
+}
+
+function clientStatusValue(row: BenchRow) {
+  return isClientMonitored(row.client) ? 'Activo' : 'Dormido / terminado';
 }
 
 function operatingAge(row: BenchRow) {
@@ -352,8 +422,7 @@ function operatingAge(row: BenchRow) {
 }
 
 function mainProduct(row: BenchRow) {
-  const custom = fieldValue(row.fields, [/producto.*principal/i, /producto/i, /tipo.*credito/i]);
-  return firstValue([custom, row.client.creditType?.join(', ') || '']);
+  return firstValue([capturedMainProduct(row), inferredMainProduct(row)]);
 }
 
 function targetSegment(row: BenchRow) {
@@ -385,14 +454,10 @@ function averageTicket(row: BenchRow) {
   return row.client.totalCreditValue || 0;
 }
 
+// Ticket promedio de la cartera del cliente (saldo / créditos del último loan tape), no el tamaño de nuestra línea.
 function ticketRange(row: BenchRow) {
-  const ticket = averageTicket(row);
-  if (!ticket) return 'Sin dato';
-  if (ticket < 5_000_000) return '< 5MM';
-  if (ticket < 20_000_000) return '5-20MM';
-  if (ticket < 50_000_000) return '20-50MM';
-  if (ticket < 100_000_000) return '50-100MM';
-  return '100MM+';
+  const point = latestTapePoint(row);
+  return portfolioTicketRange(point?.balance, point?.loans) || 'Sin dato';
 }
 
 function statementType(row: BenchRow) {
@@ -404,6 +469,10 @@ function statementType(row: BenchRow) {
   if (normalized.includes('anual') || normalized.includes('audit')) return 'Anual';
   if (row.client.frequency === 'mensual') return 'Mensual';
   return row.statements.length ? 'Sin clasificar' : 'Sin estados financieros';
+}
+
+function clientSector(row: BenchRow) {
+  return fieldValue(row.fields, [/giro.*acreditad/i, /sector.*acreditad/i, /giro.*client/i]) || 'Sin dato';
 }
 
 function financialYears(row: BenchRow) {
@@ -434,6 +503,8 @@ function benchmarkValue(row: BenchRow, key: BenchmarkFilterKey) {
   if (key === 'statementType') return statementType(row);
   if (key === 'financialYears') return financialYears(row);
   if (key === 'creditGranted') return creditGranted(row);
+  if (key === 'clientSector') return clientSector(row);
+  if (key === 'clientStatus') return clientStatusValue(row);
   return 'Sin dato';
 }
 
@@ -443,7 +514,7 @@ function titleCaseSegment(value: string) {
   if (/^[A-Z0-9\s./&+-]+$/.test(normalized) && normalized.length <= 12) return normalized;
   return normalized
     .toLowerCase()
-    .replace(/\b\p{L}/gu, char => char.toLocaleUpperCase('es-MX'));
+    .replace(/(^|[^\p{L}\p{N}])(\p{L})/gu, (_m, pre, char) => pre + char.toLocaleUpperCase('es-MX'));
 }
 
 function canonicalBenchmarkValue(rawValue: string, key: BenchmarkFilterKey) {
@@ -480,7 +551,7 @@ function canonicalBenchmarkValue(rawValue: string, key: BenchmarkFilterKey) {
 function splitBenchmarkValue(rawValue: string, key: BenchmarkFilterKey) {
   const value = canonicalBenchmarkValue(rawValue, key);
   if (value === 'Sin dato') return ['Sin dato'];
-  if (['operatingAge', 'ticketRange', 'statementType', 'financialYears', 'creditGranted'].includes(key)) return [value];
+  if (['operatingAge', 'ticketRange', 'statementType', 'financialYears', 'creditGranted', 'clientStatus'].includes(key)) return [value];
   const withoutSplittingParens = value
     .replace(/\(([^)]*)\)/g, (match, inner) => (/[,;/]|\by\b|\be\b/i.test(inner) ? ' ' : match))
     .replace(/\s+/g, ' ')
@@ -607,35 +678,57 @@ function emptyMetricMap(): RatioMetricMap {
 function metricMap(stmt: FinancialStatement_DB | undefined, siblings: FinancialStatement_DB[] = []): RatioMetricMap {
   if (!stmt) return emptyMetricMap();
   const ratios = new Map(standardRatios(stmt, siblings).map(ratio => [ratio.key, ratio.value]));
-  return Object.fromEntries(ratioKeys.map(key => [key, ratios.get(key) ?? null])) as RatioMetricMap;
+  const out = Object.fromEntries(ratioKeys.map(key => [key, sanitizeBenchmarkRatio(key, ratios.get(key) ?? null, stmt)])) as RatioMetricMap;
+  // Sin cartera vencida en el estado ni tape del mismo corte: loan tape más cercano (±3 meses, benchmarkMath B6).
+  if (out.past_due_portfolio === null) {
+    const near = nearestTapePoint(stmt);
+    if (near) {
+      out.past_due_portfolio = near.vencida / near.balance;
+      if (out.past_due_30_portfolio === null) out.past_due_30_portfolio = near.pastDue30 / near.balance;
+    }
+  }
+  return out;
+}
+
+function nearestTapePoint(stmt: FinancialStatement_DB) {
+  return nearestUsableTapePoint(Object.values(tapePortfolioCached(stmt.clientId) || {}), stmt.periodDate);
+}
+
+// Ratios con base ≤ 0 que se dejaron fuera de la comparación (benchmarkMath B3).
+function excludedRatioMap(stmt: FinancialStatement_DB | undefined, siblings: FinancialStatement_DB[] = []): Record<string, boolean> {
+  if (!stmt) return {};
+  const raw = new Map(standardRatios(stmt, siblings).map(ratio => [ratio.key, ratio.value]));
+  return Object.fromEntries(ratioKeys.map(key => {
+    const v = raw.get(key) ?? null;
+    return [key, v !== null && Number.isFinite(v) && sanitizeBenchmarkRatio(key, v, stmt) === null];
+  }));
 }
 
 function ratioValuesFromMetrics(rows: BenchRow[], key: string, getMetrics: (row: BenchRow) => RatioMetricMap) {
   return rows.map(row => getMetrics(row)[key]);
 }
 
-function ratioStats(rows: BenchRow[], getMetrics: (row: BenchRow) => RatioMetricMap) {
-  // Calls getMetrics exactly once per row (was: twice per ratioKey per row, ~28x
-  // redundant calls), each reused across every ratioKey's weightedAverage/average/median.
-  const perRow = rows.map(row => ({ metrics: getMetrics(row), weight: row.client.totalCreditValue || 1 }));
+function ratioStats(rows: BenchRow[], getMetrics: (row: BenchRow) => RatioMetricMap, getExcluded: (row: BenchRow) => Record<string, boolean> = () => ({})) {
+  // getMetrics se llama una vez por cliente. El ponderado pesa por exposición real (benchmarkMath B4).
+  const perRow = rows.map(row => ({ metrics: getMetrics(row), excluded: getExcluded(row), weight: rowExposure(row) }));
   return Object.fromEntries(ratioKeys.map(key => {
     const values = perRow.map(r => r.metrics[key]);
-    let num = 0;
-    let den = 0;
-    perRow.forEach(r => {
-      const value = r.metrics[key];
-      if (value !== null && Number.isFinite(value)) {
-        num += value * r.weight;
-        den += r.weight;
-      }
-    });
+    const weighted = exposureWeightedAverage(perRow.map(r => ({ value: r.metrics[key], weight: r.weight })));
     return [key, {
-      weightedAverage: den ? num / den : null,
+      weightedAverage: weighted.value,
+      weightedObservations: weighted.weightedObservations,
       average: average(values),
       median: percentile(values, 0.5),
+      p25: percentile(values, 0.25),
+      p75: percentile(values, 0.75),
       observations: values.filter(value => value !== null).length,
+      excluded: perRow.filter(r => r.excluded[key]).length,
     }];
   })) as Record<string, RatioStat>;
+}
+
+function rowExposure(row: BenchRow) {
+  return row.exposure ?? clientExposure(row.client, row.transactions);
 }
 
 function cleanNumber(value: number | null | undefined) {
@@ -659,8 +752,8 @@ function percentile(values: Array<number | null | undefined>, p: number) {
 function formatMetric(value: number | null, key: string) {
   if (value === null) return 'N/A';
   const opts = percentRatioKeys.has(key)
-    ? { style: 'percent' as const, maximumFractionDigits: 2 }
-    : { maximumFractionDigits: 2 };
+    ? { style: 'percent' as const, minimumFractionDigits: 2, maximumFractionDigits: 2 }
+    : { minimumFractionDigits: 2, maximumFractionDigits: 2 };
   return value.toLocaleString('es-MX', opts);
 }
 
@@ -679,19 +772,20 @@ function formatBenchmarkMetric(value: number | null, key: string) {
 const benchmarkTooltipStyle = { borderRadius: 12, borderColor: '#e2e8f0', boxShadow: '0 12px 30px rgba(15, 23, 42, 0.10)' };
 
 function formatBenchmarkAxisValue(value: number, unit: '%' | 'x' | 'mixed') {
-  if (unit === '%') return `${Number(value).toLocaleString('es-MX', { maximumFractionDigits: 2 })}%`;
-  if (unit === 'x') return `${Number(value).toLocaleString('es-MX', { maximumFractionDigits: 2 })}x`;
-  return Number(value).toLocaleString('es-MX', { maximumFractionDigits: 2 });
+  if (unit === '%') return `${Number(value).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  if (unit === 'x') return `${Number(value).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}x`;
+  return Number(value).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 function formatBenchmarkTrendAxis(value: number, key: string) {
   if (percentRatioKeys.has(key)) return formatPercent(value);
-  return `${Number(value).toLocaleString('es-MX', { maximumFractionDigits: 2 })}x`;
+  return `${Number(value).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}x`;
 }
 
 function formatPercent(value: number) {
   return value.toLocaleString('es-MX', {
     style: 'percent',
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
 }
@@ -732,9 +826,10 @@ function segmentParticipationReason(row: BenchRow, dims: string[]) {
 }
 
 function hydrateBenchmarkRow(row: BenchRow): BenchRow {
+  row.statements.forEach(stmt => { if (stmt.id) periodCache.set(stmt.id, standardizeBenchmarkPeriod(stmt, row.statements)); });
   const yearsList = years(row);
   const averageTicketValue = averageTicket(row);
-  const rowWithScalars = { ...row, yearsList, averageTicketValue };
+  const rowWithScalars = { ...row, yearsList, averageTicketValue, exposure: clientExposure(row.client, row.transactions) };
   const benchmarkValues = Object.fromEntries(
     BENCHMARK_FILTERS.map(filter => [filter.key, benchmarkValue(rowWithScalars, filter.key)]),
   ) as Record<BenchmarkFilterKey, string>;
@@ -752,6 +847,7 @@ function apiClient(row: any): Client {
   return {
     id: row.id,
     orgId: row.org_id || '',
+    status: row.status || 'activo',
     name: row.name || '',
     taxId: row.tax_id || '',
     industry: row.industry || '',
@@ -871,13 +967,15 @@ async function loadBenchmarkRowsFromApi(): Promise<BenchRow[]> {
   if (!response.ok) throw new Error(json.error || 'No se pudo cargar benchmarking desde el servidor.');
 
   const clients = (json.clients || []).map(apiClient);
+  // Misma cartera vencida que Indicadores: la del loan tape del corte cuando existe.
+  await loadTapePortfolioForClients(clients.map((c: Client) => c.id)).catch(() => undefined);
   const fieldsByClient = groupByClient<CustomField>((json.customFields || []).map(apiCustomField));
   const statementsByClient = groupByClient<FinancialStatement_DB>((json.financialStatements || []).map(apiStatement));
   const transactionsByClient = groupByClient<Transaction>((json.transactions || []).map(apiTransaction));
   return clients.map(client => hydrateBenchmarkRow({
     client,
     fields: fieldsByClient[client.id] || [],
-    statements: [...(statementsByClient[client.id] || [])].sort((a, b) => periodSortValue(periodKey(a)) - periodSortValue(periodKey(b))),
+    statements: [...(statementsByClient[client.id] || [])].sort((a, b) => (a.periodDate || '').localeCompare(b.periodDate || '')),
     transactions: transactionsByClient[client.id] || [],
   }));
 }
@@ -894,7 +992,7 @@ async function loadBenchmarkRowsFromClient(): Promise<BenchRow[]> {
   return clients.map(client => hydrateBenchmarkRow({
     client,
     fields: fieldsByClient[client.id] || [],
-    statements: [...(statementsByClient[client.id] || [])].sort((a, b) => periodSortValue(periodKey(a)) - periodSortValue(periodKey(b))),
+    statements: [...(statementsByClient[client.id] || [])].sort((a, b) => (a.periodDate || '').localeCompare(b.periodDate || '')),
     transactions: transactionsByClient[client.id] || [],
   }));
 }
@@ -908,6 +1006,8 @@ const BenchmarkingPage: React.FC = () => {
   const [exporting, setExporting] = useState(false);
   const [period, setPeriod] = useState('latest');
   const [periodTypeFilter, setPeriodTypeFilter] = useState<PeriodComparabilityFilter>('all');
+  const [maxAgeMonths, setMaxAgeMonths] = useState<'all' | '12' | '24'>('all');
+  const today = new Date().toISOString().slice(0, 10);
   const [dims, setDims] = useState<string[]>(DEFAULT_REPORT_DIMS);
   const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
@@ -980,13 +1080,31 @@ const BenchmarkingPage: React.FC = () => {
   const selectedFinancialYear = filters.financialYears;
 
   const filtered = useMemo(
-    () => cohortFiltered.filter(row => selectedBenchmarkStatement(row, period, periodTypeFilter, selectedFinancialYear)),
-    [cohortFiltered, period, periodTypeFilter, selectedFinancialYear],
+    () => cohortFiltered.filter(row => {
+      const stmt = selectedBenchmarkStatement(row, period, periodTypeFilter, selectedFinancialYear);
+      if (!stmt) return false;
+      if (maxAgeMonths === 'all') return true;
+      const age = monthsBetween(stmt.periodDate, today);
+      return age !== null && age <= Number(maxAgeMonths);
+    }),
+    [cohortFiltered, period, periodTypeFilter, selectedFinancialYear, maxAgeMonths, today],
   );
+  // Cortes con más de 12 meses de antigüedad dentro de la cohorte (se avisan: "Último disponible" mezcla años).
+  const staleCount = useMemo(() => filtered.filter(row => {
+    const age = monthsBetween(selectedBenchmarkStatement(row, period, periodTypeFilter, selectedFinancialYear)?.periodDate || '', today);
+    return age !== null && age > 12;
+  }).length, [filtered, period, periodTypeFilter, selectedFinancialYear, today]);
+
 
   const statementMetrics = useMemo(() => {
     const cache = new Map<string, RatioMetricMap>();
     rows.forEach(row => row.statements.forEach(stmt => cache.set(stmt.id, metricMap(stmt, row.statements))));
+    return cache;
+  }, [rows]);
+
+  const statementExcluded = useMemo(() => {
+    const cache = new Map<string, Record<string, boolean>>();
+    rows.forEach(row => row.statements.forEach(stmt => cache.set(stmt.id, excludedRatioMap(stmt, row.statements))));
     return cache;
   }, [rows]);
 
@@ -1016,6 +1134,35 @@ const BenchmarkingPage: React.FC = () => {
     getStatementMetrics(getPeriodStatement(row))
   ), [getPeriodStatement, getStatementMetrics]);
 
+  // Completitud por cliente: qué le falta a cada uno para entrar completo al benchmark.
+  type Check = 'ok' | 'inferido' | 'falta';
+  const completeness = useMemo(() => cohortFiltered.map(row => {
+    const stmt = selectedBenchmarkStatement(row, period, periodTypeFilter, selectedFinancialYear);
+    const metrics = getStatementMetrics(stmt);
+    const age = stmt ? monthsBetween(stmt.periodDate, today) : null;
+    const profile = (captured: string, inferred: string): Check => (captured ? 'ok' : inferred ? 'inferido' : 'falta');
+    const tapeNear = stmt && metrics.past_due_portfolio !== null && standardRatios(stmt).find(r => r.key === 'past_due_portfolio')?.value == null;
+    const checks: Record<string, Check> = {
+      icap: metrics.capitalization !== null ? 'ok' : 'falta',
+      roa: metrics.roa !== null ? 'ok' : 'falta',
+      entidad: profile(capturedLegalEntity(row), inferredLegalEntity(row)),
+      producto: profile(capturedMainProduct(row), inferredMainProduct(row)),
+      vencida: metrics.past_due_portfolio === null ? 'falta' : tapeNear ? 'inferido' : 'ok',
+      giro: clientSector(row) !== 'Sin dato' ? 'ok' : 'falta',
+      corte: age !== null && age <= 12 ? 'ok' : 'falta',
+      exposicion: rowExposure(row) > 0 ? 'ok' : 'falta',
+    };
+    // Comparable = entra al núcleo del benchmark (solvencia, rentabilidad y perfil). Completo = además calidad de
+    // cartera y giro. Corte reciente y exposición se informan pero no lo excluyen (los dormidos son referencia).
+    const comparable = ['icap', 'roa', 'entidad', 'producto'].every(k => checks[k] !== 'falta');
+    const complete = comparable && checks.vencida !== 'falta' && checks.giro !== 'falta';
+    return { row, stmt, age, checks, comparable, complete, missing: Object.values(checks).filter(c => c === 'falta').length };
+  }).sort((a, b) => Number(isClientMonitored(b.row.client)) - Number(isClientMonitored(a.row.client)) || Number(b.complete) - Number(a.complete) || Number(b.comparable) - Number(a.comparable) || a.missing - b.missing || a.row.client.name.localeCompare(b.row.client.name)),
+  [cohortFiltered, period, periodTypeFilter, selectedFinancialYear, getStatementMetrics, today]);
+  const completeCount = completeness.filter(c => c.complete).length;
+  const comparableCount = completeness.filter(c => c.comparable).length;
+  const missingByCheck = useMemo(() => Object.fromEntries(['icap', 'roa', 'entidad', 'producto', 'vencida', 'giro', 'corte', 'exposicion'].map(k => [k, completeness.filter(c => c.checks[k] === 'falta').length])), [completeness]);
+
   const groups = useMemo(() => {
     const map = new Map<string, BenchRow[]>();
     filtered.forEach(row => {
@@ -1025,16 +1172,16 @@ const BenchmarkingPage: React.FC = () => {
       else map.set(key, [row]);
     });
     return Array.from(map.entries()).map(([name, groupRows]) => {
-      const stats = ratioStats(groupRows, getPeriodMetrics);
+      const stats = ratioStats(groupRows, getPeriodMetrics, row => statementExcluded.get(getPeriodStatement(row)?.id || '') || {});
       return {
         name,
         rows: groupRows,
-        exposure: groupRows.reduce((s, r) => s + (r.client.totalCreditValue || 0), 0),
+        exposure: groupRows.reduce((s, r) => s + rowExposure(r), 0),
         ratios: Object.fromEntries(ratioKeys.map(key => [key, stats[key].weightedAverage])),
         ratioStats: stats,
       };
     }).sort((a, b) => b.exposure - a.exposure);
-  }, [filtered, dims, getPeriodMetrics]);
+  }, [filtered, dims, getPeriodMetrics, getPeriodStatement, statementExcluded]);
 
   const buildFurtherAnalysisRows = useCallback(() => filtered.flatMap(row => {
     const rowYears = years(row).join(', ');
@@ -1044,7 +1191,7 @@ const BenchmarkingPage: React.FC = () => {
       row.client.taxId || '',
       row.client.industry || '',
       row.client.currency || 'MXN',
-      row.client.totalCreditValue || 0,
+      rowExposure(row),
       averageTicket(row),
       segmentKey(row, dims),
       segmentValueLabel(row, 'legalEntity'),
@@ -1082,7 +1229,7 @@ const BenchmarkingPage: React.FC = () => {
   }), [filtered, dims, getStatementMetrics, period, periodTypeFilter, selectedFinancialYear]);
 
   const ratioAnalysis = useMemo(() => {
-    const exposure = filtered.reduce((sum, row) => sum + (row.client.totalCreditValue || 0), 0);
+    const exposure = filtered.reduce((sum, row) => sum + rowExposure(row), 0);
     const latestMetrics = filtered.map(getPeriodMetrics);
     const medians = Object.fromEntries(ratioKeys.map(key => [key, statMode === 'average' ? average(latestMetrics.map(m => m[key])) : percentile(latestMetrics.map(m => m[key]), 0.5)])) as Record<string, number | null>;
     const topSegments = groups.map(group => ({
@@ -1097,21 +1244,15 @@ const BenchmarkingPage: React.FC = () => {
       filtered.length
         ? `El filtro seleccionado deja ${filtered.length} clientes en ${groups.length || 1} segmento${groups.length === 1 ? '' : 's'} para comparación.`
         : 'El filtro seleccionado no tiene clientes comparables.',
-      medians.debt_ebitda !== null
-        ? medians.debt_ebitda > 4
-          ? `La ${statLabel} Deuda/EBITDA es alta (${formatMetric(medians.debt_ebitda, 'debt_ebitda')}x), por lo que la cohorte luce más apalancada.`
-          : `La ${statLabel} Deuda/EBITDA es ${formatMetric(medians.debt_ebitda, 'debt_ebitda')}x, útil como referencia de apalancamiento del filtro.`
-        : 'No hay datos suficientes para calcular Deuda/EBITDA en esta cohorte.',
-      medians.dscr !== null
-        ? medians.dscr < 1.2
-          ? `El DSCR ${statMode === 'average' ? 'promedio' : 'mediano'} (${formatMetric(medians.dscr, 'dscr')}x) sugiere presión de servicio de deuda dentro del filtro.`
-          : `El DSCR ${statMode === 'average' ? 'promedio' : 'mediano'} (${formatMetric(medians.dscr, 'dscr')}x) muestra holgura relativa frente al servicio de deuda.`
-        : 'No hay datos suficientes para calcular DSCR en esta cohorte.',
-      medians.current_ratio !== null
-        ? medians.current_ratio < 1
-          ? `La razón corriente ${statLabel} (${formatMetric(medians.current_ratio, 'current_ratio')}x) apunta a presión de liquidez.`
-          : `La razón corriente ${statLabel} (${formatMetric(medians.current_ratio, 'current_ratio')}x) funciona como benchmark de liquidez del filtro.`
-        : 'No hay datos suficientes para calcular razón corriente en esta cohorte.',
+      medians.capitalization !== null
+        ? `El ICAP (${statLabel}) es ${formatMetric(medians.capitalization, 'capitalization')}${medians.capitalization < 0.12 ? ': capitalización ajustada para la cohorte.' : ', referencia de solvencia del filtro.'}`
+        : 'No hay datos suficientes para calcular ICAP en esta cohorte.',
+      medians.past_due_portfolio !== null
+        ? `La cartera vencida (${statLabel}) es ${formatMetric(medians.past_due_portfolio, 'past_due_portfolio')}${medians.past_due_portfolio > 0.05 ? ': calidad de cartera presionada.' : ', referencia de calidad de cartera.'}`
+        : 'No hay datos suficientes de cartera vencida en esta cohorte (requiere loan tape o cartera vencida en el balance).',
+      medians.roe !== null
+        ? `El ROE anualizado (${statLabel}) es ${formatMetric(medians.roe, 'roe')}${medians.financial_spread !== null ? ` con un spread financiero de ${formatMetric(medians.financial_spread, 'financial_spread')}.` : '.'}`
+        : 'No hay datos suficientes para calcular ROE en esta cohorte.',
       topSegments[0]
         ? `El segmento con más participantes es "${topSegments[0].name}" con ${topSegments[0].clients} cliente${topSegments[0].clients === 1 ? '' : 's'} en la cohorte filtrada.`
         : 'No hay concentración por segmento con los filtros actuales.',
@@ -1194,8 +1335,8 @@ const BenchmarkingPage: React.FC = () => {
 
   const riskScatterData = useMemo(() => ratioAnalysis.topSegments.map(segment => ({
     name: segment.name,
-    debt: pickStat(segment.ratioStats.debt_ebitda),
-    dscr: pickStat(segment.ratioStats.dscr),
+    debt: pickStat(segment.ratioStats.capitalization) === null ? null : (pickStat(segment.ratioStats.capitalization) as number) * 100,
+    dscr: pickStat(segment.ratioStats.past_due_portfolio) === null ? null : (pickStat(segment.ratioStats.past_due_portfolio) as number) * 100,
     exposure: segment.exposure,
     exposureCompact: formatMoneyCompact(segment.exposure),
     clients: segment.clients,
@@ -1222,7 +1363,7 @@ const BenchmarkingPage: React.FC = () => {
           ['Año financiero', selectedFinancialYear === 'all' ? 'Todos' : selectedFinancialYear],
           ['Alerta mezcla mensual/acumulado', mixedPeriodTypes ? 'Sí' : 'No'],
           ['Clientes incluidos', filtered.length],
-          ['Exposición total', filtered.reduce((s, r) => s + (r.client.totalCreditValue || 0), 0)],
+          ['Exposición total', filtered.reduce((s, r) => s + rowExposure(r), 0)],
           ['Segmentación activa', dims.length ? dims.map(dim => BENCHMARK_FILTERS.find(f => f.key === dim)?.label || dim).join(' + ') : 'Global'],
           [],
           ['Segmento', 'Participantes', 'Clientes', 'Exposición', '% Exposición', ...ratioKeys.flatMap(k => [`Prom. ${ratioLabels[k]}`, `Mediana ${ratioLabels[k]}`])],
@@ -1242,7 +1383,7 @@ const BenchmarkingPage: React.FC = () => {
         rows: [
           ['MATRIZ DE COHORTES'],
           [],
-          ['Segmento', 'Métrica', 'Promedio pond.', 'Promedio simple', 'P25', 'Mediana', 'P75', 'Observaciones'],
+          ['Segmento', 'Métrica', 'Promedio pond. (exposición)', 'Promedio simple', 'P25', 'Mediana', 'P75', 'Observaciones', 'Obs. con exposición', 'Fuera (base ≤ 0)'],
           ...groups.flatMap(group => ratioKeys.map(key => {
             const values = ratioValuesFromMetrics(group.rows, key, getPeriodMetrics);
             return [
@@ -1254,6 +1395,8 @@ const BenchmarkingPage: React.FC = () => {
               group.ratioStats[key].median,
               percentile(values, 0.75),
               group.ratioStats[key].observations,
+              group.ratioStats[key].weightedObservations,
+              group.ratioStats[key].excluded,
             ];
           })),
         ],
@@ -1287,7 +1430,7 @@ const BenchmarkingPage: React.FC = () => {
           ['BASE NORMALIZADA PARA FURTHER ANALYSIS'],
           [],
           [
-            'Client ID', 'Cliente', 'RFC', 'Industria', 'Moneda', 'Exposición', 'Ticket promedio', 'Segmento',
+            'Client ID', 'Cliente', 'RFC', 'Industria', 'Moneda', 'Exposición', 'Tamaño promedio de línea', 'Segmento',
             'Entidad jurídica', 'Antigüedad operativa', 'Producto principal', 'Segmento objetivo', 'Modelo de fondeo',
             'Geografía', 'Canal originación', 'Etapa madurez', 'Rango ticket', 'Tipo EF', 'Años financieros',
             'Crédito / contrato',
@@ -1305,7 +1448,7 @@ const BenchmarkingPage: React.FC = () => {
           ['PARTICIPANTES POR SEGMENTO'],
           [],
           [
-            'Segmento', 'Cliente', 'RFC', 'Industria', 'Exposición', 'Moneda', 'Ticket promedio',
+            'Segmento', 'Cliente', 'RFC', 'Industria', 'Exposición', 'Moneda', 'Tamaño promedio de línea',
             'Motivo de participación', 'Entidad jurídica', 'Producto principal', 'Segmento objetivo',
             'Modelo de fondeo', 'Geografía', 'Tipo EF',
           ],
@@ -1314,7 +1457,7 @@ const BenchmarkingPage: React.FC = () => {
             row.client.name,
             row.client.taxId || '',
             row.client.industry || '',
-            row.client.totalCreditValue || 0,
+            rowExposure(row),
             row.client.currency || 'MXN',
             averageTicket(row),
             segmentParticipationReason(row, dims),
@@ -1339,8 +1482,8 @@ const BenchmarkingPage: React.FC = () => {
           ['Segmentos', ratioAnalysis.segments],
           ['Exposición total', ratioAnalysis.exposure],
           [],
-          ['Medianas de la cohorte filtrada'],
-          ['Razón', 'Mediana'],
+          [`${statLabelCap}s de la cohorte filtrada`],
+          ['Razón', statLabelCap],
           ...ratioKeys.map(key => [ratioLabels[key], ratioAnalysis.medians[key]]),
           [],
           ['Benchmark por segmento'],
@@ -1405,6 +1548,7 @@ const BenchmarkingPage: React.FC = () => {
     setFilters(EMPTY_FILTERS);
     setPeriod('latest');
     setPeriodTypeFilter('all');
+    setMaxAgeMonths('all');
     setDims([]);
   };
   const clearSegmentations = () => setDims([]);
@@ -1468,7 +1612,7 @@ const BenchmarkingPage: React.FC = () => {
       dscrMedian: pickStat(typeStats.dscr),
       liquidityMedian: pickStat(typeStats.current_ratio),
     };
-  }), [cohortFiltered, period, selectedFinancialYear, getStatementMetrics]);
+  }), [cohortFiltered, period, selectedFinancialYear, getStatementMetrics, pickStat]);
 
   return (
     <div className="flex-1 bg-slate-50 min-h-screen p-8">
@@ -1476,7 +1620,7 @@ const BenchmarkingPage: React.FC = () => {
       <div className="flex items-center justify-between mb-6">
         <div>
           <h1 className="text-3xl font-black text-slate-900 tracking-tight">Benchmarking</h1>
-          <p className="text-slate-500 text-sm mt-1">Promedios ponderados y segmentación del portafolio.</p>
+          <p className="text-slate-500 text-sm mt-1">Medianas, promedios y promedio ponderado por exposición, segmentados por perfil del cliente.</p>
         </div>
         <div className="flex items-center gap-2">
           <div className="flex items-center bg-white border border-slate-200 rounded-xl p-1 text-sm">
@@ -1546,7 +1690,7 @@ const BenchmarkingPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 gap-3">
           <label className="block">
             <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Periodo</span>
             <select value={period} onChange={e => setPeriod(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold">
@@ -1558,6 +1702,14 @@ const BenchmarkingPage: React.FC = () => {
             <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Comparabilidad</span>
             <select value={periodTypeFilter} onChange={e => setPeriodTypeFilter(e.target.value as PeriodComparabilityFilter)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold">
               {PERIOD_COMPARABILITY_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          </label>
+          <label className="block">
+            <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Antigüedad del corte</span>
+            <select value={maxAgeMonths} onChange={e => setMaxAgeMonths(e.target.value as 'all' | '12' | '24')} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold">
+              <option value="all">Cualquier corte</option>
+              <option value="12">Últimos 12 meses</option>
+              <option value="24">Últimos 24 meses</option>
             </select>
           </label>
           {primaryFilters.map(filter => (
@@ -1686,6 +1838,14 @@ const BenchmarkingPage: React.FC = () => {
               ))}
             </div>
           </div>
+          {staleCount > 0 && (
+            <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+              <p className="text-xs font-black text-amber-800 uppercase tracking-widest">Cortes viejos en la cohorte</p>
+              <p className="text-sm font-bold text-amber-900 mt-1">
+                {staleCount} de {filtered.length} clientes entran con un corte de hace más de 12 meses. Para comparar el momento actual usa “Antigüedad del corte: últimos 12 meses”.
+              </p>
+            </div>
+          )}
           {mixedPeriodTypes && (
             <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
               <p className="text-xs font-black text-amber-800 uppercase tracking-widest">Alerta de comparabilidad</p>
@@ -1984,21 +2144,21 @@ const BenchmarkingPage: React.FC = () => {
         <div className="bg-white border border-slate-200 rounded-2xl p-5">
           <div className="mb-4">
             <p className="text-xs font-black text-slate-400 uppercase tracking-widest">Mapa de riesgo relativo</p>
-            <h3 className="text-lg font-black text-slate-900 mt-1">DSCR vs Deuda/EBITDA por segmento</h3>
+            <h3 className="text-lg font-black text-slate-900 mt-1">ICAP vs cartera vencida por segmento</h3>
           </div>
           <div className="h-80">
             {riskScatterData.length ? (
               <ResponsiveContainer width="100%" height="100%">
                 <ScatterChart margin={{ top: 10, right: 18, left: 0, bottom: 20 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-	                  <XAxis dataKey="debt" name="Deuda/EBITDA" tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={value => formatBenchmarkMetric(Number(value), 'debt_ebitda')} label={{ value: 'Deuda/EBITDA', position: 'insideBottom', offset: -8, fill: '#64748b', fontSize: 11 }} />
-	                  <YAxis dataKey="dscr" name="DSCR" tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={value => formatBenchmarkMetric(Number(value), 'dscr')} label={{ value: 'DSCR', angle: -90, position: 'insideLeft', fill: '#64748b', fontSize: 11 }} />
-                  <ReferenceLine x={4} stroke="#f59e0b" strokeDasharray="4 4" />
-                  <ReferenceLine y={1.2} stroke="#f59e0b" strokeDasharray="4 4" />
+	                  <XAxis type="number" domain={['auto', 'auto']} dataKey="debt" name="ICAP" tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={value => formatBenchmarkAxisValue(Number(value), '%')} label={{ value: 'ICAP', position: 'insideBottom', offset: -8, fill: '#64748b', fontSize: 11 }} />
+	                  <YAxis type="number" domain={[0, 'auto']} dataKey="dscr" name="Cartera vencida" tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={value => formatBenchmarkAxisValue(Number(value), '%')} label={{ value: 'Cartera vencida', angle: -90, position: 'insideLeft', fill: '#64748b', fontSize: 11 }} />
+                  <ReferenceLine x={12} stroke="#f59e0b" strokeDasharray="4 4" />
+                  <ReferenceLine y={5} stroke="#f59e0b" strokeDasharray="4 4" />
                   <Tooltip
                     cursor={{ strokeDasharray: '3 3' }}
 	                    formatter={(value: any, name: any) => [
-	                      typeof value === 'number' ? formatBenchmarkMetric(value, name === 'Deuda/EBITDA' ? 'debt_ebitda' : 'dscr') : value,
+	                      typeof value === 'number' ? formatBenchmarkAxisValue(value, '%') : value,
 	                      name,
 	                    ]}
 	                    labelFormatter={(_label, payload) => payload?.[0]?.payload?.name || ''}
@@ -2008,7 +2168,7 @@ const BenchmarkingPage: React.FC = () => {
                 </ScatterChart>
               </ResponsiveContainer>
             ) : (
-              <div className="h-full flex items-center justify-center text-sm font-bold text-slate-400">Sin DSCR y Deuda/EBITDA suficientes para graficar.</div>
+              <div className="h-full flex items-center justify-center text-sm font-bold text-slate-400">Sin ICAP y cartera vencida suficientes para graficar.</div>
             )}
           </div>
         </div>
@@ -2195,7 +2355,7 @@ const BenchmarkingPage: React.FC = () => {
                     {group.rows.slice(0, 3).map(row => (
                       <div key={`${group.name}-${row.client.id}`} className="flex items-center justify-between gap-3 border-t border-slate-100 pt-2">
                         <p className="truncate text-xs font-black text-slate-700">{row.client.name}</p>
-                        <p className="font-mono text-[11px] font-black text-slate-500">{formatMoneyCompact(row.client.totalCreditValue || 0)}</p>
+                        <p className="font-mono text-[11px] font-black text-slate-500">{formatMoneyCompact(rowExposure(row))}</p>
                       </div>
                     ))}
                     {group.rows.length > 3 && <p className="border-t border-slate-100 pt-2 text-[11px] font-black text-slate-400">+{group.rows.length - 3} más en Excel</p>}
@@ -2212,7 +2372,50 @@ const BenchmarkingPage: React.FC = () => {
         </div>
 
         <div className="border-t border-slate-200 bg-slate-950 px-8 py-4 text-xs font-bold text-slate-300">
-          Benchmark generado por FinMonitor. Las medianas excluyen razones sin dato disponible; el Excel contiene base normalizada, cohortes y diccionario completo.
+          Benchmark generado por FinMonitor. Las medianas excluyen razones sin dato y las de base negativa o cero (Deuda/EBITDA con EBITDA ≤ 0; ROE y Deuda/Capital con capital ≤ 0; ICAP ajustado con cartera neta ≤ 0). El promedio ponderado pesa por exposición. El Excel contiene base normalizada, cohortes y diccionario completo.
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 mb-6">
+        <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-3 mb-4">
+          <div>
+            <p className="text-xs font-black text-slate-400 uppercase tracking-widest">Completitud de datos</p>
+            <h3 className="text-lg font-black text-slate-900 mt-1">{comparableCount} de {completeness.length} clientes son comparables · {completeCount} completos</h3>
+            <p className="text-xs text-slate-500 mt-1">Comparable = ICAP, ROA, entidad y producto. Completo = además cartera vencida y giro. Corte reciente y exposición se informan pero no excluyen. "Inferido" sale de la razón social del EEFF o del loan tape (cartera vencida: tape a ±3 meses del corte); conviene confirmarlo en la ficha.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {[['icap', 'ICAP'], ['roa', 'ROA'], ['entidad', 'Entidad'], ['producto', 'Producto'], ['vencida', 'Cartera vencida'], ['giro', 'Giro'], ['corte', 'Corte reciente'], ['exposicion', 'Exposición']].map(([k, label]) => (
+              <span key={k} className={`rounded-lg px-2.5 py-1 text-xs font-black ${missingByCheck[k] ? 'bg-amber-50 text-amber-800' : 'bg-emerald-50 text-emerald-700'}`}>{label}: faltan {missingByCheck[k]}</span>
+            ))}
+          </div>
+        </div>
+        <div className="overflow-auto max-h-96 rounded-xl border border-slate-200">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 sticky top-0">
+              <tr>
+                {['Cliente', 'Estatus', 'Corte', 'Nivel', 'ICAP', 'ROA', 'Entidad', 'Producto', 'Cartera vencida', 'Giro', 'Corte reciente', 'Exposición'].map((h, i) => (
+                  <th key={h} className={`px-3 py-2 font-black text-slate-500 uppercase whitespace-nowrap ${i < 3 ? 'text-left' : 'text-center'}`}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {completeness.map(({ row, stmt, checks, comparable, complete }) => (
+                <tr key={row.client.id} className="border-t border-slate-100">
+                  <td className="px-3 py-1.5 font-bold text-slate-800 whitespace-nowrap">{row.client.name}</td>
+                  <td className="px-3 py-1.5 text-slate-500 whitespace-nowrap">{clientStatusValue(row)}</td>
+                  <td className="px-3 py-1.5 text-slate-500 whitespace-nowrap">{stmt ? periodDisplayLabel(stmt) : 'Sin EEFF'}</td>
+                  <td className="px-3 py-1.5 text-center whitespace-nowrap"><span className={`rounded-md px-1.5 py-0.5 font-black ${complete ? 'bg-emerald-50 text-emerald-700' : comparable ? 'bg-indigo-50 text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>{complete ? 'Completo' : comparable ? 'Comparable' : 'Incompleto'}</span></td>
+                  {['icap', 'roa', 'entidad', 'producto', 'vencida', 'giro', 'corte', 'exposicion'].map(k => (
+                    <td key={k} className="px-3 py-1.5 text-center whitespace-nowrap">
+                      <span className={`rounded-md px-1.5 py-0.5 font-black ${checks[k] === 'ok' ? 'text-emerald-700' : checks[k] === 'inferido' ? 'bg-sky-50 text-sky-700' : 'bg-rose-50 text-rose-700'}`}>
+                        {checks[k] === 'ok' ? '✓' : checks[k] === 'inferido' ? 'inferido' : 'falta'}
+                      </span>
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -2241,7 +2444,9 @@ const BenchmarkingPage: React.FC = () => {
                   <td className="px-4 py-2 text-right font-mono">{g.exposure.toLocaleString('es-MX')}</td>
                   {ratioKeys.map(k => (
                     <td key={k} className="px-4 py-2 text-right font-mono whitespace-nowrap">
-                      {formatBenchmarkMetric(g.ratioStats[k].average, k)} / {formatBenchmarkMetric(g.ratioStats[k].median, k)}
+                      <span title={`n = ${g.ratioStats[k].observations} · P25 ${formatBenchmarkMetric(g.ratioStats[k].p25, k)} · mediana ${formatBenchmarkMetric(g.ratioStats[k].median, k)} · P75 ${formatBenchmarkMetric(g.ratioStats[k].p75, k)}${g.ratioStats[k].excluded ? ` · ${g.ratioStats[k].excluded} fuera por base negativa o cero` : ''}`}>
+                        {formatBenchmarkMetric(g.ratioStats[k].average, k)} / {formatBenchmarkMetric(g.ratioStats[k].median, k)}{g.ratioStats[k].excluded ? ' *' : ''}
+                      </span>
                     </td>
                   ))}
                 </tr>

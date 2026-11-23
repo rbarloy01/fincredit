@@ -12,6 +12,9 @@ export function parseFinancialNumber(value: unknown, fallback = 0): number {
     .replace(/\s/g, '')
     .replace(/^\+|-/, '');
 
+  // Una moneda o un símbolo sin cifra no representan un importe cero.
+  if (!raw && /[%$€£¥]|MXN|USD|EUR/i.test(String(value))) return fallback;
+
   const lastComma = raw.lastIndexOf(',');
   const lastDot = raw.lastIndexOf('.');
   let normalized = raw;

@@ -80,3 +80,40 @@ test('Excel workbook XML follows the OOXML element order Excel requires (no "cor
     assert.equal(/>NaN<|>Infinity<|>-Infinity</.test(xml), false, `${f} contains NaN/Infinity`);
   }
 });
+
+test('reporte descargable: el corte previo sin DPD no aparece como 0% en portada, evolución ni insights', async () => {
+  const makeTape = (date: string, days: Array<number | null>) => ({
+    id: date, clientId: 'prueba', name: date, uploadDate: date, fileName: `${date}.xlsx`, tapeType: 'credito',
+    extractedData: { _standardized: days.map((dpd, i) => ({
+      loan_id: `L-${i}`, client: `Cliente ${i}`, outstanding_balance: 100, days_overdue: dpd,
+      file_date: date, loan_status: 'ACTIVO', source_granularity: 'loan',
+    })) },
+  }) as any;
+  const data = buildCockpitData([makeTape('2026-01-31', [null, null]), makeTape('2026-02-28', [0, 120])]);
+  const focus = data.periods.at(-1)!;
+  const analysis = analyzePortfolio(data, focus)!;
+  assert.equal(analysis.dpdUsable, true);
+  assert.equal(analysis.previousDpdUsable, false);
+  assert.equal(analysis.prevKpi?.vencidaPct, null);
+  assert.equal(analysis.migration, null);
+  const insights = buildLoanTapeInsights(analysis, data).map(item => item.text).join('\n');
+  assert.match(insights, /Comparación de mora N\/D/);
+  assert.doesNotMatch(insights, /se curaron|de 0\.0% a/);
+  const sheets = buildLoanTapeReportSheets('Prueba', data.periods, { data, vintage: buildVintage(data, focus), snapshot: {}, focusPeriod: focus, focusLabel: data.labels.at(-1) });
+  const cover = sheets.find(sh => sh.name === 'Portada')!;
+  const pastDue = cover.rows.find(row => /^Vencida.*%$/.test(String(row[0])))!;
+  assert.equal(pastDue[2], 'N/D');
+  assert.equal(pastDue[3], '');
+  const evolution = sheets.find(sh => sh.name === 'Evolución')!;
+  const previousRow = evolution.rows.find(row => row[0] === data.labels[0])!;
+  assert.equal(previousRow[7], null);
+  const ExcelJS = (await import('exceljs')).default;
+  const { buildWorkbookBuffer } = await import('../src/lib/export');
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(await buildWorkbookBuffer(sheets));
+  const statusRow = cover.rows.indexOf(pastDue) + 1;
+  assert.equal(workbook.getWorksheet('Portada')!.getCell(statusRow, 3).value, 'N/D');
+  const missing = analyzePortfolio(data, data.periods[0])!;
+  assert.equal(missing.dpdUsable, false);
+  assert.match(buildLoanTapeInsights(missing, data).map(item => item.text).join('\n'), /Mora N\/D/);
+});

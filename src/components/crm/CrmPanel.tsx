@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useClientMonitored } from '../clients/MonitoringContext';
 import { Briefcase, CheckCircle2, Clock, Mail, Pencil, Phone, Plus, Save, Star, Trash2, UserRound, UsersRound, X } from 'lucide-react';
 import { CrmActivity, CrmActivityType, CrmContact, CrmInfluence, CrmPriority, CrmRelationship, CrmTimelineItem, db } from '../../db/index';
@@ -6,10 +6,12 @@ import { HistorialMeta, MasterOrgPipelineMeta, MonitoringLineMeta, UnderwritingM
 import { Session } from '../../services/auth';
 import { computeLineBalance } from '../../lib/lineLedger';
 import LineMovementsEditor from './LineMovementsEditor';
+import { groupCrmMonitoringLines, linkCrmMonitoringLine, unlinkCrmMonitoringHistory } from '../../lib/crmTransactionLinks';
 
 interface Props {
   clientId: string;
   session: Session;
+  onOpenTransactions?: (transactionId?: string) => void;
 }
 
 const todayDateTime = () => `${new Date().toISOString().slice(0, 10)}T09:00`;
@@ -152,7 +154,7 @@ const fromPercentInput = (value: string) => {
   return Number.isFinite(numeric) ? numeric / 100 : null;
 };
 
-const CrmPanel: React.FC<Props> = ({ clientId, session }) => {
+const CrmPanel: React.FC<Props> = ({ clientId, session, onOpenTransactions }) => {
   const monitored = useClientMonitored();
   const [contacts, setContacts] = useState<CrmContact[]>([]);
   const [activities, setActivities] = useState<CrmActivity[]>([]);
@@ -167,27 +169,33 @@ const CrmPanel: React.FC<Props> = ({ clientId, session }) => {
   const [pipeline, setPipeline] = useState<MasterOrgPipelineMeta>(emptyPipelineMeta);
   const [pipelineSaving, setPipelineSaving] = useState(false);
   const [pipelineSaved, setPipelineSaved] = useState(false);
+  const [crmLoaded, setCrmLoaded] = useState(false);
+  const crmRequest = useRef(0);
   const [timelinePaged, setTimelinePaged] = useState(true);
   const [timelineVisibleCount, setTimelineVisibleCount] = useState(20);
 
   const loadCrm = async () => {
+    const request = ++crmRequest.current;
     setLoading(true);
+    setCrmLoaded(false);
     setError('');
     try {
       const [nextContacts, nextActivities, nextTimeline, nextPipeline] = await Promise.all([
         db.getCrmContacts(clientId),
         db.getCrmActivities(clientId),
         db.getCrmTimeline(clientId),
-        db.getClientSetting<MasterOrgPipelineMeta>(clientId, 'master_org_pipeline', emptyPipelineMeta()),
+        db.getCrmPipelinesForClients([clientId]).then(result => result[clientId]),
       ]);
+      if (request !== crmRequest.current) return;
+      setCrmLoaded(true);
       setContacts(nextContacts);
       setActivities(nextActivities);
       setTimeline(nextTimeline);
       setPipeline(nextPipeline);
     } catch (err: any) {
-      setError(err.message || 'No se pudo cargar CRM.');
+      if (request === crmRequest.current) setError(err.message || 'No se pudo cargar CRM.');
     } finally {
-      setLoading(false);
+      if (request === crmRequest.current) setLoading(false);
     }
   };
 
@@ -231,6 +239,7 @@ const CrmPanel: React.FC<Props> = ({ clientId, session }) => {
     setTimelinePaged(true);
     setTimelineVisibleCount(20);
     void loadCrm();
+    return () => { ++crmRequest.current; };
   }, [clientId]);
 
   const openActivities = useMemo(() => activities.filter(item => item.status === 'planned'), [activities]);
@@ -422,6 +431,11 @@ const CrmPanel: React.FC<Props> = ({ clientId, session }) => {
     );
   }
 
+  if (!crmLoaded) return <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-5 text-sm text-rose-800">
+    <p>{error || 'No se pudo cargar CRM.'}</p>
+    <button type="button" onClick={() => void loadCrm()} className="mt-2 font-bold underline">Reintentar</button>
+  </div>;
+
   return (
     <div className="crm-page crm-detail space-y-5">
       {error && (
@@ -528,14 +542,48 @@ const CrmPanel: React.FC<Props> = ({ clientId, session }) => {
           <div>
             <div className="mb-3 flex items-center justify-between">
               <p className={labelClass}>Líneas de monitoreo</p>
-              <button type="button" onClick={addMonitoringLine} className="flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[10px] font-black uppercase tracking-wider text-slate-600 hover:bg-slate-50">
-                <Plus className="h-3 w-3" />Agregar
+              <button type="button" onClick={() => onOpenTransactions ? onOpenTransactions() : addMonitoringLine()} className="flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[10px] font-black uppercase tracking-wider text-slate-600 hover:bg-slate-50">
+                <Plus className="h-3 w-3" />{onOpenTransactions ? 'Administrar transacciones' : 'Agregar'}
               </button>
             </div>
             <div className="space-y-4">
-              {pipeline.monitoring.length === 0 && <p className="text-xs font-semibold text-slate-400">Sin líneas activas.</p>}
-              {pipeline.monitoring.map((line, i) => (
+              <p className="text-xs text-slate-500">Las líneas vinculadas muestran los datos de Transacciones. Edita allí su monto, saldo, disposiciones y estado.</p>
+              <p className="text-xs text-slate-500">Las transacciones cerradas conservan su historial y se consultan por separado de las líneas actuales.</p>
+              {pipeline.monitoring.length === 0 && <p className="text-xs font-semibold text-slate-400">Sin líneas. Agrega una transacción para iniciar su monitoreo.</p>}
+              {groupCrmMonitoringLines(pipeline.monitoring).filter(group => group.id !== 'manual').map(group => (
+                <details key={group.id} open={group.id === 'current'} className="rounded-lg border border-slate-200 p-3">
+                  <summary className="cursor-pointer text-sm font-bold text-slate-700">{group.title} ({group.entries.length})</summary>
+                  <div className="mt-3 space-y-3">
+                  {group.id === 'current' && group.entries.length === 0 && <p className="text-xs text-slate-500">Sin transacciones en monitoreo.</p>}
+                  {group.entries.map(({ line, index: i }) => line.transactionId ? (
+                <div key={line.transactionId} className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-black text-slate-800">{line.contrato}</p>
+                    {!line.orphaned && <button type="button" onClick={() => onOpenTransactions?.(line.transactionId)} className="text-xs font-bold text-indigo-700 hover:underline">Ver / editar transacción</button>}
+                  </div>
+                  <p className="text-xs font-semibold text-slate-500">{line.orphaned ? 'Transacción no disponible · antecedente conservado' : `Vinculada a Transacciones · ${line.pipelineStage}`}</p>
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <p>Monto autorizado: <strong>{line.monto === null ? 'N/D' : new Intl.NumberFormat('es-MX', { style: 'currency', currency: line.currency || 'MXN' }).format(line.monto)}</strong></p>
+                    <p>Saldo actual: <strong>{line.saldoActual === null ? 'N/D' : new Intl.NumberFormat('es-MX', { style: 'currency', currency: line.currency || 'MXN' }).format(line.saldoActual)}</strong></p>
+                    <p>Utilización: <strong>{line.pctUtilizacion === null ? 'N/D' : `${(line.pctUtilizacion * 100).toFixed(2)}%`}</strong></p>
+                    <p>Estado del analista: <strong>{!monitored || line.monitoringPaused ? 'Sin monitoreo' : line.estatus}</strong></p>
+                    <p>Analista: <strong>{line.analista || 'Sin asignar'}</strong></p>
+                    <p>Última actualización: <strong>{line.ultimaActualizacion || 'Sin fecha'}</strong></p>
+                  </div>
+                  {!!line.crmHistory?.length && <details className="text-xs text-slate-500"><summary className="cursor-pointer font-bold">{line.crmHistory.length} captura(s) anterior(es) de CRM</summary>
+                    {line.crmHistory.map((old, index) => <p key={index} className="mt-1">{old.contrato} · monto {old.monto ?? 'N/D'} · saldo {old.saldoActual ?? 'N/D'} · {old.estatus || 'Sin estatus'} · {old.movimientos?.length || 0} movimiento(s) conservado(s) <button type="button" className="ml-2 font-bold text-indigo-700 underline" onClick={() => setPipeline(prev => unlinkCrmMonitoringHistory(prev, line.transactionId!, index))}>Restaurar como captura sin vínculo</button></p>)}
+                  </details>}
+                </div>
+              ) : (
                 <div key={i} className="space-y-2 rounded-lg border border-slate-200 p-3">
+                  <p className="text-xs font-semibold text-amber-700">Captura manual sin transacción vinculada</p>
+                  {pipeline.monitoring.some(candidate => candidate.transactionId && !candidate.orphaned) && <label className="block text-xs font-bold text-slate-600">
+                    Vincular con una transacción (se conserva esta captura como antecedente)
+                    <select className={inputClass} value="" onChange={e => { const id = e.target.value; setPipeline(prev => linkCrmMonitoringLine(prev, i, id)); }}>
+                      <option value="">Seleccionar transacción…</option>
+                      {pipeline.monitoring.filter(candidate => candidate.transactionId && !candidate.orphaned).map(candidate => <option key={candidate.transactionId} value={candidate.transactionId}>{candidate.contrato}</option>)}
+                    </select>
+                  </label>}
                   <div className="flex items-end justify-between gap-2">
                     <label className="flex-1">
                       <span className={labelClass}>Folio / contrato</span>
@@ -595,6 +643,9 @@ const CrmPanel: React.FC<Props> = ({ clientId, session }) => {
                     <input className={`${inputClass} !py-1.5 text-xs`} value={line.analista} onChange={e => updateMonitoringLine(i, { analista: e.target.value })} placeholder="Responsable" />
                   </label>
                 </div>
+                  ))}
+                  </div>
+                </details>
               ))}
             </div>
           </div>

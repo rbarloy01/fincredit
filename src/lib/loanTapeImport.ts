@@ -21,6 +21,8 @@ import {
   type DpdValidation,
   type MappingOverrides,
   activeRows,
+  completeTerms,
+  termFromValue,
 } from './loanTapeAnalytics';
 import { loanStatusFromDpd, DPD_PROXY_DAYS, statusDpdConflicts } from './portfolioRules';
 import { buildSourceTable, type SourceTable } from './sourceColumns';
@@ -32,11 +34,11 @@ function appendAll<T>(target: T[], items: T[]) {
 }
 
 
-export type SheetInput = { name: string; rows: any[][] };
+export type SheetInput = { name: string; rows: any[][]; hidden?: boolean };
 
 type Field =
   | 'loan_id' | 'client' | 'amount' | 'capVig' | 'capVen' | 'outstanding_balance'
-  | 'interest_rate' | 'start_date' | 'end_date' | 'loan_type' | 'days_overdue' | 'loan_status' | 'state';
+  | 'interest_rate' | 'start_date' | 'end_date' | 'loan_type' | 'days_overdue' | 'loan_status' | 'state' | 'term_months' | 'industry';
 
 interface SheetProfile {
   name: string;
@@ -49,10 +51,10 @@ const PROFILES: SheetProfile[] = [
     name: 'SIAC',
     headerProbe: ['Clave de Cliente'],
     columnMap: {
-      loan_id: ['No. de Crédito'], client: ['Nombre (s)', 'Nombre de Grupo'], amount: ['Monto'],
+      loan_id: ['No. de Crédito'], client: ['Nombre (s)', 'Nombre de Grupo', 'NOMBRE COMPLETO'], amount: ['Monto'],
       capVig: ['Capital vigente'], capVen: ['Capital Vencido'], interest_rate: ['Tasa'],
       start_date: ['Fecha de otorgamiento'], end_date: ['Fecha de vencimiento'],
-      loan_type: ['Tipo de contrato'], days_overdue: ['Días de Atraso'], state: ['Estado'],
+      loan_type: ['Tipo de contrato'], days_overdue: ['Días de Atraso'], state: ['Estado'], term_months: ['Plazo en días'],
     },
   },
   {
@@ -79,6 +81,8 @@ const PROFILES: SheetProfile[] = [
       loan_type: ['Tipo de Crédito'],
       days_overdue: ['Días de Vencidos.', 'Dias de Vencidos', 'Días Vencidos'],
       loan_status: ['Estatus del Crédito'],
+      term_months: ['Plazo  Original (meses)', 'Plazo Original (meses)'],
+      industry: ['Sector', 'Sector Económico'],
     },
   },
   {
@@ -105,7 +109,7 @@ export interface SheetReport {
   profile: string | null;               // 'SIAC' | 'CAUDEX' | 'GENERIC' | null
   dataRows: number;
   mappedRows: number;
-  status: 'ok' | 'fallback' | 'skipped-empty' | 'unmapped' | 'ignored';
+  status: 'ok' | 'fallback' | 'skipped-empty' | 'skipped-hidden' | 'unmapped' | 'ignored';
 }
 
 export interface ImportReconciliation {
@@ -272,7 +276,7 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
   const push = (target: string, field: Field, srcs?: string[]) => {
     if (idx[field] !== undefined) notes.push({ source_header: (srcs || [])[0] || target, target_term: target, confidence: 'high', reasoning: `${profile.name}: ${field}` } as MappingNote);
   };
-  (['loan_id', 'client', 'amount', 'outstanding_balance', 'interest_rate', 'start_date', 'end_date', 'loan_type', 'days_overdue', 'loan_status', 'state'] as const).forEach(f => push(f, f as Field, profile.columnMap[f as Field]));
+  (['loan_id', 'client', 'amount', 'outstanding_balance', 'interest_rate', 'start_date', 'end_date', 'loan_type', 'days_overdue', 'loan_status', 'state', 'term_months', 'industry'] as const).forEach(f => push(f, f as Field, profile.columnMap[f as Field]));
   if (idx.capVig !== undefined || idx.capVen !== undefined) notes.push({ source_header: 'Capital vigente + Capital Vencido', target_term: 'outstanding_balance', confidence: 'high', reasoning: `${profile.name}: capVig+capVen` } as MappingNote);
 
   const g = (row: any[], f: Field) => (idx[f] !== undefined ? row[idx[f]!] : null);
@@ -304,9 +308,10 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
       loan_type: isBlank(g(row, 'loan_type')) ? null : String(g(row, 'loan_type')).trim(),
       days_overdue: dpd,
       currency: 'MXN',
-      industry: null,
+      industry: isBlank(g(row, 'industry')) ? null : String(g(row, 'industry')).trim(),
       state: isBlank(g(row, 'state')) ? null : String(g(row, 'state')).trim(),
       file_date: fileDate,
+      term_months: termFromValue(g(row, 'term_months'), (profile.columnMap.term_months || [])[0] || ''),
     });
   }
   return { std, notes };
@@ -537,6 +542,92 @@ function extractGeneric(rows: any[][], fileName: string, overrides: MappingOverr
   return { std: res.standardized, notes: res.mappingReport, headerIdx, dpdValidation: res.dpdValidation, header, dataRows };
 }
 
+// Formato "matriz mensual" de arrendadoras (Althea Lease, 6K): una hoja por contrato con ID, disposición, plazo (MESES),
+// MESES PAGADOS y una columna de saldo de capital POR MES (fin de mes). Reglas de negocio (2026-10-21, Altea):
+//   · saldo = la columna del mes de corte (la fecha de corte viene en una celda arriba del encabezado);
+//   · mora: si "ATRASOS" trae días se usa (reportado); si no, se deriva de la fecha de la primera renta NO pagada
+//     (disposición + (pagados + 1) meses) contra el corte — 0 si va al corriente (dpd_source 'derived');
+//   · vencimiento = disposición + plazo; plazo queda en term_months;
+//   · renglones de plantilla (#ERROR!, sin ID numérico) no son contratos.
+const isSerialDate = (v: any) => typeof v === 'number' && v > 30000 && v < 70000;
+function addMonthsISO(iso: string, months: number): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1 + months, 1));
+  const last = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate();
+  return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`;
+}
+export function extractMonthlyBalanceMatrix(rows: any[][], fallbackCutoff: string | null): { std: StandardLoan[]; notes: MappingNote[]; cutoff: string | null } | null {
+  for (let hi = 0; hi < Math.min(12, rows.length); hi++) {
+    const header = (rows[hi] || []).map(c => normalize(c));
+    const col = (re: RegExp) => header.findIndex(h => re.test(h));
+    const idCol = col(/^(id credito|id contrato|no contrato|contrato)$/);
+    const paidCol = col(/^meses pagados$/);
+    const termCol = col(/^(meses|plazo)$/);
+    const startCol = col(/^fecha de disposicion$/);
+    const dateCols = (rows[hi] || []).map((c, i) => (isSerialDate(c) ? i : -1)).filter(i => i >= 0);
+    if (idCol < 0 || paidCol < 0 || termCol < 0 || startCol < 0 || dateCols.length < 12) continue;
+    let cutoff: string | null = null;
+    // la celda de corte está arriba de las columnas descriptivas, a la izquierda de la matriz de meses
+    for (const r of rows.slice(0, hi)) { const i = (r || []).findIndex((c, j) => j < dateCols[0] && isSerialDate(c)); if (i >= 0 && !cutoff) cutoff = parseDate(r[i]); }
+    cutoff = cutoff || fallbackCutoff;
+    if (!cutoff) return null;
+    const balCol = dateCols.find(i => parseDate(rows[hi][i])?.slice(0, 7) === cutoff!.slice(0, 7));
+    if (balCol === undefined) return null;
+    const pick = (re: RegExp) => { const i = col(re); return i >= 0 ? i : null; };
+    const clientCol = pick(/^cliente$/), rateCol = pick(/^(tir|tasa)$/), statusCol = pick(/^estatus$/), arrearsCol = pick(/^atrasos$/);
+    const amountCol = pick(/^(valor factura sin iva|capital inicial)$/), productCol = pick(/^producto$/), assetCol = pick(/^activos$/);
+    const rentCol = pick(/^renta sin iva$/), sectorCol = pick(/^sector economico$/);
+    const std: StandardLoan[] = [];
+    for (const r of rows.slice(hi + 1)) {
+      const id = r?.[idCol];
+      if (id === null || id === undefined || !/^\d+(\.\d+)?$/.test(String(id).trim()) || Number(id) === 0) continue;
+      const start = parseDate(r[startCol]);
+      const term = parseNumber(r[termCol]);
+      const paid = parseNumber(r[paidCol]) ?? 0;
+      const balance = parseNumber(r[balCol]) ?? 0;
+      const status = statusCol !== null ? String(r[statusCol] ?? '').trim() || null : null;
+      const reported = arrearsCol !== null ? parseNumber(r[arrearsCol]) : null;
+      let dpd: number | null = null; let source: 'reported' | 'derived' | null = null;
+      if (reported !== null) { dpd = Math.max(0, reported); source = 'reported'; }
+      else if (start) {
+        const firstUnpaid = addMonthsISO(start, paid + 1);
+        const days = Math.round((Date.parse(cutoff) - Date.parse(firstUnpaid)) / 86400000);
+        dpd = Math.max(0, days); source = 'derived';
+      }
+      std.push({
+        loan_id: String(id).replace(/\.0+$/, ''), client: clientCol !== null ? String(r[clientCol] ?? '').trim() || null : null,
+        amount: amountCol !== null ? parseNumber(r[amountCol]) : null, outstanding_balance: balance,
+        interest_rate: rateCol !== null ? parseRate(r[rateCol]) : null,
+        loan_status: balance > 0.5 ? (status || 'VIGENTE') : 'liquidado',
+        start_date: start, end_date: start && term ? addMonthsISO(start, term) : null,
+        loan_type: (productCol !== null && String(r[productCol] ?? '').trim()) || 'Arrendamiento',
+        days_overdue: balance > 0.5 ? dpd : null, dpd_source: balance > 0.5 ? source : null,
+        installment: rentCol !== null ? parseNumber(r[rentCol]) : null,
+        currency: 'MXN', industry: sectorCol !== null ? String(r[sectorCol] ?? '').trim() || null : null,
+        purpose: assetCol !== null ? String(r[assetCol] ?? '').trim() || null : null,
+        state: null, file_date: cutoff, term_months: term,
+      });
+    }
+    if (!std.length) return null;
+    const h = (i: number | null) => (i === null ? '' : String(rows[hi][i]));
+    const notes: MappingNote[] = [
+      { source_header: h(idCol), target_term: 'loan_id', confidence: 'high', reasoning: 'Matriz mensual: ID del contrato' },
+      { source_header: `Saldo de capital ${cutoff.slice(0, 7)}`, target_term: 'outstanding_balance', confidence: 'high', reasoning: 'Matriz mensual: columna del mes de corte' },
+      { source_header: arrearsCol !== null && std.some(s => s.dpd_source === 'reported') ? h(arrearsCol) : `${h(startCol)} + ${h(paidCol)}`, target_term: 'days_overdue', confidence: 'high', reasoning: 'Días desde la primera renta no pagada (disposición + meses pagados)' },
+      { source_header: `${h(startCol)} + ${h(termCol)}`, target_term: 'end_date', confidence: 'high', reasoning: 'Vencimiento = disposición + plazo' },
+      { source_header: h(startCol), target_term: 'start_date', confidence: 'high', reasoning: 'Matriz mensual' },
+      ...(clientCol !== null ? [{ source_header: h(clientCol), target_term: 'client' as const, confidence: 'high' as const, reasoning: 'Matriz mensual' }] : []),
+      ...(rateCol !== null ? [{ source_header: h(rateCol), target_term: 'interest_rate' as const, confidence: 'high' as const, reasoning: 'Matriz mensual' }] : []),
+      ...(amountCol !== null ? [{ source_header: h(amountCol), target_term: 'amount' as const, confidence: 'high' as const, reasoning: 'Matriz mensual' }] : []),
+    ];
+    return { std, notes, cutoff };
+  }
+  return null;
+}
+
+// El saldo vivo puede rebasar lo financiado por intereses capitalizados o reestructuras chicas; más de 5% ya no es capital.
+const BALANCE_OVER_AMOUNT_TOLERANCE = 1.05;
+
 function isReferenceSheet(sheetName: string) {
   return /(diccionario|catalogo|cat[aá]logo|industrias|sectores|estados)/i.test(sheetName);
 }
@@ -584,11 +675,31 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
   let summary: LoanTapeImportSummary | undefined;
   const genericCandidates: Array<{ name: string; std: StandardLoan[]; notes: MappingNote[]; dpdValidation?: DpdValidation | null; source?: SourceTable | null }> = [];
 
+  // Regla de negocio: cuando una hoja VISIBLE ya trae el tape en un formato conocido (SIAC, CAUDEX…), las ocultas son cortes
+  // viejos o borradores que el cliente dejó en el libro (caso CAPEM ago-2026: 3 copias ocultas de oct-2025 inflaron la cartera
+  // 2.5x). Si ninguna visible tiene formato conocido, la lista de créditos puede vivir en una oculta (Pretmex) y se lee.
+  const hasVisibleData = sheets.some(s => !s.hidden && PROFILES.some(p => findHeaderRow(s.rows || [], p.headerProbe) !== -1));
+  // Matriz mensual (Althea/6K): si una hoja visible la trae, ESA es la cartera y las demás hojas del libro (cobranza, pagos,
+  // resúmenes) son vistas de los mismos contratos.
+  for (const sheet of sheets.filter(s => !s.hidden && /saldo/i.test(s.name))) {
+    const mm = extractMonthlyBalanceMatrix(sheet.rows || [], extractSheetCutoffDate(sheet.rows || [], sheet.name) || fileDate);
+    if (!mm) continue;
+    appendAll(allStd, mm.std); allNotes.push(...mm.notes);
+    for (const other of sheets) {
+      const dataRows = (other.rows || []).filter(r => nonEmptyCells(r) >= 2).length;
+      reports.push(other === sheet
+        ? { name: other.name, profile: 'MATRIZ_MENSUAL', dataRows, mappedRows: mm.std.length, status: 'ok' }
+        : { name: other.name, profile: null, dataRows, mappedRows: 0, status: 'ignored' });
+    }
+    sheets = [];
+    break;
+  }
   for (const sheet of sheets) {
     const rows = sheet.rows || [];
     const sheetDate = extractSheetCutoffDate(rows, sheet.name) || fileDate;
     const dataRows = rows.filter(r => nonEmptyCells(r) >= 2).length;
     if (dataRows === 0) { reports.push({ name: sheet.name, profile: null, dataRows: 0, mappedRows: 0, status: 'skipped-empty' }); continue; }
+    if (sheet.hidden && hasVisibleData) { reports.push({ name: sheet.name, profile: null, dataRows, mappedRows: 0, status: 'skipped-hidden' }); continue; }
     if (isReferenceSheet(sheet.name)) { reports.push({ name: sheet.name, profile: 'REFERENCE', dataRows, mappedRows: 0, status: 'skipped-empty' }); continue; }
 
     // try known profiles
@@ -602,6 +713,19 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
       const { std, notes } = extractWithProfile(rows, matched.headerIdx, matched.profile, sheetDate);
       appendAll(allStd, std); allNotes.push(...notes);
       reports.push({ name: sheet.name, profile: matched.profile.name, dataRows, mappedRows: std.length, status: std.length > 0 ? 'ok' : 'unmapped' });
+      continue;
+    }
+
+    // Producto/Estado también aparecen en tablas de créditos: reconocer el detalle antes que un resumen.
+    const gen = extractGeneric(rows, fileName, opts.mappingOverrides || {});
+    const mappedFields = new Set(gen.notes.map(note => note.target_term));
+    const hasDetailIdentity = mappedFields.has('loan_id') && (mappedFields.has('client') || mappedFields.has('outstanding_balance') || mappedFields.has('amount'))
+      || mappedFields.has('client') && (mappedFields.has('outstanding_balance') || mappedFields.has('amount'))
+        && (['start_date', 'end_date', 'interest_rate', 'days_overdue', 'term_months', 'loan_status'] as const).some(field => mappedFields.has(field));
+    if (gen.std.length && hasDetailIdentity) {
+      const withDate = gen.std.map(row => ({ ...row, file_date: row.file_date || sheetDate }));
+      genericCandidates.push({ name: sheet.name, std: withDate, notes: gen.notes, dpdValidation: gen.dpdValidation, source: gen.header && gen.dataRows ? buildSourceTable(sheet.name, gen.header, gen.dataRows) : null });
+      reports.push({ name: sheet.name, profile: 'GENERIC', dataRows, mappedRows: gen.std.length, status: 'fallback' });
       continue;
     }
 
@@ -631,8 +755,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
       continue;
     }
 
-    // generic fallback
-    const gen = extractGeneric(rows, fileName, opts.mappingOverrides || {});
+    // Mapeo genérico parcial cuando no se identificó una tabla resumen.
     if (gen.std.length > 0) {
       const withDate = gen.std.map(s => ({ ...s, file_date: s.file_date || sheetDate }));
       genericCandidates.push({ name: sheet.name, std: withDate, notes: gen.notes, dpdValidation: gen.dpdValidation, source: gen.header && gen.dataRows ? buildSourceTable(sheet.name, gen.header, gen.dataRows) : null });
@@ -648,7 +771,23 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     const rep = reports.find(r => r.name === c.name && r.status === 'fallback');
     if (rep) { rep.status = 'ignored'; rep.mappedRows = 0; }
   }
-  const { std: cleanStd, rateFixes, dpdFixes } = sanitizeLoans(allStd);
+  // El resumen y sus créditos son la misma cartera a distinta granularidad; nunca se suman entre sí.
+  const detailedRows = allStd.filter(row => !row.source_granularity || row.source_granularity === 'loan');
+  const aggregateRows = allStd.filter(row => row.source_granularity && row.source_granularity !== 'loan');
+  let summaryContextMessage = '';
+  if (detailedRows.length && aggregateRows.length) {
+    const detailBalance = detailedRows.reduce((sum, row) => sum + (row.outstanding_balance || 0), 0);
+    const declaredBalance = summary?.by_product?.reduce((sum, item) => sum + item.balance, 0) ?? aggregateRows.reduce((sum, row) => sum + (row.outstanding_balance || 0), 0);
+    summaryContextMessage = Math.abs(detailBalance - declaredBalance) > 1
+      ? `⚠ El detalle suma $${detailBalance.toLocaleString('es-MX')} y el resumen declara $${declaredBalance.toLocaleString('es-MX')}. Se usa el detalle sin sumar el resumen; revisa si faltan créditos.`
+      : 'Se usa el detalle de créditos; el resumen de la misma cartera no se sumó nuevamente.';
+    allStd.length = 0;
+    appendAll(allStd, detailedRows);
+    if (summary) summary = { ...summary, granularity: 'loan_level' };
+  }
+
+  const { std: cleanStd0, rateFixes, dpdFixes } = sanitizeLoans(allStd);
+  const cleanStd = completeTerms(cleanStd0);
   const identity = inferLoanIds(cleanStd);
   allStd.length = 0; appendAll(allStd, identity.rows);
 
@@ -666,7 +805,10 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     messages.push(`${okSheets.length} hoja(s) leída(s) (${okSheets.map(s => s.profile).join(', ') || '—'}) · ${allStd.length} registros · $${totalBalance.toLocaleString('es-MX', { maximumFractionDigits: 0 })}`);
   }
 
-  let severity: ImportReconciliation['severity'] = 'ok';
+  let severity: ImportReconciliation['severity'] = summaryContextMessage.startsWith('⚠') ? 'warning' : 'ok';
+  if (summaryContextMessage) messages.push(summaryContextMessage);
+  const hiddenSkipped = reports.filter(r => r.status === 'skipped-hidden').map(r => r.name);
+  if (hiddenSkipped.length) messages.push(`Se ignoraron ${hiddenSkipped.length} hoja(s) oculta(s) del libro: ${hiddenSkipped.join(', ')}.`);
   if (kept.messages.length) messages.push(...kept.messages);
   if (identity.report.method === 'inferred') messages.push(`ID de crédito inferido: ${identity.report.note} (confianza ${identity.report.confidence}).`);
 
@@ -724,10 +866,32 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     if (severity === 'ok') severity = 'warning';
     messages.push(`⚠ El nombre del archivo indica ${nameCut.slice(0, 7)} pero la fecha de corte dentro del archivo es ${latestCut}: se usa la del archivo.`);
   }
+  // Regla de negocio (2026-10-22): el saldo insoluto no puede superar lo financiado. Si la cartera viva debe más de lo que se
+  // prestó, la columna de saldo trae intereses/rentas futuras (caso Red Girasol sep-26: "Saldo insoluto (CM)" $501.8M vs
+  // $329M financiados). Se compara solo en créditos que traen ambos datos.
+  if (summary?.granularity !== 'product_summary') {
+    const both = activeRows(allStd).filter(r => (r.amount || 0) > 0 && (r.outstanding_balance || 0) > 0);
+    const bal = both.reduce((a, r) => a + (r.outstanding_balance || 0), 0);
+    const amt = both.reduce((a, r) => a + (r.amount || 0), 0);
+    if (both.length >= 5 && amt > 0 && bal > amt * BALANCE_OVER_AMOUNT_TOLERANCE) {
+      if (severity === 'ok') severity = 'warning';
+      const over = both.filter(r => (r.outstanding_balance || 0) > (r.amount || 0) * BALANCE_OVER_AMOUNT_TOLERANCE).length;
+      const balNote = allNotes.find(n => n.target_term === 'outstanding_balance')?.source_header;
+      messages.push(`⚠ El saldo ($${Math.round(bal).toLocaleString('es-MX')}) supera lo financiado ($${Math.round(amt).toLocaleString('es-MX')}) en ${(((bal / amt) - 1) * 100).toFixed(2)}%; ${over} de ${both.length} créditos deben más de lo que se les prestó. La columna de saldo${balNote ? ` ("${balNote}")` : ''} probablemente incluye intereses o rentas futuras: confirma que sea solo capital.`);
+    }
+  }
   const proxyDpd = allStd.filter(r => r.dpd_source === 'proxy');
   if (proxyDpd.length) {
     const bal = proxyDpd.reduce((a, r) => a + (r.outstanding_balance || 0), 0);
     messages.push(`${proxyDpd.length} créditos ($${bal.toLocaleString('es-MX', { maximumFractionDigits: 0 })}) traen monto en mora sin días de atraso ni fecha que los derive: se clasifican como atrasada (${DPD_PROXY_DAYS} días, mínimo), no como vencida.`);
+  }
+  // Una columna "Sector" que repite el tipo de crédito (COFINE ago-26: "C SIMPLE" en ambas) no es sector: se deja sin dato.
+  const withBoth = allStd.filter(r => r.industry && r.loan_type);
+  if (withBoth.length >= 10 && withBoth.filter(r => normalize(r.industry) === normalize(r.loan_type)).length / withBoth.length >= 0.9) {
+    const header = allNotes.find(n => n.target_term === 'industry')?.source_header;
+    allStd.forEach(r => { r.industry = null; });
+    if (severity === 'ok') severity = 'warning';
+    messages.push(`⚠ La columna de sector${header ? ` ("${header}")` : ''} repite el tipo de crédito: se dejó sin dato. Pide al cliente el sector real de cada crédito.`);
   }
   if (rateFixes) { if (severity === 'ok') severity = 'warning'; messages.push(`⚠ ${rateFixes} créditos traían una tasa inverosímil (>300%): se dejó sin dato. Revisa que la columna de tasa sea la correcta.`); }
   if (dpdFixes) { if (severity === 'ok') severity = 'warning'; messages.push(`⚠ ${dpdFixes} créditos traían días de atraso inverosímiles (>3,650): se dejó sin dato. Revisa que la columna de mora sea la correcta.`); }

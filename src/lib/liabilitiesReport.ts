@@ -7,6 +7,7 @@ import { AXC } from './xlsxCharts';
 import { F, FMT, SheetBuilder, type ColFmt } from './loanTapeReport';
 import { analyzeLiabilities, buildLiabilitiesInsights, type LiabilityInsight } from './institutionalLiabilitiesAnalytics';
 import type { AssetLiabilityAnalysis } from './assetLiabilityAnalysis';
+import { debtService12m, fixedVsVariable, maturityWallByLender, rateScenarios } from './liabilityScenarios';
 
 const SERIES = [AXC.deep, AXC.cyan, AXC.blue, AXC.sky, AXC.ink, AXC.muted, '7A5CFF', '00A3A3'];
 const STATUS_LABEL = { vigente: 'Vigente', vence_12m: 'Vence ≤12m', vencida: 'Vencida', sin_fecha: 'Sin fecha' } as const;
@@ -202,6 +203,30 @@ export function buildLiabilitiesReportSheets(
     s.blank();
     s.table('FALTANTES', ['Fondeador', 'Campos sin dato'], a.dataGaps.length ? a.dataGaps.map(g => [g.lender, g.missing.join(', ')]) : [['—', 'Sin faltantes']], []);
     sheets.push(s.done({ wrapColumns: [2] }));
+  }
+
+  // Escenarios, servicio de deuda, muro de vencimientos y fija/variable (liabilityScenarios.ts) -----------------
+  {
+    const s = new SheetBuilder('Escenarios y servicio', [30, 18, 18, 18, 18, 18, 18, 18, 18, 18], AXC.amber);
+    s.title('ESCENARIOS DE TIIE, SERVICIO DE DEUDA Y VENCIMIENTOS');
+    s.blank();
+    const scen = rateScenarios(liabilities, assetLiability ? { waRate: assetLiability.asset.waRate, annualInterestIncome: assetLiability.asset.annualInterestIncome } : null);
+    s.table('ESCENARIOS DE TIIE (solo se mueve la deuda a TIIE)', ['Choque', 'Tasa ponderada', 'Costo anual', 'Δ vs. hoy', 'Spread vs. cartera', 'Margen anual'],
+      scen.map(r => [r.shockBp === 0 ? 'Hoy' : `${r.shockBp > 0 ? '+' : ''}${r.shockBp} pb`, r.waRate, r.annualInterest, r.deltaVsBase, r.spreadVsAsset, r.annualMargin]), [undefined, 'pct2', 'money', 'money', 'pct2', 'money']);
+    s.blank();
+    s.table('FIJA VS. VARIABLE', ['Tipo', 'Líneas', 'Saldo', '% saldo', 'Tasa ponderada', 'Plazo remanente (m)'],
+      fixedVsVariable(liabilities).map(r => [r.label, r.count, r.balance, r.pct, r.waRate, r.waRemainingMonths]), [undefined, 'int', 'money', 'pct', 'pct2', 'dec1']);
+    s.blank();
+    const ds = debtService12m(liabilities);
+    const dt = s.table('SERVICIO DE DEUDA — PRÓXIMOS 12 MESES (capital del calendario + intereses con tasa efectiva)', ['Mes', 'Capital', 'Intereses', 'Total', 'Acumulado'],
+      ds.rows.map(r => [r.label, r.principal, r.interest, r.total, r.cumulative]), [undefined, 'money', 'money', 'money', 'money']);
+    s.chart(dt, { title: 'Servicio de deuda 12 meses', kind: 'column', grouping: 'stacked', yFmt: '$#,##0', series: [{ col: 1, color: AXC.blue }, { col: 2, color: AXC.amber }] });
+    s.blank();
+    const w = maturityWallByLender(liabilities);
+    const wt = s.table('MURO DE VENCIMIENTOS POR FONDEADOR (capital por trimestre)', ['Fondeador', ...w.quarters, 'Total'],
+      w.lenders.map(r => [r.lender, ...r.amounts, r.total]), [undefined, ...w.quarters.map(() => 'money' as ColFmt), 'money'], ['TOTAL', ...w.totals, w.totals.reduce((a, b) => a + b, 0)]);
+    void wt;
+    sheets.push(s.done());
   }
 
   return sheets;

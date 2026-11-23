@@ -68,16 +68,36 @@ export function buildEconomicGroups(rows: StandardLoan[], overrides: GroupOverri
   const rareLimit = Math.max(2, Math.ceil(names.length * 0.04));
   const distinctive = (t: string) => !GENERIC.has(t) && !/^\d+$/.test(t) && (freq.get(t) || 0) <= rareLimit;
 
+  // Solo pueden coincidir nombres con las mismas palabras, dos palabras compartidas
+  // o una marca inicial distintiva. El índice evita comparar todos los pares de la cartera.
+  const tokenSets = tokens.map(ts => new Set(ts));
+  const keys = tokens.map((ts, i) => {
+    const unique = [...tokenSets[i]].sort();
+    if (!unique.length) return [];
+    const result = [`nombre:${JSON.stringify(unique)}`];
+    for (let a = 0; a < unique.length; a++) {
+      for (let b = a + 1; b < unique.length; b++) result.push(`par:${JSON.stringify([unique[a], unique[b]])}`);
+    }
+    if (distinctive(ts[0])) result.push(`marca:${ts[0]}`);
+    return result;
+  });
+  const index = new Map<string, number[]>();
+  keys.forEach((list, i) => {
+    if (overrides[names[i]] !== undefined) return;
+    list.forEach(key => { const items = index.get(key) || []; items.push(i); index.set(key, items); });
+  });
   const uf = new UnionFind(names.length);
   const reason = new Map<number, string>();
   const isPersonLike = (ts: string[]) => ts.length >= 3 && ts.every(t => !GENERIC.has(t));
   for (let i = 0; i < names.length; i++) {
     if (overrides[names[i]] !== undefined) continue;
-    for (let j = i + 1; j < names.length; j++) {
-      if (overrides[names[j]] !== undefined) continue;
+    const candidates = new Set<number>();
+    keys[i].forEach(key => index.get(key)?.forEach(j => { if (j > i) candidates.add(j); }));
+    // Conserva el orden original para mantener también las razones y representantes de los grupos.
+    for (const j of [...candidates].sort((a, b) => a - b)) {
       const a = tokens[i]; const b = tokens[j];
       if (!a.length || !b.length) continue;
-      const setA = new Set(a); const setB = new Set(b);
+      const setA = tokenSets[i]; const setB = tokenSets[j];
       const shared = [...setA].filter(t => setB.has(t));
       if (!shared.length) continue;
       const sameSet = setA.size === setB.size && shared.length === setA.size;

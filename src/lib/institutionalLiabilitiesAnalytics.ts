@@ -477,7 +477,7 @@ function groupBuckets(liabilities: InstitutionalLiability_DB[], keyOf: (l: Insti
 }
 
 // Principal due per month (index 0 = vencido/mes en curso) for the next `horizon` months.
-function projectPrincipal(l: InstitutionalLiability_DB, asOf: Date, horizon: number): number[] | null {
+export function projectPrincipal(l: InstitutionalLiability_DB, asOf: Date, horizon: number): number[] | null {
   const bal = l.currentBalance ?? 0;
   const out = Array(horizon).fill(0);
   if (bal <= 0) return out;

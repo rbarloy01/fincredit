@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 import type { FinancialStatement_DB, Transaction } from '../../db/index';
 import {
-  KNOWN_INDICATORS, draftErrors, knownIndicatorDirection, knownIndicatorFormula, knownIndicatorValues, limitSentence, previewDraft, formatUnit,
+  KNOWN_INDICATORS, draftErrors, knownIndicatorDirection, knownIndicatorFormula, knownIndicatorValues, limitSentence, previewDraft, formatUnit, canConfigureCovenantFormula,
   type BuilderDraft, type KnownIndicator, type LimitKind, type LimitUnit, type PreviewRow,
 } from '../../lib/covenantBuilder';
 import { parseFormulaText } from '../../lib/formulaText';
 import { parseNullableFinancialNumber } from '../../lib/numberParsing';
+import { TAPE_REFS } from '../../lib/tapePortfolioCache';
 
 // Guided covenant builder: 1) what to measure  2) what is the limit  3) review and save — with a live per-period preview
 // so the analyst sees real numbers BEFORE saving, instead of assembling a formula blind.
@@ -38,6 +39,8 @@ const OPS: Array<[string, string]> = [['+', '+'], ['-', '−'], ['*', '×'], ['/
 const norm = (v: string) => v.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
 const STATUS_STYLE: Record<PreviewRow['status'], { label: string; cls: string }> = {
+  no_aplica: { label: 'No aplica', cls: 'bg-slate-100 text-slate-500 border-slate-200' },
+  pausado: { label: 'Sin monitoreo', cls: 'bg-slate-100 text-slate-500 border-slate-200' },
   cumple: { label: 'Cumple', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   alerta: { label: 'Alerta', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
   incumple: { label: 'Incumple', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
@@ -107,6 +110,7 @@ const CovenantBuilder: React.FC<Props> = ({ statements, accountOpts, mappedOpts,
   const options = useMemo<RefOption[]>(() => [
     ...mappedOpts.map(o => ({ ref: o.key, label: o.label.replace(/^Mapped:\s*/, '').replace(/^Concepto:\s*/, ''), group: o.key.startsWith('concept:') ? 'Conceptos definidos' : 'Métricas clave' })),
     ...accountOpts.map(o => ({ ref: `account:${o.key}`, label: o.label, group: 'Cuentas del estado financiero' })),
+    ...TAPE_REFS.map(r => ({ ref: r.key, label: r.label, group: 'Loan tape (corte del mes)' })),
   ], [mappedOpts, accountOpts]);
   const labelOf = (ref: string) => options.find(o => o.ref === ref)?.label || ref;
   const aliases = useMemo(() => options.map(o => ({ key: o.ref, label: o.label })), [options]);
@@ -130,19 +134,18 @@ const CovenantBuilder: React.FC<Props> = ({ statements, accountOpts, mappedOpts,
   const addToken = (t: string) => setTokens(prev => [...prev, t]);
   const tokenLabel = (t: string) => (t.startsWith('ref:') ? labelOf(t.slice(4)) : t.startsWith('num:') ? t.slice(4) : OPS.find(([k]) => k === t)?.[1] || t);
 
-  const canNext = step === 0 ? !!formula && preview.computable : step === 1 ? kind !== null && (kind === 'none' || !!limit.trim()) : true;
+  const canNext = step === 0 ? canConfigureCovenantFormula(formula, preview) : step === 1 ? kind !== null && (kind === 'none' || !!limit.trim()) : true;
   const errors = draftErrors({ ...draft, kind: kind ?? 'none' });
   const goNext = () => {
     if (step === 0 && !name.trim() && suggestedName) setName(suggestedName);
     if (step === 1 && kind === 'none') setIsContract(false);
     setStep(s => Math.min(2, s + 1));
   };
-  const unitWarning = unit === 'number' && kind && kind !== 'none' && Number(limit) > 3 && /%|capital|roa|roe|margen|margin|rentabilidad|eficiencia/i.test(`${name} ${formula}`)
-    ? 'Por su nombre o cuentas, el sistema podría leer límites mayores a 3 como porcentaje. Si es un porcentaje, cambia la unidad a %.' : '';
+
 
   const KIND_CARDS: Array<{ id: LimitKind; title: string; sub: string }> = [
     { id: 'gte', title: 'Debe ser al menos', sub: 'p. ej. ICAP ≥ 15%' },
-    { id: 'lte', title: 'Debe ser como máximo', sub: 'p. ej. Apalancamiento ≤ 4x' },
+    { id: 'lte', title: 'Debe ser como máximo', sub: 'p. ej. Deuda / Capital ≤ 4x' },
     { id: 'none', title: 'Solo seguimiento', sub: 'sin límite: no se marca incumplimiento' },
   ];
 
@@ -262,13 +265,12 @@ const CovenantBuilder: React.FC<Props> = ({ statements, accountOpts, mappedOpts,
                   <div>
                     <p className="mb-2 text-xs font-black uppercase tracking-wider text-slate-500">Valor del límite</p>
                     <div className="flex items-center gap-2">
-                      <input value={limit} onChange={e => setLimit(e.target.value)} placeholder={unit === 'percent' ? '15' : '4.0'} inputMode="decimal" className={`${inputCls} max-w-[160px] font-mono text-base`} />
+                      <input value={limit} onChange={e => setLimit(e.target.value)} placeholder={unit === 'percent' ? '15% o 0.15' : '4.0x'} inputMode="decimal" className={`${inputCls} max-w-[160px] font-mono text-base`} />
                       <div className="flex overflow-hidden rounded-xl border border-slate-200">
                         {(['percent', 'number'] as const).map(u => <button key={u} type="button" onClick={() => setUnit(u)} className={`px-4 py-2.5 text-sm font-black ${unit === u ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>{u === 'percent' ? '%' : 'veces (x)'}</button>)}
                       </div>
                       {latest && latest.value !== null && <span className="text-xs font-semibold text-slate-400">Hoy: <span className="font-mono font-black text-slate-600">{formatUnit(latest.value, unit)}</span></span>}
                     </div>
-                    {unitWarning && <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800">{unitWarning}</p>}
                   </div>
                 )}
                 {kind && <p className="rounded-xl bg-indigo-50 px-4 py-3 text-sm font-bold text-indigo-900">{limitSentence(name || suggestedName, kind, limit, unit)}</p>}

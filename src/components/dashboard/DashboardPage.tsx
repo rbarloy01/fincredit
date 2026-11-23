@@ -217,12 +217,13 @@ const DashboardPage: React.FC<Props> = ({ onSelectClient }) => {
       try {
         for (let i = 0; i < missing.length; i += DETAIL_BATCH_SIZE) {
           const batch = missing.slice(i, i + DETAIL_BATCH_SIZE);
+          const transactionRead = db.getTransactionsForClients(batch);
           const [rawStatements, nextCovenants, nextTransactions, nextActivities, nextPipelineMeta, qualityByClient] = await Promise.all([
             db.getDashboardStatementsForClients(batch),
             db.getCovenantsForClients(batch),
-            db.getTransactionsForClients(batch),
+            transactionRead,
             db.getCrmActivitiesForClients(batch),
-            db.getClientSettingsForClients<MasterOrgPipelineMeta>(batch, 'master_org_pipeline'),
+            transactionRead.then(transactions => db.getCrmPipelinesForClients(batch, transactions)),
             db.getClientSettingsForClients<Record<string, StatementQualityRecord>>(batch, QUALITY_SETTING_KEY),
             loadTapePortfolioForClients(batch),
           ]);
@@ -522,7 +523,7 @@ const DashboardPage: React.FC<Props> = ({ onSelectClient }) => {
           <StatTile label="Pipeline bruto" value={fmtCompact(pipelineSummary.underwriting.montoTotal)} hint={`${pipelineSummary.underwriting.deals} deals activos`} icon={Briefcase} tone="indigo" />
           <StatTile label="Pipeline ajustado" value={fmtCompact(pipelineSummary.underwriting.montoAjustado)} hint="ponderado × prob. por etapa" icon={Gauge} tone="slate" />
           <StatTile label="Nuevos prospectos" value={`${pipelineSummary.underwriting.nuevosProspectosTrimestre}`} hint="este trimestre" icon={TrendingUp} tone="emerald" />
-          <StatTile label="Créditos activos (Monitoring)" value={`${pipelineSummary.monitoring.creditosActivos}`} hint={`${fmtCompact(pipelineSummary.monitoring.saldoVigente)} saldo vigente`} icon={Building2} tone="slate" />
+          <StatTile label="Créditos activos (Monitoring)" value={`${pipelineSummary.monitoring.creditosActivos}`} hint={`${fmtCompact(pipelineSummary.monitoring.saldoVigente)} saldo conocido${pipelineSummary.monitoring.saldosSinDato ? ` · ${pipelineSummary.monitoring.saldosSinDato} sin saldo` : ''}`} icon={Building2} tone="slate" />
           <StatTile label="Comité de crédito" value={`${pipelineSummary.comite.casos}`} hint={pipelineSummary.comite.proximaFecha ? `próximo: ${fmtDate(pipelineSummary.comite.proximaFecha)}` : 'sin fecha próxima'} icon={Gavel} tone="amber" />
         </div>
 

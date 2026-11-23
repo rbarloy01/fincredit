@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
 import {
   ResponsiveContainer, ComposedChart, BarChart, LineChart,
   Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell,
@@ -7,7 +8,7 @@ import { CalendarRange, FileSpreadsheet, LayoutDashboard } from 'lucide-react';
 import { db, LoanTape_DB } from '../../db/index';
 import {
   buildCockpitData, buildVintage, snapshotAnalysis, buildCockpitNarrative,
-  periodLabel, periodQuality, DPD_BUCKETS, type CockpitData,
+  periodLabel, periodQuality, cockpitDpdUsable, DPD_BUCKETS, type CockpitData,
 } from '../../lib/loanTapeCockpit';
 import { loadExportModule } from '../../lib/exportLoader';
 import { reserveDownloadTarget } from '../../lib/browserDownload';
@@ -70,6 +71,8 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
   const focusPoint = data.series.find(s => s.period === focus) || sel[sel.length - 1] || data.series[data.series.length - 1];
   const focusIdxInSel = sel.findIndex(s => s.period === focusPoint.period);
   const prevPoint = focusIdxInSel > 0 ? sel[focusIdxInSel - 1] : null;
+  const focusDpdUsable = cockpitDpdUsable(focusPoint);
+  const prevDpdUsable = cockpitDpdUsable(prevPoint);
   const availableYears = Array.from(new Set(data.periods.map(p => p.slice(0, 4)))).sort();
   const selectedPeriodsText = selected.length === data.periods.length
     ? 'Todos los cortes'
@@ -136,8 +139,8 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
   };
 
   // chart datasets
-  const evoData = sel.map(s => ({ period: s.period, label: s.label, saldo: s.saldo, venPct: +(s.venPct * 100).toFixed(2) }));
-  const qualData = sel.map(s => ({ period: s.period, label: s.label, Vigente: +s.vigPct.toFixed(4), Atrasada: +s.atrPct.toFixed(4), Vencida: +s.venPct.toFixed(4) }));
+  const evoData = sel.map(s => ({ period: s.period, label: s.label, saldo: s.saldo, venPct: cockpitDpdUsable(s) ? +(s.venPct * 100).toFixed(2) : null }));
+  const qualData = sel.map(s => ({ period: s.period, label: s.label, Vigente: cockpitDpdUsable(s) ? +s.vigPct.toFixed(4) : null, Atrasada: cockpitDpdUsable(s) ? +s.atrPct.toFixed(4) : null, Vencida: cockpitDpdUsable(s) ? +s.venPct.toFixed(4) : null }));
   const hhiData = sel.map(s => ({ period: s.period, label: s.label, HHI: +s.hhi.toFixed(3), Top1: +(s.top1 * 100).toFixed(2) }));
   const rollData = mig.map(m => ({ period: m.period, label: m.label, Deteriorados: m.deteriorated, Curados: -m.cured }));
   const concData = [
@@ -285,8 +288,8 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
           {[
             { k: 'Saldo', v: moneyM(focusPoint.saldo), d: kpiDelta(focusPoint.saldo, prevPoint?.saldo ?? null, false, n => moneyM(n)) },
-            { k: `Vencida >${QUALITY_RULES.atrasadaMaxDpd} días`, v: focusPoint.isSummary ? 'N/D' : pctS(focusPoint.venPct), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : kpiDelta(focusPoint.venPct, prevPoint?.venPct ?? null, true, n => `${(n * 100).toFixed(2)}pp`) },
-            { k: `Atrasada ${QUALITY_RULES.vigenteMaxDpd + 1}-${QUALITY_RULES.atrasadaMaxDpd} días`, v: focusPoint.isSummary ? 'N/D' : pctS(focusPoint.atrPct), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : kpiDelta(focusPoint.atrPct, prevPoint?.atrPct ?? null, true, n => `${(n * 100).toFixed(2)}pp`) },
+            { k: `Vencida >${QUALITY_RULES.atrasadaMaxDpd} días`, v: !focusDpdUsable ? 'N/D' : pctS(focusPoint.venPct), d: !focusDpdUsable ? <span className="text-slate-400">Sin datos suficientes de atraso</span> : kpiDelta(focusPoint.venPct, prevDpdUsable ? prevPoint.venPct : null, true, n => `${(n * 100).toFixed(2)}pp`) },
+            { k: `Atrasada ${QUALITY_RULES.vigenteMaxDpd + 1}-${QUALITY_RULES.atrasadaMaxDpd} días`, v: !focusDpdUsable ? 'N/D' : pctS(focusPoint.atrPct), d: !focusDpdUsable ? <span className="text-slate-400">Sin datos suficientes de atraso</span> : kpiDelta(focusPoint.atrPct, prevDpdUsable ? prevPoint.atrPct : null, true, n => `${(n * 100).toFixed(2)}pp`) },
             { k: 'Créditos vivos', v: focusPoint.isSummary ? 'N/D' : `${focusPoint.creditos}`, d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : <span>{kpiDelta(focusPoint.creditos, prevPoint?.creditos ?? null)}{focusPoint.registros > focusPoint.creditos && <span className="block text-slate-400 font-semibold">{liveLoansDetail(focusPoint.registros, focusPoint.creditos)}</span>}</span> },
             { k: 'Concentración Top-1', v: focusPoint.isSummary ? 'N/D' : pctS(focusPoint.top1), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : kpiDelta(focusPoint.top1, prevPoint?.top1 ?? null, true, n => `${(n * 100).toFixed(2)}pp`) },
             { k: 'HHI', v: focusPoint.isSummary ? 'N/D' : focusPoint.hhi.toFixed(3), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : kpiDelta(focusPoint.hhi, prevPoint?.hhi ?? null, true, n => n.toFixed(3)) },
@@ -491,7 +494,7 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
         </ChartCard>
 
         {/* Client trends */}
-        <ChartCard title="Tendencia de clientes principales" subtitle="Saldo (MXN M) por corte · top 5" fileName={`Clientes_${clientName}`} captureId="clientes" registerNode={registerNode} legend={data.topClients.map((c, i) => ({ label: c.length > 16 ? c.slice(0, 16) + '…' : c, color: CLIENT_COLORS[i % CLIENT_COLORS.length] }))}>
+        <ChartCard title="Tendencia de clientes principales" subtitle="Saldo (MXN M) por corte · top 5" fileName={`Clientes_${clientName}`} captureId="clientes" registerNode={registerNode} legend={data.topClients.map((c, i) => ({ label: c, color: CLIENT_COLORS[i % CLIENT_COLORS.length] }))}>
           <div style={{ height: 240 }}>
             <ResponsiveContainer>
               <LineChart data={cliData} onClick={isolatePeriodFromChart} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
@@ -500,7 +503,7 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
                 <YAxis tickFormatter={v => moneyMillions(Number(v))} tick={{ fontSize: 11 }} width={72} />
                 <Tooltip contentStyle={tooltipStyle} formatter={(v: any) => moneyMillions(Number(v))} />
                 <Legend wrapperStyle={{ fontSize: 10 }} />
-                {data.topClients.map((c, i) => <Line key={c} dataKey={c} stroke={CLIENT_COLORS[i % CLIENT_COLORS.length]} strokeWidth={2} dot={{ r: 3, cursor: 'pointer' }} activeDot={{ r: 5, onClick: isolatePeriodFromChart }} connectNulls name={c.length > 16 ? c.slice(0, 16) + '…' : c} />)}
+                {data.topClients.map((c, i) => <Line key={c} dataKey={c} stroke={CLIENT_COLORS[i % CLIENT_COLORS.length]} strokeWidth={2} dot={{ r: 3, cursor: 'pointer' }} activeDot={{ r: 5, onClick: isolatePeriodFromChart }} connectNulls name={c} />)}
               </LineChart>
             </ResponsiveContainer>
           </div>
@@ -574,8 +577,8 @@ function SnapshotColumn({ label, snap, quality }: { label: string; snap: any; qu
         {['vigente', 'atrasada', 'vencida'].map(k => (
           <div key={k} className="border border-slate-200 rounded-xl p-3">
             <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">{k}</p>
-            <p className="text-sm font-black text-slate-900 mt-0.5">{money(q[k]?.balance || 0)}</p>
-            <p className="text-[11px] text-slate-500 font-semibold">{q[k]?.count || 0} · {pctS(q[k]?.pct || 0)}</p>
+            <p className="text-sm font-black text-slate-900 mt-0.5">{q.usable === false ? 'N/D' : money(q[k]?.balance || 0)}</p>
+            <p className="text-[11px] text-slate-500 font-semibold">{q.usable === false ? 'Sin datos suficientes de atraso' : `${q[k]?.count || 0} · ${pctS(q[k]?.pct || 0)}`}</p>
           </div>
         ))}
       </div>

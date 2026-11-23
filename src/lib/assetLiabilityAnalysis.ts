@@ -184,10 +184,10 @@ export function analyzeAssetLiability(portfolio: PortfolioAnalysis | null, liab:
   }
   if (aforoVigente !== null) {
     insights.push({
-      severity: aforoVigente < 1 ? 'critical' : aforoVigente < 1.2 ? 'warning' : 'info',
-      title: 'Cobertura de cartera vigente sobre pasivos (aforo)',
+      severity: 'info',
+      title: 'Relación de cartera vigente sobre pasivos',
       detail: `Cartera vigente ${mm(vigente)} vs. pasivos ${mm(liab.kpi.totalBalance)}: ${aforoVigente.toFixed(2)}x.`,
-      recommendation: aforoVigente < 1.2 ? 'La cartera vigente apenas cubre (o no cubre) el fondeo; validar aforos contractuales de cada línea.' : 'Cobertura holgada contra el saldo institucional.',
+      recommendation: 'Relación informativa del balance de cartera y fondeo. El aforo contractual se evalúa con el colateral y el límite registrados para cada facility.',
     });
   }
   if (serviceCoverage !== null) {

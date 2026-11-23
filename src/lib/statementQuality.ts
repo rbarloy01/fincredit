@@ -151,9 +151,25 @@ export function assessStatementQuality(stmt: StatementLike, history: StatementLi
     const issues: string[] = [];
     if (hasBalance && assets && prevAssets && (assets / prevAssets > 3 || assets / prevAssets < 1 / 3) && assets / prevAssets <= 50 && assets / prevAssets >= 1 / 50) issues.push(`activo ${ratioText(assets / prevAssets)} vs. periodo previo`);
     if (sameYear && rev !== null && prevRev !== null && prevRev > 0 && rev < prevRev * 0.9) issues.push('ingresos del año bajan contra el periodo previo (si es acumulado debería subir)');
+    // Regla (2026-10-23, caso Ideaconv dic-24/nov-25): el capital debe ir de un corte al siguiente con el resultado del periodo.
+    // Mismo año: capital previo + (resultado acumulado − resultado acumulado previo). Si el previo es el CIERRE del año
+    // anterior (31-dic), el resultado acumulado arranca en cero: capital del cierre + resultado acumulado del año.
+    const prevIsPriorYearEnd = !sameYear && prev.periodDate.slice(5) === '12-31' && Number(prev.periodDate.slice(0, 4)) + 1 === Number(stmt.periodDate.slice(0, 4));
+    // Resultados acumulados del año: un renglón no baja entre cortes del mismo año salvo reclasificación (Ideaconv ago-26:
+    // gastos de administración $27.6M → $22.3M mientras gastos financieros $6.3M → $24.5M).
     if (sameYear) {
+      const er = (x: StatementLike) => new Map((x.rawLineItems || []).filter(i => i.statementType === 'estado_resultados' && typeof i.value === 'number' && (!('role' in i) || (i as any).role !== 'total')).map(i => [i.name, i.value as number]));
+      const now = er(stmt), before = er(prev);
+      const floor = Math.max(100_000, Math.abs(rev || 0) * 0.01);
+      const drops = [...before.entries()]
+        .filter(([name, v]) => now.has(name) && Math.abs(now.get(name)!) < Math.abs(v) * 0.9 && Math.abs(v) - Math.abs(now.get(name)!) > floor)
+        .sort((a, b) => (Math.abs(b[1]) - Math.abs(now.get(b[0])!)) - (Math.abs(a[1]) - Math.abs(now.get(a[0])!)))
+        .slice(0, 3);
+      if (drops.length) issues.push(`renglones acumulados del año que bajan contra ${prev.period} (posible reclasificación): ${drops.map(([n, v]) => `${n} ${money(Math.abs(v))} → ${money(Math.abs(now.get(n)!))}`).join('; ')}`);
+    }
+    if (sameYear || prevIsPriorYearEnd) {
       const eq = getMetric(stmt as FinancialStatement_DB, 'equity'); const prevEq = getMetric(prev as FinancialStatement_DB, 'equity');
-      const ni = getMetric(stmt as FinancialStatement_DB, 'netIncome'); const prevNi = getMetric(prev as FinancialStatement_DB, 'netIncome');
+      const ni = getMetric(stmt as FinancialStatement_DB, 'netIncome'); const prevNi = sameYear ? getMetric(prev as FinancialStatement_DB, 'netIncome') : 0;
       if (eq !== null && prevEq !== null && ni !== null && prevNi !== null && assets) {
         const expected = prevEq + (ni - prevNi);
         if (Math.abs(eq - expected) > Math.max(Math.abs(prevEq) * 0.05, assets * 0.02)) issues.push(`capital ${money(eq)} no se explica por el capital previo + resultado del periodo (esperado ≈ ${money(expected)}; pueden ser aportaciones o dividendos)`);

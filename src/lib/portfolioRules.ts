@@ -193,6 +193,14 @@ export function isStrongDpdText(value: unknown): boolean {
   return /\d/.test(n) || /\b(al corriente|corriente|current|sin atraso|puntual)\b/.test(n);
 }
 
+// "CORRIENTE" en un estatus general depende del emisor; no equivale a un bucket explícito de cero días.
+export function isStrongDpdEvidence(value: unknown, header: string): boolean {
+  const text = String(value ?? '').toLowerCase().trim();
+  const label = header.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (/^(corriente|current)$/.test(text) && /(estatus|status|situacion|condicion|estado)/.test(label) && !/(bucket|tramo|rango|dias|dpd|antiguedad)/.test(label)) return false;
+  return isStrongDpdText(value);
+}
+
 export interface DpdConsistency {
   compared: number;
   mismatches: number;

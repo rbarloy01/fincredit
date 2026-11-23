@@ -6,6 +6,7 @@
 import type { Client, FinancialStatement_DB } from '../db/index';
 import { ratioPolarity, standardRatios } from './financialMetrics';
 import { isClientMonitored } from './clientStatus';
+import { sanitizeBenchmarkRatio } from './benchmarkMath';
 import type { ClientContextPack } from './clientContext';
 
 export interface BenchmarkInput { client: Client; statements: FinancialStatement_DB[] }
@@ -49,12 +50,13 @@ export function buildBenchmarkContext(inputs: BenchmarkInput[]): ClientContextPa
     const latest = ordered.at(-1);
     if (!latest) continue;
     const ratios = standardRatios(latest, ordered);
-    snaps.push({ client, period: latest.period, values: Object.fromEntries(ratios.map(r => [r.key, r.value])), labels: Object.fromEntries(ratios.map(r => [r.key, r.label])) });
+    // Ratios con base ≤ 0 (EBITDA, capital, cartera neta) no se comparan: benchmarkMath B3.
+    snaps.push({ client, period: latest.period, values: Object.fromEntries(ratios.map(r => [r.key, sanitizeBenchmarkRatio(r.key, r.value, latest)])), labels: Object.fromEntries(ratios.map(r => [r.key, r.label])) });
   }
   const lines: string[] = [];
   const paused = snaps.filter(s => !isClientMonitored(s.client)).length;
   lines.push(`Clientes comparados: ${snaps.length} con estados financieros (de ${inputs.length})${paused ? `, de los cuales ${paused} están dormidos o terminados: se incluyen como referencia del benchmark pero no se monitorean ni se marcan en incumplimiento` : ''}.`);
-  lines.push('Cada cliente entra con su ÚLTIMO corte (los periodos pueden diferir: se indica por cliente). Los ratios de resultados están anualizados; cuartiles = percentil 25 y 75.');
+  lines.push('Cada cliente entra con su ÚLTIMO corte (los periodos pueden diferir: se indica por cliente). Los ratios de resultados están anualizados; cuartiles = percentil 25 y 75. Ratios con base negativa o cero (EBITDA, capital o cartera neta ≤ 0) quedan como N/D: no son comparables.');
   lines.push('Lectura: "mejor ubicado" = porcentaje de la muestra que está peor que el cliente (para apalancamiento, cartera vencida y costo de fondeo, menos es mejor).');
   if (snaps.length < 5) notes.push('Menos de 5 clientes con datos: los estadísticos del benchmark son poco robustos.');
 

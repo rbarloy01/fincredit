@@ -71,13 +71,13 @@ test('covenant calculation detects a DSCR breach', () => {
   assert.equal(result.status, 'incumple');
 });
 
-test('formula evaluation treats missing references as zero but keeps zero denominators invalid', () => {
+test('las referencias ausentes y denominadores desconocidos mantienen la fórmula sin dato', () => {
   const stmt = statement('2026-Q2', '2026-06-30', {
     ebitda: 100,
   });
 
-  assert.equal(evaluateFormula('expr:["ref:ebitda","+","ref:totalDebt"]', stmt), 100);
-  assert.equal(evaluateFormula('ratio:totalDebt/ebitda', stmt), 0);
+  assert.equal(evaluateFormula('expr:["ref:ebitda","+","ref:totalDebt"]', stmt), null);
+  assert.equal(evaluateFormula('ratio:totalDebt/ebitda', stmt), null);
   assert.equal(evaluateFormula('ratio:ebitda/totalDebt', stmt), null);
 });
 

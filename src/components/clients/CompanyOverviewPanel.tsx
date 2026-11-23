@@ -4,6 +4,7 @@ import { Client, Covenant_DB, CustomField, FinancialStatement_DB, Transaction, d
 import { AISettings } from '../../services/ai';
 import { evaluateCovenantAuto, standardRatios } from '../../lib/financialMetrics';
 import WorkingOverlay from '../common/WorkingOverlay';
+import LineCommentsLog from './LineCommentsLog';
 
 interface Props {
   client: Client;
@@ -300,6 +301,7 @@ const CompanyOverviewPanel: React.FC<Props> = ({ client, transactions, statement
           className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm text-slate-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-400"
         />
       </div>
+      <LineCommentsLog client={client} transactions={transactions} />
     </div>
   );
 };

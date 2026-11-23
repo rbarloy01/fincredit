@@ -1,3 +1,4 @@
+import { covenantPeriodRules } from './covenantPeriodRules';
 import type { Covenant_DB, FinancialStatement_DB } from '../db/index';
 import { covenantDirection, covenantPerformanceHistory, resolveCovenantThreshold } from './financialMetrics';
 
@@ -49,6 +50,7 @@ function normalCdf(z: number): number {
 }
 
 export function forecastCovenant(cov: Covenant_DB, statements: FinancialStatement_DB[]): CovenantForecast | null {
+  if (cov.monitoringPaused || covenantPeriodRules(cov).length) return null;
   if (cov.type !== 'financial' || cov.operator === 'none') return null;
   const threshold = resolveCovenantThreshold(cov);
   if (threshold === null) return null;

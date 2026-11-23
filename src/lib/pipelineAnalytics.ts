@@ -38,6 +38,12 @@ export interface UnderwritingMeta {
 }
 
 export interface MonitoringLineMeta {
+  transactionId?: string;
+  currency?: string;
+  pipelineStage?: string;
+  monitoringPaused?: boolean;
+  orphaned?: boolean;
+  crmHistory?: MonitoringLineMeta[];
   contrato: string;
   monto: number | null;
   saldoActual: number | null;
@@ -91,6 +97,7 @@ export interface PipelineSummary {
   };
   monitoring: {
     saldoVigente: number;
+    saldosSinDato: number;
     montoOriginal: number;
     creditosActivos: number;
     pctUtilizacionPromedio: number | null;
@@ -188,6 +195,7 @@ export function buildPipelineSummary(
   let nuevosProspectosTrimestre = 0;
 
   let saldoVigente = 0;
+  let saldosSinDato = 0;
   let montoOriginal = 0;
   let creditosActivos = 0;
   const monByEstatus = new Map<string, number>();
@@ -234,13 +242,17 @@ export function buildPipelineSummary(
     }
 
     // Dormant / closed clients don't count as active credits and can't carry an "incumplimiento" status.
-    for (const line of isClientMonitored(client) ? meta?.monitoring || [] : []) {
+    const lines = meta?.monitoring || [];
+    // Las capturas manuales quedan como antecedentes cuando ya existen transacciones enlazadas.
+    const hasTransactions = lines.some(line => !!line.transactionId && !line.orphaned);
+    for (const line of isClientMonitored(client) ? lines.filter(line => !line.monitoringPaused && !line.orphaned && (!hasTransactions || !!line.transactionId)) : []) {
       creditosActivos += 1;
-      saldoVigente += computeLineBalance(line).saldo;
+      if (line.saldoActual === null && !line.movimientos?.length) saldosSinDato += 1;
+      saldoVigente += line.transactionId ? line.saldoActual ?? 0 : computeLineBalance(line).saldo;
       montoOriginal += line.monto || 0;
       const est = line.estatus || 'Sin estatus';
       monByEstatus.set(est, (monByEstatus.get(est) || 0) + 1);
-      if (est && est !== 'Cumplimiento' && est !== 'Sin estatus') {
+      if (['Incumplimiento', 'Incumplimiento técnico', 'Default'].includes(est)) {
         clientesIncumplimiento.push({ clientId: client.id, name: client.name, estatus: est });
       }
     }
@@ -273,11 +285,12 @@ export function buildPipelineSummary(
     },
     monitoring: {
       saldoVigente,
+      saldosSinDato,
       montoOriginal,
       creditosActivos,
       // Ponderado por saldo (no promedio simple de %), para que cuadre con
       // saldoVigente/montoOriginal igual que el Dashboard Ejecutivo del sheet.
-      pctUtilizacionPromedio: montoOriginal > 0 ? saldoVigente / montoOriginal : null,
+      pctUtilizacionPromedio: saldosSinDato === 0 && montoOriginal > 0 ? saldoVigente / montoOriginal : null,
       porEstatus: Array.from(monByEstatus.entries()).map(([estatus, count]) => ({ estatus, count })),
       clientesIncumplimiento,
     },

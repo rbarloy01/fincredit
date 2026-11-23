@@ -19,8 +19,9 @@ import {
 } from './loanTapeAnalytics';
 import type { StructuredLoanTapeAnalysis } from '../services/ai';
 
-import { DPD_BUCKET_DEFS, classifyDpd, liveLoansDetail } from './portfolioRules';
+import { DPD_BUCKET_DEFS, classifyDpd, liveLoansDetail, QUALITY_RULES } from './portfolioRules';
 import { inferLoanIds } from './loanIdentity';
+import { TAPE_MIN_DPD_COVERAGE } from './tapePortfolioCache';
 
 // push(...arr) revienta la pila con cientos de miles de filas (archivos que declaran A1:…1048576).
 function appendAll<T>(target: T[], items: T[]) {
@@ -47,6 +48,13 @@ export interface CockpitPeriodPoint {
   top1: number; top3: number; top5: number; top10: number;
   runoff: number | null;   // (saldo - prevSaldo) / prevSaldo
   isSummary: boolean;
+}
+
+// La ausencia de días de atraso no equivale a cartera sana.
+export function cockpitDpdUsable(point: Pick<CockpitPeriodPoint, 'saldo' | 'sinDato' | 'isSummary'> | null | undefined): boolean {
+  return !!point && !point.isSummary && Number.isFinite(point.saldo) && Number.isFinite(point.sinDato)
+    && point.saldo > 0 && point.sinDato >= 0
+    && 1 - point.sinDato / point.saldo >= TAPE_MIN_DPD_COVERAGE;
 }
 
 export interface CockpitMigration {
@@ -247,6 +255,7 @@ export function periodQuality(data: CockpitData, period: string) {
   const c = classifyBalances(rows);
   const cnt = (key: ReturnType<typeof classifyDpd>) => rows.filter(r => classifyDpd(r.days_overdue) === key).length;
   return {
+    usable: cockpitDpdUsable(data.series.find(point => point.period === period)),
     vigente: { count: cnt('vigente'), balance: c.vig, pct: total ? c.vig / total : 0 },
     atrasada: { count: cnt('atrasada'), balance: c.atr, pct: total ? c.atr / total : 0 },
     vencida: { count: cnt('vencida'), balance: c.ven, pct: total ? c.ven / total : 0 },
@@ -301,25 +310,31 @@ export function buildCockpitNarrative(data: CockpitData, selectedPeriods?: strin
   const lines: string[] = [];
   lines.push(`Período descrito: ${first.label} → ${last.label} (${sel.length} corte${sel.length > 1 ? 's' : ''}).`);
   if (sel.length > 1) {
-    const dPct = first.saldo ? (last.saldo - first.saldo) / first.saldo : 0;
-    lines.push(`Saldo: ${money(first.saldo)} → ${money(last.saldo)} (${dPct >= 0 ? '+' : ''}${(dPct * 100).toFixed(2)}%).`);
-    lines.push(`Cartera vencida (>90d): ${pctS(first.venPct)} → ${pctS(last.venPct)} (${pp(last.venPct, first.venPct)}).`);
-    lines.push(`Cartera atrasada (1-90d): ${pctS(first.atrPct)} → ${pctS(last.atrPct)} (${pp(last.atrPct, first.atrPct)}).`);
+    const dPct = first.saldo > 0 ? (last.saldo - first.saldo) / first.saldo : null;
+    lines.push(`Saldo: ${money(first.saldo)} → ${money(last.saldo)} (${dPct === null ? 'variación N/D: sin saldo base positivo' : `${dPct >= 0 ? '+' : ''}${(dPct * 100).toFixed(2)}%`}).`);
+    if (cockpitDpdUsable(first) && cockpitDpdUsable(last)) {
+      lines.push(`Cartera vencida (>${QUALITY_RULES.atrasadaMaxDpd}d): ${pctS(first.venPct)} → ${pctS(last.venPct)} (${pp(last.venPct, first.venPct)}).`);
+      lines.push(`Cartera atrasada (${QUALITY_RULES.vigenteMaxDpd + 1}-${QUALITY_RULES.atrasadaMaxDpd}d): ${pctS(first.atrPct)} → ${pctS(last.atrPct)} (${pp(last.atrPct, first.atrPct)}).`);
+    } else {
+      lines.push('Comparación de mora N/D: falta saldo o cobertura suficiente de días de atraso en uno de los cortes.');
+    }
     lines.push(`Créditos vivos: ${first.creditos} → ${last.creditos}. Clientes: ${first.clientes} → ${last.clientes}.`);
     const runoffs = sel.map(s => s.runoff).filter((v): v is number => v !== null);
     if (runoffs.length) lines.push(`Variación mensual de saldo (runoff) promedio: ${(runoffs.reduce((a, b) => a + b, 0) / runoffs.length * 100).toFixed(2)}%.`);
   } else {
     lines.push(`Saldo: ${money(last.saldo)} en ${last.creditos} créditos vivos (${liveLoansDetail(last.registros, last.creditos)}) y ${last.clientes} clientes.`);
-    lines.push(`Vigente ${pctS(last.vigPct)} · atrasada ${pctS(last.atrPct)} · vencida (>90d) ${pctS(last.venPct)}.`);
+    if (cockpitDpdUsable(last)) lines.push(`Vigente ${pctS(last.vigPct)} · atrasada ${pctS(last.atrPct)} · vencida (>${QUALITY_RULES.atrasadaMaxDpd}d) ${pctS(last.venPct)}.`);
   }
+  if (!cockpitDpdUsable(last)) lines.push('Mora del último corte N/D: falta detalle, saldo o cobertura suficiente de días de atraso.');
   const topName = (() => {
     const rows = activeRows(data.allRows).filter(r => r.file_date === last.period);
     return groupBy(rows, 'client', 1)[0]?.name || '—';
   })();
   lines.push(`Concentración Top-1: ${pctS(last.top1)} (${topName}); Top-3 ${pctS(last.top3)}; Top-10 ${pctS(last.top10)}. HHI ${last.hhi.toFixed(3)}.`);
-  lines.push(`Saldo con más de 180 días de atraso: ${money(last.over180)} (${pctS(last.saldo ? last.over180 / last.saldo : 0)}).`);
+  if (cockpitDpdUsable(last)) lines.push(`Saldo con más de 180 días de atraso: ${money(last.over180)} (${pctS(last.saldo ? last.over180 / last.saldo : 0)}).`);
   lines.push(`Tasa ponderada: ${last.wa_rate !== null ? pctS(last.wa_rate) : '—'}.`);
   const lastMig = data.migration.filter(m => sel.some(s => s.period === m.period)).slice(-1)[0];
-  if (lastMig) lines.push(`En el corte ${lastMig.label}: ${lastMig.deteriorated} crédito(s) se deterioraron y ${lastMig.cured} se curaron; ${lastMig.new_n} alta(s), ${lastMig.gone_n} baja(s).`);
+  const migrationIndex = lastMig ? data.series.findIndex(point => point.period === lastMig.period) : -1;
+  if (lastMig && migrationIndex > 0 && cockpitDpdUsable(data.series[migrationIndex]) && cockpitDpdUsable(data.series[migrationIndex - 1])) lines.push(`En el corte ${lastMig.label}: ${lastMig.deteriorated} crédito(s) se deterioraron y ${lastMig.cured} se curaron; ${lastMig.new_n} alta(s), ${lastMig.gone_n} baja(s).`);
   return lines;
 }

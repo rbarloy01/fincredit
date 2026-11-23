@@ -1,15 +1,14 @@
+import { resolveCovenantPeriod } from './covenantPeriodRules';
 // Analyst favorites + insights + formula map for the "Indicadores Financieros" panel.
 //
 //  - Favorites are stored per analyst (not per client) by a stable indicator key, so a star on "ICAP" follows the analyst across clients.
 //  - Insights read the whole history of each favorite (streaks, headroom to the limit, forecast) instead of only last vs previous.
-//  - The formula map shows, for the latest statement, every input of every formula and its value. A formula input without data is
-//    evaluated as 0 (that is how custom formulas work), so the map says so explicitly instead of letting a wrong ratio pass.
+// El mapa muestra cada insumo del corte; si falta uno, la medición queda sin dato.
 
 import { db, type Covenant_DB, type FinancialStatement_DB } from '../db/index';
 import {
   annualizedStandardKey, covenantDirection, covenantPerformanceHistory, evaluateFormula, formulaLabel, getMetric, metricLabels, resolveCovenantThreshold,
-  type CovenantPeriodPerformance,
-} from './financialMetrics';
+  type CovenantPeriodPerformance, monthlyFlowValue, MONTH_FLOW_PREFIX } from './financialMetrics';
 import { forecastCovenant, type CovenantForecast } from './covenantForecastModel';
 
 export const FAVORITES_SETTING_PREFIX = 'finmonitor_fav_indicators_';
@@ -56,26 +55,30 @@ function refsOf(formula: string): string[] {
   return [];
 }
 
-export function explainFormula(cov: Pick<Covenant_DB, 'formula' | 'operator' | 'threshold' | 'name'>, stmt: FinancialStatement_DB | undefined, labels: Record<string, string> = {}): FormulaExplanation {
+export function explainFormula(cov: Pick<Covenant_DB, 'formula' | 'operator' | 'threshold' | 'name'>, stmt: FinancialStatement_DB | undefined, labels: Record<string, string> = {}, siblings: FinancialStatement_DB[] = []): FormulaExplanation {
   const formula = (cov.formula || cov.name || '').trim();
   const kind: FormulaExplanation['kind'] = formula.startsWith('ratio:') ? 'ratio' : formula.startsWith('expr:') ? 'expresión' : 'texto libre';
-  const label = (ref: string) => labels[ref] || metricLabels[ref] || ref;
+  const baseLabel = (ref: string) => labels[ref] || metricLabels[ref] || ref;
+  const label = (ref: string) => ref.startsWith(MONTH_FLOW_PREFIX) ? `${baseLabel(ref.slice(MONTH_FLOW_PREFIX.length))} (del mes)` : baseLabel(ref);
   const unique = [...new Set(refsOf(formula))];
   const inputs: FormulaInput[] = unique.map(ref => {
-    const value = stmt ? getMetric(stmt, ref) : null;
-    return { ref, label: label(ref), kind: ref.startsWith('account:') ? 'cuenta' : ref.startsWith('concept:') ? 'concepto' : 'métrica', value, missing: value === null };
+    const monthly = ref.startsWith(MONTH_FLOW_PREFIX);
+    const base = monthly ? ref.slice(MONTH_FLOW_PREFIX.length) : ref;
+    const value = stmt ? (monthly ? monthlyFlowValue(stmt, siblings, base) : getMetric(stmt, ref)) : null;
+    return { ref, label: label(ref), kind: base.startsWith('account:') ? 'cuenta' : base.startsWith('concept:') ? 'concepto' : 'métrica', value, missing: value === null };
   });
   const notes: string[] = [];
   let severity: FormulaExplanation['severity'] = 'ok';
   const missing = inputs.filter(i => i.missing).map(i => i.label);
-  const result = stmt ? evaluateFormula(formula, stmt) : null;
+  const result = stmt ? evaluateFormula(formula, stmt, siblings) : null;
 
   if (kind === 'texto libre') {
     notes.push('Fórmula en texto libre: se interpreta por palabras clave. Conviértela a una fórmula con cuentas mapeadas para que sea auditable.');
     severity = 'aviso';
   }
+  if (unique.some(r => r.startsWith(MONTH_FLOW_PREFIX))) notes.push('Usa el flujo del mes: acumulado del corte menos el acumulado del mes anterior (enero = su propio acumulado). Sin el mes anterior queda sin dato.');
   if (missing.length) {
-    notes.push(`Sin dato en el último corte: ${missing.join(', ')}. La fórmula lo toma como 0, así que el resultado puede estar mal.`);
+    notes.push(`Sin dato en el último corte: ${missing.join(', ')}. No se puede evaluar el cumplimiento hasta completar los insumos del corte.`);
     severity = 'error';
   }
   if (stmt && result === null && !missing.length && kind !== 'texto libre') {
@@ -98,7 +101,7 @@ export function explainFormula(cov: Pick<Covenant_DB, 'formula' | 'operator' | '
 }
 
 // ── Favorite insights ───────────────────────────────────────────────────────────────────────────────────────────────
-export type FavoriteSeverity = 'critico' | 'atencion' | 'ok' | 'sin_dato';
+export type FavoriteSeverity = 'critico' | 'atencion' | 'ok' | 'sin_dato' | 'no_aplica';
 
 export interface FavoriteInsight {
   key: string;
@@ -132,13 +135,14 @@ export function buildFavoriteInsights(
   const ordered = [...statements].sort((a, b) => a.periodDate.localeCompare(b.periodDate));
   const latest = ordered.at(-1);
   const out: FavoriteInsight[] = [];
-  for (const key of favorites) {
-    const cov = covenants.find(c => indicatorKey(c) === key);
-    if (!cov || cov.type !== 'financial') continue;
-    const history = covenantPerformanceHistory(cov, ordered);
+  for (const original of covenants.filter(c => favorites.includes(indicatorKey(c)))) {
+    const cov = latest ? resolveCovenantPeriod(original, latest.periodDate, latest.period).covenant : original;
+    const key = indicatorKey(cov);
+    if (!cov || cov.type !== 'financial' || cov.monitoringPaused) continue;
+    const history = covenantPerformanceHistory(original, ordered);
     const last = history.at(-1);
     if (!last) continue;
-    const withValue = history.filter(r => r.value !== null);
+    const withValue = history.filter(r => r.value !== null && r.formula === last.formula);
     const series = history.slice(-6).map(r => ({ period: r.period, value: r.value }));
 
     let streakLen = 0;
@@ -162,24 +166,26 @@ export function buildFavoriteInsights(
       headroom = higherIsBetter ? last.value - threshold : threshold - last.value;
     }
     const forecast = monitored ? forecastCovenant(cov, ordered) : null;
-    const explanation = explainFormula(cov, latest);
+    const explanation = explainFormula(cov, latest, {}, ordered);
 
     const lines: string[] = [];
-    if (last.value === null) lines.push(`Sin dato en ${last.period}${explanation.missing.length ? `: falta ${explanation.missing.join(', ')}` : ''}. Revisa el mapeo de cuentas.`);
+    if (last.status === 'no_aplica') lines.push('Este covenant no se evalúa en este corte según su regla de vigencia.');
+    else if (last.value === null) lines.push(`Sin dato en ${last.period}${explanation.missing.length ? `: falta ${explanation.missing.join(', ')}` : ''}. Revisa el mapeo de cuentas.`);
     else {
       if (monitored && last.status === 'incumple') lines.push(`Incumple: ${fmt(last.value, cov)} contra el requisito (${OPERATOR_SYMBOL[cov.operator] || ''} ${cov.threshold}).`);
       else if (monitored && last.status === 'alerta' && headroom !== null) lines.push(`En alerta: a solo ${fmt(Math.abs(headroom), cov)} del límite.`);
       else if (headroom !== null && monitored) lines.push(`Holgura de ${fmt(headroom, cov)} frente al límite.`);
       else if (threshold === null) lines.push('Sin límite capturado: se sigue como tendencia, no como cumplimiento.');
       if (streakDir && streakLen >= 2) lines.push(`${streakLen} cortes consecutivos ${streakDir === 'empeora' ? 'empeorando' : 'mejorando'} (${fmt(history[history.length - 1 - streakLen].value, cov)} → ${fmt(last.value, cov)}).`);
+      else if (last.movementLabel === 'Cambio de cálculo') lines.push('Cambió la fórmula respecto al corte anterior; no se compara como mejora o deterioro.');
       else if (last.previousValue !== null && last.delta !== null) lines.push(`${last.movementLabel} contra el corte anterior: ${fmt(last.previousValue, cov)} → ${fmt(last.value, cov)}.`);
       if (vsAverage !== null && Math.abs(vsAverage) >= 0.15) lines.push(`${Math.abs(vsAverage * 100).toFixed(0)}% ${vsAverage > 0 ? 'por encima' : 'por debajo'} de su promedio de los ${prevValues.length} cortes previos.`);
       if (forecast && forecast.breachProbability >= 0.4) lines.push(`Pronóstico: ${(forecast.breachProbability * 100).toFixed(0)}% de probabilidad de incumplir el siguiente corte (confianza ${forecast.confidence}, ${forecast.periodsUsed} periodos).`);
-      if (explanation.missing.length) lines.push(`Ojo: faltan insumos (${explanation.missing.join(', ')}) y se toman como 0.`);
+      if (explanation.missing.length) lines.push(`Faltan insumos (${explanation.missing.join(', ')}); revisa la fuente del corte.`);
     }
 
     const severity: FavoriteSeverity =
-      last.value === null ? 'sin_dato'
+      last.status === 'no_aplica' ? 'no_aplica' : last.value === null ? 'sin_dato'
         : monitored && last.status === 'incumple' ? 'critico'
           : (monitored && last.status === 'alerta') || (streakDir === 'empeora' && streakLen >= 2) || (forecast !== null && forecast.breachProbability >= 0.6) || explanation.severity === 'error' ? 'atencion'
             : 'ok';
@@ -189,7 +195,7 @@ export function buildFavoriteInsights(
       movement: last.movement, series, streak: { direction: streakDir, length: streakLen }, vsAverage, headroom, forecast, severity, lines,
     });
   }
-  const rank: Record<FavoriteSeverity, number> = { critico: 0, atencion: 1, sin_dato: 2, ok: 3 };
+  const rank: Record<FavoriteSeverity, number> = { critico: 0, atencion: 1, sin_dato: 2, ok: 3, no_aplica: 4 };
   return out.sort((a, b) => rank[a.severity] - rank[b.severity] || a.name.localeCompare(b.name));
 }
 
@@ -197,7 +203,7 @@ export function summarizeFavorites(insights: FavoriteInsight[], analystName = 'e
   if (!insights.length) return { headline: `${analystName} aún no marca indicadores favoritos.`, bullets: ['Marca con el pin los indicadores que quieres seguir de cerca: aparecerán primero en el storyline con su lectura.'] };
   const count = (s: FavoriteSeverity) => insights.filter(i => i.severity === s).length;
   const period = insights[0].period;
-  const parts = [count('critico') ? `${count('critico')} crítico${count('critico') === 1 ? '' : 's'}` : '', count('atencion') ? `${count('atencion')} en atención` : '', count('sin_dato') ? `${count('sin_dato')} sin dato` : '', count('ok') ? `${count('ok')} sin alertas` : ''].filter(Boolean);
+  const parts = [count('critico') ? `${count('critico')} crítico${count('critico') === 1 ? '' : 's'}` : '', count('atencion') ? `${count('atencion')} en atención` : '', count('sin_dato') ? `${count('sin_dato')} sin dato` : '', count('ok') ? `${count('ok')} sin alertas` : '', count('no_aplica') ? `${count('no_aplica')} no aplican en este corte` : ''].filter(Boolean);
   const bullets = insights.filter(i => i.severity !== 'ok').slice(0, 4).map(i => `${i.name}: ${i.lines[0] || 'revisar'}`);
   if (!bullets.length) bullets.push('Todos tus favoritos están dentro de rango y sin deterioros sostenidos.');
   return { headline: `Al ${period}, de tus ${insights.length} favoritos: ${parts.join(', ')}.`, bullets };

@@ -48,7 +48,7 @@ test('summary headline counts favorites by severity and the empty state invites 
   assert.match(buildFavoritesPrompt('Tim', 'Ana', buildFavoriteInsights([icap], icapSeries, ['name:icap'])), /INDICADORES FAVORITOS DE ANA/);
 });
 
-test('formula map: inputs with their values, and a missing input is flagged because it is evaluated as 0', () => {
+test('el mapa muestra insumos y bloquea la medición cuando alguno falta', () => {
   const ok = explainFormula(cov('ICAP', 'ratio:equity/totalAssets'), icapSeries[0]);
   assert.equal(ok.inputs.length, 2);
   assert.equal(ok.severity, 'ok');
@@ -56,7 +56,8 @@ test('formula map: inputs with their values, and a missing input is flagged beca
   const bad = explainFormula(cov('Cobertura', 'ratio:ebitda/interestExpense'), icapSeries[0]);
   assert.equal(bad.severity, 'error');
   assert.deepEqual(bad.missing.sort(), ['EBITDA', 'Gasto financiero'].sort());
-  assert.match(bad.notes[0], /toma como 0/);
+  assert.match(bad.notes[0], /No se puede evaluar/);
+  assert.equal(bad.result, null);
 });
 
 test('formula map: free-text formulas and flow/balance mixes carry a comparability note', () => {

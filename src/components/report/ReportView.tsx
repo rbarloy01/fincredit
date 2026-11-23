@@ -1,8 +1,23 @@
+import { ReportBars, ReportComposition, ReportKpis, ReportNarrativeCards } from './ReportVisuals';
+import { loadComplianceLog } from '../../lib/covenantCompliance';
+import ClientReportSections from './ClientReportSections';
+import { defaultReportBlocks, normalizeReportBlocks, type ReportBlockId, type ReportBlockConfig } from '../../lib/reportSections';
+import { resolveCovenantPeriod } from '../../lib/covenantPeriodRules';
+import { defaultReportTransactionId, reportMonitoringPeriods, reportCovenantEvaluation } from '../../lib/monitoringReport';
+import { aforoCovenantForFacility } from '../../lib/aforoFacilities';
+import AforoReportPage from './AforoReportPage';
+import { aforoObservedRatio, aforoHistoryForMonths, aforoMissingAsBreach, formatAforoX, hasEvaluatedAforo, hasRecordedAforo, investorAforoMark, lastReportedAforo } from '../../lib/aforoMonitoring';
+import { formatCovenantValue, formatCovenantRequirementAt } from '../../lib/covenantFormat';
+import { addInternalNote, analystCommentFor, loadLineComments, removeLineComment, saveLineComments, sortLineComments, upsertAnalystComment, type LineComment } from '../../lib/lineComments';
+import WrappedTick from '../common/WrappedTick';
+import { resolveCovenantThreshold } from '../../lib/financialMetrics';
+import { financialCovenantsForFacility } from '../../lib/financialCovenantScope';
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { isClientMonitored } from '../../lib/clientStatus';
-import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell, ReferenceLine } from 'recharts';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts';
 import { db, Client, FinancialStatement_DB, Covenant_DB, LoanTape_DB, CustomField, Transaction, InstitutionalLiability_DB } from '../../db/index';
 import { StructuredLoanTapeAnalysis } from '../../services/ai';
+import DunReportSummary from '../bureau/DunReportSummary';
 import { Download, ChevronDown, ChevronRight, MessageSquare, FileSpreadsheet, Upload, Trash2, ImageDown, ArrowUp, ArrowDown, Save, LayoutGrid } from 'lucide-react';
 import {
   evaluateCovenantAuto,
@@ -21,6 +36,9 @@ import {
   LIABILITY_TYPE_LABELS,
 } from '../../lib/institutionalLiabilitiesAnalytics';
 import { sortLoanTapesByPeriod, storedAnalysisFor } from '../../lib/loanTapeAnalytics';
+import { transactionDispositionsKey } from '../../lib/crmTransactionLinks';
+import { dispositionBalance, dispositionStatus, facilityUsage, type FacilityDisposition } from '../../lib/facilityLife';
+import { AMORTIZATION_STATUS_LABEL, defaultStats, facilityAmortizations, hasCapitalPayments, monthEndDate, principalForMonth, removeAmortization, upsertAmortization, type Amortization } from '../../lib/capitalPayments';
 
 interface Props {
   client: Client;
@@ -68,11 +86,11 @@ const sanitizeColors = (clonedDoc: Document) => {
       -webkit-font-smoothing: antialiased !important;
     }
     .pdf-page * {
-      line-height: 1.25 !important;
+      overflow-wrap: anywhere;
     }
     table td, table th {
       vertical-align: middle !important;
-      line-height: 1.2 !important;
+
     }
     .shadow-2xl, .shadow-sm, .shadow-lg, .shadow-xl { box-shadow: none !important; }
     .bg-emerald-500 { background-color: #10b981 !important; }
@@ -91,27 +109,28 @@ const sanitizeColors = (clonedDoc: Document) => {
 };
 
 const TH = (props: React.ThHTMLAttributes<HTMLTableCellElement>) => (
-  <th {...props} style={{ ...tdV, backgroundColor: '#0018E6', color: '#ffffff', padding: '7px 9px', fontSize: 8, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.06em', border: '1px solid #0018E6', ...props.style }} />
+  <th {...props} style={{ ...tdV, backgroundColor: '#0018E6', color: '#ffffff', padding: '9px 9px', fontSize: 9, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.03em', overflowWrap: 'normal', wordBreak: 'normal', border: '1px solid #0018E6', ...props.style }} />
 );
 const TD = (props: React.TdHTMLAttributes<HTMLTableCellElement>) => (
-  <td {...props} style={{ ...tdV, padding: '7px 9px', fontSize: 9, borderBottom: '1px solid #f1f5f9', ...props.style }} />
+  <td {...props} style={{ ...tdV, padding: '9px 9px', fontSize: 10, borderBottom: '1px solid #e2e8f0', overflowWrap: 'anywhere', lineHeight: 1.45, ...props.style }} />
 );
 
 const Check = () => (
-  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" style={{ display: 'block' }}>
+  <svg data-pdf-mark="check" width="12" height="12" viewBox="0 0 12 12" fill="none" style={{ display: 'block' }}>
     <path d="M2 6L5 9L10 3" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 const Cross = () => (
-  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" style={{ display: 'block' }}>
+  <svg data-pdf-mark="cross" width="12" height="12" viewBox="0 0 12 12" fill="none" style={{ display: 'block' }}>
     <path d="M3 3L9 9M9 3L3 9" stroke="white" strokeWidth="2" strokeLinecap="round" />
   </svg>
 );
 
 const StatusCircle = ({ status }: { status?: string }) => (
-  <div style={{ ...vcc, width: 22, height: 22, minWidth: 22, borderRadius: '50%', backgroundColor: status === 'paid' ? '#10b981' : status === 'unpaid' ? '#f43f5e' : '#e2e8f0', margin: '0 auto' }}>
+  <div title={status === 'late' ? 'Pagó con atraso' : undefined} style={{ ...vcc, width: 22, height: 22, minWidth: 22, borderRadius: '50%', backgroundColor: status === 'paid' ? '#10b981' : status === 'unpaid' ? '#f43f5e' : status === 'late' ? '#f59e0b' : '#e2e8f0', margin: '0 auto', color: '#ffffff', fontSize: 13, fontWeight: 900, lineHeight: 1 }}>
     {status === 'paid' && <Check />}
     {status === 'unpaid' && <Cross />}
+    {status === 'late' && '!'}
   </div>
 );
 
@@ -144,40 +163,10 @@ const fmtMoney = (value: unknown, currency = 'MXN') => {
 const normalizeText = (value: string) =>
   value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-const covenantLooksPercent = (cov: Covenant_DB) => {
-  const text = normalizeText(`${cov.name} ${cov.formula} ${cov.description} ${cov.threshold}`);
-  if (/%/.test(cov.threshold)) return true;
-  if (/(dscr|deuda\s*\/\s*ebitda|debt\s*\/\s*ebitda|deuda\s*\/\s*capital|debt\s*\/\s*equity|razon corriente|razón corriente|current ratio|liquidez inmediata)/i.test(text)) return false;
-  return /(margen|rentabilidad|eficiencia|apalanc|capitalizacion|capitalización|icap|roa|roe|cartera vencida|cobertura|fondeo|yield|spread|totalassets|managedportfolio|corebusinessincome|equity\/totalassets|netincome\/|pastdue|portfolio|assets)/i.test(text);
-};
+const fmtCovenantValue = (cov: Covenant_DB, value: number | null) => formatCovenantValue(value, cov);
 
-const fmtPercent = (value: number, scaleFraction = true) => {
-  const display = scaleFraction && Math.abs(value) <= 1 ? value * 100 : value;
-  return `${display.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
-};
-
-const fmtCovenantValue = (cov: Covenant_DB, value: number | null) => {
-  if (value === null) return 'NA';
-  if (covenantLooksPercent(cov)) return fmtPercent(value, true);
-  return `${value.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}x`;
-};
-
-const fmtCovenantThreshold = (cov: Covenant_DB) => {
-  if (!cov.threshold) return 'N/A';
-  if (/[%$€£¥]|MXN|USD|EUR|x\b/i.test(cov.threshold)) return cov.threshold;
-  const value = parseFinancialNumber(cov.threshold, Number.NaN);
-  if (!Number.isFinite(value)) return cov.threshold;
-  if (covenantLooksPercent(cov)) return fmtPercent(value, true);
-  return `${value.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}x`;
-};
-
-const fmtAforoValue = (value?: string) => {
-  if (!value) return '—';
-  if (/[%$€£¥]|MXN|USD|EUR|x\b/i.test(value)) return value;
-  const n = parseFinancialNumber(value, Number.NaN);
-  if (!Number.isFinite(n)) return value;
-  return `${n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}x`;
-};
+// El aforo se muestra siempre en veces con 2 decimales (1.25x), aunque se haya guardado como porcentaje.
+const fmtAforoValue = (value?: string) => formatAforoX(value);
 
 const fmtDate = (d?: string) => {
   if (!d) return '—';
@@ -191,6 +180,17 @@ const fmtDate = (d?: string) => {
   const months = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
   return `${months[parseInt(m) - 1]} ${y.substring(2)}`;
 };
+
+const fmtDay = (d?: string | null) => {
+  if (!d || !/^\d{4}-\d{2}-\d{2}/.test(d)) return '—';
+  const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+  return `${d.slice(8, 10)}-${months[parseInt(d.slice(5, 7)) - 1]}-${d.slice(2, 4)}`;
+};
+const fmtCents = (n: number) => n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+type ReportPaymentRow = Client['paymentHistory'][number] & { principalDaysLate?: number; capitalFromTransaction?: boolean };
+type DispositionMap = Record<string, FacilityDisposition[]>;
+interface CapitalDraft { month: string; key?: string; dispositionId: string; amount: string; dueDate: string; paidAt: string; notes: string }
 
 const monthKey = (value?: string) => {
   if (!value) return '';
@@ -221,9 +221,41 @@ const firstValidMonth = (...values: Array<string | undefined>) => {
   return '';
 };
 
-type CondStatus = 'CUMPLE' | 'INCUMPLE' | 'ALERTA';
+type CondStatus = 'CUMPLE' | 'INCUMPLE' | 'ALERTA' | 'PAUSADO' | 'SIN_DATO' | 'NO_APLICA';
+
+// Palomita verde = cumple, tache rojo = incumple. Sin captura nunca se muestra como palomita.
+const CONDITION_MARK_LABEL: Record<CondStatus, string> = {
+  CUMPLE: 'Cumple', INCUMPLE: 'Incumple', ALERTA: 'Alerta', SIN_DATO: 'Sin captura', NO_APLICA: 'No aplica', PAUSADO: 'Sin monitoreo',
+};
+const MarkIcon = ({ kind }: { kind: 'check' | 'cross' }) => (
+  <svg data-pdf-mark={kind} width="14" height="14" viewBox="0 0 12 12" fill="none" style={{ display: 'block' }}>
+    <path d={kind === 'check' ? 'M2 6.2L4.9 9L10 3.2' : 'M3.2 3.2L8.8 8.8M8.8 3.2L3.2 8.8'} stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+const CONDITION_MARK_STYLE: Partial<Record<CondStatus, { solid: string; halo: string; text: string }>> = {
+  CUMPLE: { solid: '#16a34a', halo: '#dcfce7', text: '#15803d' },
+  INCUMPLE: { solid: '#dc2626', halo: '#fee2e2', text: '#b91c1c' },
+  ALERTA: { solid: '#f59e0b', halo: '#fef3c7', text: '#b45309' },
+};
+// Ícono tipo insignia: círculo sólido con halo suave; sin captura queda en gris claro, nunca como palomita.
+const ConditionMark = ({ status }: { status: CondStatus }) => {
+  const tone = CONDITION_MARK_STYLE[status];
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+      <div style={{ ...vcc, width: 30, height: 30, minWidth: 30, borderRadius: '50%', backgroundColor: tone ? tone.halo : '#f1f5f9' }}>
+        <div style={{ ...vcc, width: 22, height: 22, minWidth: 22, borderRadius: '50%', backgroundColor: tone ? tone.solid : '#ffffff', border: tone ? 'none' : '1.5px solid #cbd5e1', color: tone ? '#ffffff' : '#94a3b8', fontSize: 13, fontWeight: 900, lineHeight: 1 }}>
+          {status === 'CUMPLE' ? <MarkIcon kind="check" /> : status === 'INCUMPLE' ? <MarkIcon kind="cross" /> : status === 'ALERTA' ? '!' : '–'}
+        </div>
+      </div>
+      <span style={{ fontSize: 7.5, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.04em', color: tone ? tone.text : '#94a3b8', whiteSpace: 'nowrap' }}>{CONDITION_MARK_LABEL[status]}</span>
+    </div>
+  );
+};
 
 const STATUS_STYLE: Record<CondStatus, { bg: string; color: string; label: string }> = {
+  PAUSADO: { bg: '#f1f5f9', color: '#64748b', label: 'SIN MONITOREO' },
+  NO_APLICA: { bg: '#f1f5f9', color: '#64748b', label: 'NO APLICA' },
+  SIN_DATO: { bg: '#f1f5f9', color: '#64748b', label: 'SIN DATO' },
   CUMPLE:   { bg: '#d1fae520', color: '#065f46', label: 'CUMPLE' },
   ALERTA:   { bg: '#fef9c320', color: '#92400e', label: 'ALERTA' },
   INCUMPLE: { bg: '#fee2e220', color: '#991b1b', label: 'INCUMPLE' },
@@ -243,29 +275,16 @@ const TAPE_PLACEHOLDER = `Describe el estado de la cartera. Considera incluir:
 • Situaciones especiales: créditos en reestructura, litigio o monitoreo especial
 • Perspectiva: expectativa para el siguiente período de reporte`;
 
-type ReportBlockId = 'payment' | 'aforo' | 'financialCovenants' | 'institutionalLiabilities' | 'loanTape' | 'documentation' | 'opinion';
 
-interface ReportBlockConfig {
-  id: ReportBlockId;
-  label: string;
-  visible: boolean;
-  order: number;
-}
+
+
 
 interface ReportTemplate {
   name: string;
   blocks: ReportBlockConfig[];
 }
 
-const DEFAULT_BLOCKS: ReportBlockConfig[] = [
-  { id: 'payment', label: 'Cobranza', visible: true, order: 10 },
-  { id: 'aforo', label: 'Aforo', visible: true, order: 20 },
-  { id: 'financialCovenants', label: 'Indicadores Financieros', visible: true, order: 30 },
-  { id: 'institutionalLiabilities', label: 'Pasivos Institucionales', visible: true, order: 40 },
-  { id: 'loanTape', label: 'Loan Tape', visible: true, order: 50 },
-  { id: 'documentation', label: 'Documentación', visible: true, order: 60 },
-  { id: 'opinion', label: 'Opinión del Analista', visible: true, order: 70 },
-];
+const DEFAULT_BLOCKS: ReportBlockConfig[] = defaultReportBlocks();
 
 const layoutKey = (clientId: string) => `finmonitor_report_layout_${clientId}`;
 const layoutMigrationKey = (clientId: string) => `finmonitor_report_layout_v2_${clientId}`;
@@ -285,31 +304,7 @@ const frequencyLabels: Record<CovenantMeasurementFrequency, string> = {
   semestral: 'Semestral',
   anual: 'Anual',
 };
-const reportFrequencyStepMonths: Record<CovenantMeasurementFrequency, number> = {
-  mensual: 1,
-  trimestral: 2,
-  semestral: 5,
-  anual: 11,
-};
 
-const normalizeReportBlocks = (saved: unknown): ReportBlockConfig[] => {
-  const byId = new Map(
-    Array.isArray(saved)
-      ? saved
-          .filter((block): block is Partial<ReportBlockConfig> & { id: ReportBlockId } =>
-            !!block && typeof block === 'object' && DEFAULT_BLOCKS.some(defaultBlock => defaultBlock.id === (block as any).id))
-          .map(block => [block.id, block])
-      : [],
-  );
-  return DEFAULT_BLOCKS.map(defaultBlock => {
-    const savedBlock = byId.get(defaultBlock.id);
-    return {
-      ...defaultBlock,
-      visible: typeof savedBlock?.visible === 'boolean' ? savedBlock.visible : defaultBlock.visible,
-      order: typeof savedBlock?.order === 'number' ? savedBlock.order : defaultBlock.order,
-    };
-  });
-};
 
 const normalizeReportTemplates = (saved: unknown): ReportTemplate[] => {
   if (!Array.isArray(saved)) return [];
@@ -323,13 +318,18 @@ const normalizeReportTemplates = (saved: unknown): ReportTemplate[] => {
 };
 
 const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loanTapes, institutionalLiabilities = [], transactions = [], customFields = [], onCustomFieldsChange, onClientUpdate, onClose }) => {
+  const reportRootRef = useRef<HTMLDivElement>(null);
+  const [extrasReady, setExtrasReady] = useState(false);
+  const [extrasFailed, setExtrasFailed] = useState<string[]>([]);
+  const handleExtrasReady = React.useCallback((ready: boolean, failed: string[] = []) => { setExtrasReady(ready); setExtrasFailed(failed); }, []);
+  const [includeDetails, setIncludeDetails] = useState(false);
   const page1Ref = useRef<HTMLDivElement>(null);
   const condRef = useRef<HTMLDivElement>(null);
-  const carteraRef = useRef<HTMLDivElement>(null);
   const elegibilidadRef = useRef<HTMLDivElement>(null);
-  const lineaVidaRef = useRef<HTMLDivElement>(null);
+  const liabilitiesRef = useRef<HTMLDivElement>(null);
   const fiscalBuroRef = useRef<HTMLDivElement>(null);
-  const benchmarkRef = useRef<HTMLDivElement>(null);
+  const [dunReady, setDunReady] = useState(false);
+  const [aforoReady, setAforoReady] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [editOpen, setEditOpen] = useState(true);
   const [reportMode, setReportMode] = useState<'inv' | 'interno'>('inv');
@@ -341,19 +341,44 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const [templateName, setTemplateName] = useState('Mi plantilla');
   const [savedTemplates, setSavedTemplates] = useState<ReportTemplate[]>([]);
   const [showContractFooter, setShowContractFooter] = useState(true);
+  // El monto de capital siempre se captura, pero en el reporte solo sale si se activa.
+  const [showCapitalAmounts, setShowCapitalAmounts] = useState(false);
+  // Estados Financieros: análisis + gráficas, solo gráficas o solo análisis.
+  const [financialView, setFinancialView] = useState<'ambos' | 'graficas' | 'analisis'>('ambos');
   const [selectedReportTransactionId, setSelectedReportTransactionId] = useState('');
   const [covenantMeasurementConfig, setCovenantMeasurementConfig] = useState<CovenantMeasurementConfigMap>({});
   const [reportSettingsLoaded, setReportSettingsLoaded] = useState(false);
+  const [savedMonitoringPeriod, setSavedMonitoringPeriod] = useState('');
   const commercialField = customFields.find(f => f.id === 'commercial_name' || f.label === 'Nombre comercial');
   const commercialName = commercialField?.value || client.name;
 
   // ── Comment state ────────────────────────────────────────────────────────────
   const [condStatuses, setCondStatuses] = useState<Record<string, CondStatus>>({});
   const [condComments, setCondComments] = useState<Record<string, string>>({});
+  // Mes de la bitácora de donde sale cada estatus ('' = sin mes: anotación o estatus general).
+  const [condMonths, setCondMonths] = useState<Record<string, string>>({});
   const [tapeComment, setTapeComment] = useState('');
+  const [reportCommentsLoaded, setReportCommentsLoaded] = useState(false);
+  const [commentError, setCommentError] = useState('');
   const [contractCovenantKeys, setContractCovenantKeys] = useState<string[]>([]);
+  // Pagos de capital: viven en las disposiciones de la transacción (fuente única; ver capitalPayments.ts).
+  const [dispositionsMap, setDispositionsMap] = useState<DispositionMap>({});
+  const [capitalDraft, setCapitalDraft] = useState<CapitalDraft | null>(null);
+  const [capitalError, setCapitalError] = useState('');
+  const [capitalSaving, setCapitalSaving] = useState(false);
 
   useEffect(() => {
+    let alive = true;
+    setDispositionsMap({});
+    db.getClientSetting<DispositionMap>(client.id, transactionDispositionsKey(client.id), {})
+      .then(value => { if (alive) setDispositionsMap(value || {}); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [client.id]);
+
+  useEffect(() => {
+    db.getClientSetting<boolean>(client.id, `finmonitor_report_show_capital_amounts_${client.id}`, false).then(v => setShowCapitalAmounts(v === true));
+    db.getClientSetting<string>(client.id, `finmonitor_report_fin_view_${client.id}`, 'ambos').then(v => setFinancialView(v === 'graficas' || v === 'analisis' ? v : 'ambos'));
     db.getClientSetting<string[]>(client.id, `finmonitor_contract_covs_${client.id}`, []).then(setContractCovenantKeys);
     db.getClientSetting<CovenantMeasurementConfigMap>(client.id, covenantMeasurementKey(client.id), {}).then(setCovenantMeasurementConfig);
   }, [client.id]);
@@ -364,61 +389,72 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   );
   const latest = sortedStatements.length > 0 ? sortedStatements[sortedStatements.length - 1] : null;
   const latestTape = useMemo(() => sortLoanTapesByPeriod<LoanTape_DB>(loanTapes)[0] || null, [loanTapes]);
+  const legacyReportComment = sortLoanTapesByPeriod<LoanTape_DB>(loanTapes).find(tape => String(tape.extractedData?._reportComment || '').trim())?.extractedData?._reportComment || '';
   const tapeAnalysis: StructuredLoanTapeAnalysis | null = useMemo(() => storedAnalysisFor(latestTape, loanTapes), [latestTape, loanTapes]);
   const liabilitiesSummary = useMemo(() => buildLiabilitiesSummary(institutionalLiabilities), [institutionalLiabilities]);
   const liabilityInsights = useMemo(() => buildLiabilitiesInsights(institutionalLiabilities), [institutionalLiabilities]);
-  const liabilityConcentration = useMemo(() => buildLenderConcentration(institutionalLiabilities).slice(0, 5), [institutionalLiabilities]);
+  const liabilityConcentration = useMemo(() => buildLenderConcentration(institutionalLiabilities), [institutionalLiabilities]);
   const liabilityMaturityLadder = useMemo(() => buildMaturityLadder(institutionalLiabilities), [institutionalLiabilities]);
 
   const transactionName = (transactionId?: string) => transactions.find(tx => tx.id === transactionId)?.name || '';
   const scopedFacilityName = (record: { transactionId?: string }) => facilityDisplayName(transactionName(record.transactionId), record);
-  const activeReportTransactionId = selectedReportTransactionId || transactions[0]?.id || '';
+  const activeReportTransactionId = selectedReportTransactionId || defaultReportTransactionId(transactions);
   const selectedReportTransaction = transactions.find(tx => tx.id === activeReportTransactionId);
+  const reportMonitored = isClientMonitored(client) && !selectedReportTransaction?.monitoringPaused;
   const selectedContractLabel = selectedReportTransaction?.name || client.contractName || '—';
   const selectedCreditTypeLabel = selectedReportTransaction?.creditType || (client.creditType || []).join(', ') || 'N/A';
   const selectedCreditLineAmount = selectedReportTransaction?.originalAmount || client.totalCreditValue || 0;
   const selectedCurrency = selectedReportTransaction?.currency || client.currency || 'MXN';
   const canUseSelectedLegacyFallback = canUseLegacyFacilityFallback(activeReportTransactionId, transactions.length);
-  const latestPeriodKey = firstValidMonth(client.lastPeriod, latest?.periodDate, latest?.period, client.reportDate);
-  const monitoringPeriod = latestPeriodKey || monthKey(new Date().toISOString());
+  const latestPeriodKey = firstValidMonth(latest?.periodDate, latest?.period, client.lastPeriod, client.reportDate);
+  const monitoringPeriod = savedMonitoringPeriod || latestPeriodKey || monthKey(new Date().toISOString());
   const aforoPeriodKeys = useMemo(() => monitoringWindow(monitoringPeriod), [monitoringPeriod]);
   const periodLabel = (period: string) => fmtDate(period);
   const covenantsForReport = useMemo(() => {
-    const scopedTypes = new Set(
-      activeReportTransactionId
-        ? covenants
-            .filter(scoped => scoped.transactionId === activeReportTransactionId)
-            .map(scoped => scoped.type)
-        : []
-    );
-    return covenants.filter(c => {
-      if (!activeReportTransactionId) return !c.transactionId;
-      if (c.transactionId === activeReportTransactionId) return true;
-      if (c.transactionId) return false;
-      return !scopedTypes.has(c.type) && canUseSelectedLegacyFallback;
-    });
-  }, [activeReportTransactionId, canUseSelectedLegacyFallback, covenants]);
-  const paymentHistory = useMemo(() => aforoPeriodKeys.map((month, index) => {
+    const financial = financialCovenantsForFacility(covenants.filter(c => c.type === 'financial'), activeReportTransactionId || 'general');
+    const scopedTypes = new Set(covenants.filter(c => c.transactionId === activeReportTransactionId).map(c => c.type));
+    const obligations = covenants.filter(c => c.type !== 'financial' && (
+      !activeReportTransactionId ? !c.transactionId : c.transactionId === activeReportTransactionId ||
+      (!c.transactionId && !scopedTypes.has(c.type) && canUseSelectedLegacyFallback)
+    ));
+    return [...financial, ...obligations].map(c => ({ ...c, monitoringPaused: c.monitoringPaused || !reportMonitored }));
+  }, [activeReportTransactionId, covenants, reportMonitored, canUseSelectedLegacyFallback]);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const reportDispositions = useMemo(() => (activeReportTransactionId ? dispositionsMap[activeReportTransactionId] || [] : []), [activeReportTransactionId, dispositionsMap]);
+  const capitalFromTransaction = hasCapitalPayments(reportDispositions);
+  const reportAmortizations = useMemo(() => facilityAmortizations(reportDispositions, todayIso), [reportDispositions, todayIso]);
+  const reportDispositionsComplete = reportDispositions.length > 0 && reportDispositions.every(d => Number.isFinite(parseFinancialNumber(d.amount, Number.NaN)));
+  const facilityBalance = selectedReportTransaction && reportDispositionsComplete ? facilityUsage(selectedReportTransaction, reportDispositions).outstanding : null;
+  const canCaptureCapital = !!activeReportTransactionId && reportDispositions.length > 0;
+  const facilityDefaultStats = capitalFromTransaction ? defaultStats(reportAmortizations, monthEndDate(monitoringPeriod)) : null;
+  const paymentHistory = useMemo<ReportPaymentRow[]>(() => aforoPeriodKeys.map((month, index) => {
     const byMonth = (client.paymentHistory || []).filter(item => monthKey(item.month) === month);
     const existing = activeReportTransactionId
       ? byMonth.find(item => item.transactionId === activeReportTransactionId) || (canUseSelectedLegacyFallback ? byMonth.find(item => !item.transactionId) : undefined)
       : byMonth[0] || client.paymentHistory?.[index];
-    return existing
+    const row: ReportPaymentRow = existing
       ? { ...existing, month }
       : { month, principalStatus: 'none' as const, interestStatus: 'none' as const, transactionId: activeReportTransactionId || undefined };
-  }), [activeReportTransactionId, aforoPeriodKeys, canUseSelectedLegacyFallback, client.paymentHistory]);
-  const aforoHistory = useMemo(() => aforoPeriodKeys.map(month => {
-    const byMonth = (client.aforoHistory || []).filter(item => monthKey(item.month) === month);
-    const selected = activeReportTransactionId
-      ? byMonth.find(item => item.transactionId === activeReportTransactionId) || (canUseSelectedLegacyFallback ? byMonth.find(item => !item.transactionId) : undefined)
-      : byMonth.find(item => !item.transactionId) || byMonth[0];
-    return selected
-      ? { ...selected, month }
-      : { month, value: '', status: 'warning' as const, transactionId: activeReportTransactionId || undefined };
-  }), [activeReportTransactionId, aforoPeriodKeys, canUseSelectedLegacyFallback, client.aforoHistory]);
+    // El capital de los meses con amortizaciones registradas en la transacción sale de ahí, no de la captura manual.
+    const principal = capitalFromTransaction ? principalForMonth(reportAmortizations, month) : null;
+    return principal
+      ? { ...row, principalStatus: principal.principalStatus, principalAmount: principal.principalAmount.toFixed(2), principalDaysLate: principal.daysLate, capitalFromTransaction: true }
+      : row;
+  }), [activeReportTransactionId, aforoPeriodKeys, canUseSelectedLegacyFallback, client.paymentHistory, capitalFromTransaction, reportAmortizations]);
+  const registeredAforo = aforoCovenantForFacility(covenants, client.id, activeReportTransactionId);
+  const requiredAforo = registeredAforo ? resolveCovenantPeriod(registeredAforo, monitoringPeriod, monitoringPeriod).covenant.threshold : client.aforoRequerido;
+  const aforoHistory = useMemo(() => aforoHistoryForMonths(client.aforoHistory || [], aforoPeriodKeys, activeReportTransactionId, canUseSelectedLegacyFallback, !!registeredAforo), [activeReportTransactionId, aforoPeriodKeys, canUseSelectedLegacyFallback, client.aforoHistory, registeredAforo]);
+  const lastAforo = useMemo(() => lastReportedAforo((client.aforoHistory || []).filter(item => item.transactionId === activeReportTransactionId || (!item.transactionId && canUseSelectedLegacyFallback)), monitoringPeriod), [client.aforoHistory, activeReportTransactionId, canUseSelectedLegacyFallback, monitoringPeriod]);
+  const allScopedAforoHistory = useMemo(() => (client.aforoHistory || []).filter(item => item.transactionId === activeReportTransactionId || (!item.transactionId && canUseSelectedLegacyFallback)), [client.aforoHistory, activeReportTransactionId, canUseSelectedLegacyFallback]);
   const reportPeriods = paymentHistory.map(p => p.month || '').filter(Boolean);
   const reportPeriod = monitoringPeriod || latest?.period || reportPeriods.at(-1) || '—';
-  const financialCovenantBase = useMemo(() => covenantsForReport.filter(c => c.type === 'financial'), [covenantsForReport]);
+  // Corte con estado financiero que se usa para los covenants: el del periodo elegido o el último anterior.
+  const covenantCutPeriod = useMemo(() => {
+    const months = sortedStatements.map(st => firstValidMonth(st.periodDate, st.period)).filter(m => m && m <= monitoringPeriod).sort();
+    return months.at(-1) || '';
+  }, [sortedStatements, monitoringPeriod]);
+  // El aforo no es un indicador financiero del reporte: va en su propia sección (cortes de la pestaña Aforo).
+  const financialCovenantBase = useMemo(() => covenantsForReport.filter(c => c.type === 'financial' && c.formula !== 'aforo:facility'), [covenantsForReport]);
   const covenantTrendById = useMemo(() => {
     const trend = prioritizedLatestCovenantPerformance(financialCovenantBase, sortedStatements, contractCovenantKeys);
     return new Map(trend.map((row, index) => [row.covenantId, { ...row, index }]));
@@ -429,18 +465,15 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     [covenantTrendById, financialCovenantBase]
   );
   const measurementFor = (covenantId: string): CovenantMeasurementConfig => covenantMeasurementConfig[covenantId] || { frequency: 'mensual', startPeriod: '' };
-  const latestStatementMonth = firstValidMonth(latest?.periodDate, latest?.period, client.lastPeriod, client.reportDate) || monitoringPeriod;
-  const covenantPeriodsForFrequency = (frequency: CovenantMeasurementFrequency) => {
-    const step = reportFrequencyStepMonths[frequency];
-    return Array.from({ length: 6 }, (_, index) => addMonths(latestStatementMonth, -(step * index)));
-  };
+  // Las columnas arrancan en el último corte con estado financiero (aunque el reporte sea de un mes posterior).
+  const covenantPeriodsForFrequency = (frequency: CovenantMeasurementFrequency) => reportMonitoringPeriods(covenantCutPeriod || monitoringPeriod, frequency);
   const covenantFrequencyGroups = useMemo(() => (['mensual', 'trimestral', 'semestral', 'anual'] as CovenantMeasurementFrequency[])
     .map(frequency => ({
       frequency,
       covenants: financialCovenants.filter(cov => measurementFor(cov.id).frequency === frequency),
       periods: covenantPeriodsForFrequency(frequency),
     }))
-    .filter(group => group.covenants.length > 0), [covenantMeasurementConfig, financialCovenants, latestStatementMonth]);
+    .filter(group => group.covenants.length > 0), [covenantMeasurementConfig, financialCovenants, monitoringPeriod]);
   const statementByMonth = useMemo(() => new Map(
     sortedStatements.map(statement => [firstValidMonth(statement.periodDate, statement.period), statement])
   ), [sortedStatements]);
@@ -451,14 +484,16 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       group.covenants.forEach(cov => {
         group.periods.forEach(period => {
           const statement = statementByMonth.get(monthKey(period));
-          if (statement) evaluations.set(`${cov.id}:${period}`, evaluateCovenant(cov, [statement]));
+          const result = reportCovenantEvaluation(cov, period, sortedStatements, allScopedAforoHistory);
+          evaluations.set(`${cov.id}:${period}`, measurementFor(cov.id).startPeriod && period < measurementFor(cov.id).startPeriod ? { value: null, status: 'NO_APLICA' } : { value: result.value, status: result.status.toUpperCase() as CondStatus });
         });
       });
     });
     return evaluations;
-  }, [covenantFrequencyGroups, statementByMonth]);
-  const hacerCovenants = useMemo(() => covenantsForReport.filter(c => c.type === 'hacer'), [covenantsForReport]);
-  const noHacerCovenants = useMemo(() => covenantsForReport.filter(c => c.type === 'noHacer'), [covenantsForReport]);
+  }, [covenantFrequencyGroups, statementByMonth, covenantMeasurementConfig, sortedStatements, allScopedAforoHistory]);
+  // Solo las obligaciones de la facility del reporte (o las generales del cliente si la facility no tiene propias).
+  const hacerCovenants = useMemo(() => covenantsForReport.filter(c => c.type === 'hacer').map(c => ({ ...c, monitoringPaused: c.monitoringPaused || !isClientMonitored(client) })), [covenantsForReport, client.status]);
+  const noHacerCovenants = useMemo(() => covenantsForReport.filter(c => c.type === 'noHacer').map(c => ({ ...c, monitoringPaused: c.monitoringPaused || !isClientMonitored(client) })), [covenantsForReport, client.status]);
   const condCovenants = useMemo(() => [...hacerCovenants, ...noHacerCovenants], [hacerCovenants, noHacerCovenants]);
 
   const updateCommercialName = async (value: string) => {
@@ -489,7 +524,8 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       db.getClientSetting<boolean>(client.id, contractFooterKey(client.id), true),
       db.getClientSetting<boolean>(client.id, layoutMigrationKey(client.id), false),
       db.getClientSetting<string>(client.id, selectedReportTransactionKey(client.id), ''),
-    ]).then(([savedBlocks, templates, showFooter, migratedLayout, savedTransactionId]) => {
+      db.getClientSetting<string>(client.id, `finmonitor_report_period_${client.id}`, ''),
+    ]).then(([savedBlocks, templates, showFooter, migratedLayout, savedTransactionId, savedPeriod]) => {
       if (cancelled) return;
       const normalized = normalizeReportBlocks(savedBlocks);
       const recoveredBlocks = migratedLayout
@@ -498,13 +534,12 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       setBlocks(recoveredBlocks);
       setSavedTemplates(normalizeReportTemplates(templates));
       setShowContractFooter(showFooter !== false);
-      const nextTransactionId = savedTransactionId && transactions.some(tx => tx.id === savedTransactionId)
-        ? savedTransactionId
-        : transactions[0]?.id || '';
+      const nextTransactionId = defaultReportTransactionId(transactions, savedTransactionId);
       setSelectedReportTransactionId(nextTransactionId);
       if (nextTransactionId !== savedTransactionId) {
         void db.setClientSetting(client.id, selectedReportTransactionKey(client.id), nextTransactionId);
       }
+      setSavedMonitoringPeriod(firstValidMonth(savedPeriod));
       setReportSettingsLoaded(true);
       if (!migratedLayout) {
         void db.setClientSetting(client.id, layoutMigrationKey(client.id), true);
@@ -549,44 +584,74 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     if (template) setBlocks(template.blocks);
   };
 
-  // Load saved comments from DB
+  // Export only after saved comments and condition annotations are available.
   useEffect(() => {
-    if (latestTape?.extractedData?._reportComment) {
-      setTapeComment(latestTape.extractedData._reportComment);
-    }
-    const loadAnnotations = async () => {
+    let active = true;
+    setReportCommentsLoaded(false);
+    setCommentError('');
+    Promise.all([
+      db.getClientSetting<string>(client.id, `finmonitor_report_comment_${client.id}`, legacyReportComment),
+      Promise.all(condCovenants.map(async cov => ({ id: cov.id, annotations: await db.getAnnotations(cov.id) }))),
+      loadComplianceLog(client.id),
+    ]).then(([comment, records, compliance]) => {
+      if (!active) return;
       const comments: Record<string, string> = {};
       const statuses: Record<string, CondStatus> = {};
-      for (const cov of condCovenants) {
-        const anns = await db.getAnnotations(cov.id);
-        if (anns.length > 0) {
-          const last = anns[anns.length - 1];
-          // Annotations prefixed "STATUS:X|" carry a status override
-          const match = last.text.match(/^STATUS:(CUMPLE|INCUMPLE|ALERTA)\|(.*)$/s);
-          if (match) {
-            statuses[cov.id] = match[1] as CondStatus;
-            comments[cov.id] = match[2].trim();
-          } else {
-            comments[cov.id] = last.text;
-          }
+      const months: Record<string, string> = {};
+      records.forEach(({ id, annotations }) => {
+        // Estatus del mes del reporte; si no hay captura ese mes, el último mes capturado antes (se muestra cuál).
+        const capturedMonth = Object.keys(compliance[id] || {}).filter(m => m <= monitoringPeriod).sort().at(-1);
+        const monthly = capturedMonth ? compliance[id][capturedMonth] : undefined;
+        if (monthly && capturedMonth) {
+          statuses[id] = monthly.status === 'na' ? 'NO_APLICA' : monthly.status.toUpperCase() as CondStatus;
+          comments[id] = monthly.reason || monthly.certificate || '';
+          months[id] = capturedMonth;
+          return;
         }
-      }
+        const last = annotations.at(-1);
+        const match = last?.text.match(/^STATUS:(CUMPLE|INCUMPLE|ALERTA|SIN_DATO|NO_APLICA)\|(.*)$/s);
+        if (match) { statuses[id] = match[1] as CondStatus; comments[id] = match[2].trim(); }
+        else if (last) comments[id] = last.text;
+        if (!statuses[id]) {
+          const general = condCovenants.find(c => c.id === id)?.complianceStatus;
+          if (general === 'cumple' || general === 'incumple') statuses[id] = general.toUpperCase() as CondStatus;
+        }
+      });
+      setCondMonths(months);
+      setTapeComment(comment);
       setCondStatuses(statuses);
       setCondComments(comments);
-    };
-    loadAnnotations();
-  }, [covenants, loanTapes]);
+      setReportCommentsLoaded(true);
+    }).catch(() => { if (active) setCommentError('No se pudieron cargar los comentarios. Recarga el reporte antes de exportar.'); });
+    return () => { active = false; };
+  }, [client.id, legacyReportComment, condCovenants, monitoringPeriod]);
 
-  // Save tape comment on blur
+  // Borradores editables desde el panel del reporte: comentario de la línea (client.opinion) y comentarios de documentos.
+  // Bitácora de comentarios por línea y periodo (lineComments.ts): el del analista va al reporte; las notas internas no.
+  const [lineComments, setLineComments] = useState<LineComment[]>([]);
+  const [lineCommentsLoaded, setLineCommentsLoaded] = useState(false);
+  const [analystDraft, setAnalystDraft] = useState('');
+  const [internalDraft, setInternalDraft] = useState('');
+  const [docDrafts, setDocDrafts] = useState(client.documentation || []);
+  const [newDoc, setNewDoc] = useState({ name: '', date: '', periodicity: 'Mensual', isCompliant: true });
+  useEffect(() => {
+    let active = true;
+    setLineCommentsLoaded(false);
+    loadLineComments(client.id).then(list => { if (active) { setLineComments(list); setLineCommentsLoaded(true); } }).catch(() => { if (active) setLineCommentsLoaded(true); });
+    return () => { active = false; };
+  }, [client.id]);
+  useEffect(() => { setDocDrafts(client.documentation || []); }, [client.id, client.documentation]);
+  const commentAuthor = client.analystName || 'Analista';
+  const persistLineComments = (next: LineComment[]) => { setLineComments(next); void saveLineComments(client.id, next); };
+  const saveDocs = (next: typeof docDrafts) => { setDocDrafts(next); onClientUpdate({ documentation: next }); };
+
   const handleTapeCommentBlur = async () => {
-    if (!latestTape) return;
-    const updated = { ...(latestTape.extractedData || {}), _reportComment: tapeComment };
-    await db.updateLoanTape(latestTape.id, { extractedData: updated });
+    await db.setClientSetting(client.id, `finmonitor_report_comment_${client.id}`, tapeComment);
   };
 
   // Save condition comment + status as annotation on blur
   const handleCondBlur = async (covId: string) => {
-    const status = condStatuses[covId] || 'CUMPLE';
+    const status = condStatuses[covId] || 'SIN_DATO';
     const comment = condComments[covId] || '';
     if (!comment.trim()) return;
     await db.addAnnotation({
@@ -620,7 +685,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   };
 
   const exportReportPNG = async () => {
-    if (!page1Ref.current) return;
+    if (!page1Ref.current || !reportSettingsLoaded || !reportCommentsLoaded) return;
     const { default: html2canvas } = await import('html2canvas');
     const width = Math.max(page1Ref.current.scrollWidth, page1Ref.current.offsetWidth, 794);
     const height = Math.max(page1Ref.current.scrollHeight, page1Ref.current.offsetHeight, 1123);
@@ -642,7 +707,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   };
 
   const updateMonitoringPeriod = (period: string) => {
-    onClientUpdate({ lastPeriod: monthKey(period) });
+    const month = monthKey(period);
+    setSavedMonitoringPeriod(month);
+    void db.setClientSetting(client.id, `finmonitor_report_period_${client.id}`, month);
+    onClientUpdate({ lastPeriod: month });
   };
 
   const updatePaymentPeriod = (month: string, updates: Partial<Client['paymentHistory'][number]>) => {
@@ -665,7 +733,77 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     onClientUpdate({ paymentHistory: next });
   };
 
+  // Guarda en la transacción (relee la llave para no pisar cambios hechos en otra vista) y recalcula lo que el
+  // cliente guarda como resumen: saldo actual (si todas sus facilities tienen disposiciones completas) y atraso 12m.
+  const saveCapitalChange = async (change: (list: FacilityDisposition[]) => FacilityDisposition[], months: string[]) => {
+    const txId = activeReportTransactionId;
+    if (!txId) throw new Error('Selecciona la facility del reporte.');
+    const latestMap = await db.getClientSetting<DispositionMap>(client.id, transactionDispositionsKey(client.id), {}, { strict: true });
+    const nextMap: DispositionMap = { ...(latestMap || {}), [txId]: change((latestMap || {})[txId] || []) };
+    await db.setClientSetting(client.id, transactionDispositionsKey(client.id), nextMap);
+    setDispositionsMap(nextMap);
+
+    const updates: Partial<Client> = {};
+    // La captura manual de capital de esos meses queda reemplazada por la transacción.
+    const touched = new Set(months.map(m => monthKey(m)));
+    const history = client.paymentHistory || [];
+    if (history.some(r => r.transactionId === txId && touched.has(monthKey(r.month)) && (r.principalStatus !== 'none' || r.principalAmount))) {
+      updates.paymentHistory = history.map(r => r.transactionId === txId && touched.has(monthKey(r.month))
+        ? (({ principalAmount: _drop, ...rest }) => ({ ...rest, principalStatus: 'none' as const }))(r)
+        : r);
+    }
+    const lines = transactions.map(tx => ({ tx, list: nextMap[tx.id] || [] }));
+    const complete = lines.length > 0 && lines.every(({ list }) => list.length > 0 && list.every(d => Number.isFinite(parseFinancialNumber(d.amount, Number.NaN))));
+    const oneCurrency = new Set(transactions.map(tx => tx.currency || client.currency)).size === 1;
+    if (complete && oneCurrency) updates.currentDue = Math.round(lines.reduce((sum, { tx, list }) => sum + facilityUsage(tx, list).outstanding, 0) * 100) / 100;
+    const allAmortizations = lines.flatMap(({ list }) => facilityAmortizations(list, todayIso));
+    if (lines.some(({ list }) => hasCapitalPayments(list))) {
+      const stats = defaultStats(allAmortizations, todayIso);
+      updates.defaultFrequency12m = stats.count;
+      updates.maxDefaultDays = stats.maxDays;
+      updates.maxDefaultAmount = stats.maxAmount;
+    }
+    if (Object.keys(updates).length) onClientUpdate(updates);
+  };
+
+  const openCapitalDraft = (month: string, amortization?: Amortization) => {
+    setCapitalError('');
+    if (amortization) {
+      const single = amortization.parts.length === 1 ? amortization.parts[0].dispositionId : '';
+      setCapitalDraft({ month, key: amortization.key, dispositionId: single, amount: amortization.amount.toFixed(2), dueDate: amortization.dueDate, paidAt: amortization.paidAt || '', notes: amortization.notes });
+    } else {
+      setCapitalDraft({ month, dispositionId: '', amount: '', dueDate: monthEndDate(month), paidAt: '', notes: '' });
+    }
+  };
+
+  const submitCapitalDraft = async () => {
+    if (!capitalDraft) return;
+    setCapitalSaving(true); setCapitalError('');
+    try {
+      const draft = capitalDraft;
+      const amount = parseFinancialNumber(draft.amount, Number.NaN);
+      // Valida antes de escribir; la escritura vuelve a aplicar el cambio sobre lo más reciente.
+      upsertAmortization(reportDispositions, { dueDate: draft.dueDate, amount, paidAt: draft.paidAt || undefined, dispositionId: draft.dispositionId || undefined }, draft.key);
+      await saveCapitalChange(list => upsertAmortization(list, {
+        dueDate: draft.dueDate, amount, paidAt: draft.paidAt || undefined, dispositionId: draft.dispositionId || undefined, source: 'reporte', notes: draft.notes,
+      }, draft.key), [draft.month, draft.dueDate]);
+      setCapitalDraft(null);
+    } catch (e: any) {
+      setCapitalError(e?.message || String(e));
+    } finally {
+      setCapitalSaving(false);
+    }
+  };
+
+  const deleteAmortization = async (amortization: Amortization) => {
+    if (!window.confirm(`¿Quitar la amortización exigible el ${fmtDay(amortization.dueDate)} por ${fmtCents(amortization.amount)}? El saldo de la facility se recalcula.`)) return;
+    setCapitalError('');
+    try { await saveCapitalChange(list => removeAmortization(list, amortization.key), [amortization.dueDate]); }
+    catch (e: any) { setCapitalError(e?.message || String(e)); }
+  };
+
   const updateAforoPeriod = (month: string, updates: Partial<Client['aforoHistory'][number]>) => {
+    updates = { ...updates, evaluated: undefined };
     const next = [...(client.aforoHistory || [])];
     const targetTransactionId = activeReportTransactionId || updates.transactionId || '';
     const idx = next.findIndex(item =>
@@ -694,86 +832,90 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     const month = addMonths(monitoringPeriod, 1);
     onClientUpdate({
       paymentHistory: [...(client.paymentHistory || []), { month, principalStatus: 'none', interestStatus: 'none', transactionId: activeReportTransactionId || undefined }],
-      aforoHistory: [...(client.aforoHistory || []), { month, value: '', status: 'warning', transactionId: activeReportTransactionId || undefined }],
+      aforoHistory: registeredAforo ? [...(client.aforoHistory || []), { month, value: '', status: 'warning', transactionId: activeReportTransactionId || undefined }] : client.aforoHistory || [],
       lastPeriod: month,
     });
   };
 
-  const renderPageToPDF = async (
-    el: HTMLElement,
-    pdf: { addPage: () => void; addImage: (...args: any[]) => void },
-    html2canvas: typeof import('html2canvas').default,
-    addNewPage = false,
-  ) => {
-    const PAGE_W = 210, PAGE_H = 297;
-    const width = Math.max(el.scrollWidth, el.offsetWidth, el.getBoundingClientRect().width, 794);
-    const height = Math.max(el.scrollHeight, el.offsetHeight, el.getBoundingClientRect().height, 1);
-    const canvas = await html2canvas(el, {
-      scale: 2, useCORS: true, logging: false, backgroundColor: '#ffffff',
-      imageTimeout: 0,
-      width,
-      height,
-      windowWidth: width,
-      windowHeight: height,
-      scrollX: 0, scrollY: 0, onclone: (d) => sanitizeColors(d),
-    });
-    const pagePxHeight = Math.floor((canvas.width * PAGE_H) / PAGE_W);
-    let sourceY = 0;
-    let firstSlice = true;
-
-    while (sourceY < canvas.height) {
-      const sliceHeight = Math.min(pagePxHeight, canvas.height - sourceY);
-      if (sliceHeight <= 0) break;
-      const pageCanvas = document.createElement('canvas');
-      pageCanvas.width = canvas.width;
-      pageCanvas.height = sliceHeight;
-      const ctx = pageCanvas.getContext('2d');
-      if (!ctx) break;
-
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-      ctx.drawImage(canvas, 0, sourceY, canvas.width, sliceHeight, 0, 0, canvas.width, sliceHeight);
-
-      if (addNewPage || !firstSlice) pdf.addPage();
-      const imgData = pageCanvas.toDataURL('image/jpeg', 0.95);
-      const imgHeight = (sliceHeight * PAGE_W) / canvas.width;
-      pdf.addImage(imgData, 'JPEG', 0, 0, PAGE_W, imgHeight);
-
-      sourceY += sliceHeight;
-      firstSlice = false;
-    }
+  // El comentario completo puede ser muy largo: la portada lleva un resumen y el texto íntegro va en su propia sección.
+  // Comentario del analista de la línea y el periodo del reporte; sin bitácora aún, se respeta la opinión histórica del cliente.
+  const currentAnalystComment = analystCommentFor(lineComments, activeReportTransactionId || '', monitoringPeriod);
+  // (La exportación espera a que cargue la bitácora, así que el PDF nunca sale con la opinión si ya hay comentarios.)
+  const legacyOpinion = lineComments.length === 0 ? (client.opinion || '').trim() : '';
+  const reportComment = useMemo(() => {
+    const analyst = (currentAnalystComment?.text || legacyOpinion).trim();
+    const cartera = tapeComment.trim();
+    return { analyst, cartera, full: [analyst, cartera].filter(Boolean).join('\n\n') };
+  }, [currentAnalystComment, legacyOpinion, tapeComment]);
+  useEffect(() => { setAnalystDraft(currentAnalystComment?.text ?? legacyOpinion); }, [currentAnalystComment?.id, currentAnalystComment?.text, legacyOpinion, activeReportTransactionId, monitoringPeriod]);
+  const saveAnalystComment = (text: string) => {
+    if (text === (currentAnalystComment?.text ?? legacyOpinion)) return;
+    persistLineComments(upsertAnalystComment(lineComments, { transactionId: activeReportTransactionId || '', period: monitoringPeriod, text, author: commentAuthor }));
   };
+  const lineHistory = sortLineComments(lineComments.filter(c => (c.transactionId || '') === (activeReportTransactionId || '')));
+
+  // Motivo por el que todavía no se puede exportar; se muestra junto al botón en vez de ignorar el clic.
+  const exportBlocker = commentError
+    || (!reportSettingsLoaded ? 'Cargando la configuración del reporte…'
+      : !reportCommentsLoaded || !lineCommentsLoaded ? 'Cargando comentarios y estatus de condiciones…'
+        : !extrasReady ? 'Cargando secciones adicionales…'
+          : blockVisible('dun') && !dunReady ? 'Cargando la conciliación DUN / Buró…'
+          : blockVisible('aforo') && !aforoReady ? 'Cargando el aforo…'
+            : '');
+  const [exportMessage, setExportMessage] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null);
+  // Enlace al último PDF: si el navegador bloquea la descarga automática, el usuario lo baja con un clic.
+  const [pdfLink, setPdfLink] = useState<{ url: string; filename: string } | null>(null);
+  useEffect(() => () => { if (pdfLink) URL.revokeObjectURL(pdfLink.url); }, [pdfLink]);
 
   const exportPDF = async () => {
     if (isExporting) return;
+    if (exportBlocker) { setExportMessage({ tone: 'error', text: `Aún no se puede exportar: ${exportBlocker}` }); return; }
     setIsExporting(true);
+    setExportMessage(null);
     try {
-      const [{ default: html2canvas }, { default: JsPDF }] = await Promise.all([
-        import('html2canvas'),
-        import('jspdf'),
-      ]);
-      const pdf = new JsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait', compress: true });
-      if (page1Ref.current) await renderPageToPDF(page1Ref.current, pdf, html2canvas, false);
-      if (condRef.current && (hacerCovenants.length > 0 || noHacerCovenants.length > 0)) {
-        await renderPageToPDF(condRef.current, pdf, html2canvas, true);
-      }
-      if (carteraRef.current) await renderPageToPDF(carteraRef.current, pdf, html2canvas, true);
-      if (elegibilidadRef.current) await renderPageToPDF(elegibilidadRef.current, pdf, html2canvas, true);
-      if (lineaVidaRef.current) await renderPageToPDF(lineaVidaRef.current, pdf, html2canvas, true);
-      if (fiscalBuroRef.current) await renderPageToPDF(fiscalBuroRef.current, pdf, html2canvas, true);
-      if (benchmarkRef.current) await renderPageToPDF(benchmarkRef.current, pdf, html2canvas, true);
+      const { exportReportPdf } = await import('../../lib/reportPdf');
+      const pages = [
+        ...(page1Ref.current ? [page1Ref.current] : []),
+        ...(Array.from(reportRootRef.current?.querySelectorAll('.pdf-page[data-report-block]') || []) as HTMLElement[])
+          .filter(page => page !== page1Ref.current)
+          .sort((a, b) => block(a.dataset.reportBlock as ReportBlockId).order - block(b.dataset.reportBlock as ReportBlockId).order),
+      ];
       const now = new Date();
       const ds = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-      pdf.save(`${ds} - Reporte Monitoreo - ${client.name}.pdf`);
+      const safeName = (client.name || 'Cliente').replace(/[\\/:*?"<>|]+/g, ' ').trim();
+      const filename = `${ds} - Axcess Brief - ${safeName}.pdf`;
+      const { pageCount, blob } = await exportReportPdf({
+        pages,
+        filename,
+        output: 'blob',
+        footerLeft: `Axcess Brief · ${commercialName} · Periodo ${periodLabel(reportPeriod)}`,
+        signature: [
+          { label: 'Analista responsable', value: client.analystName || 'No asignado', accent: true },
+          { label: 'Fecha de reporte', value: fmtDate(client.reportDate) },
+          ...(showContractFooter ? [{ label: 'Contrato', value: selectedContractLabel }] : []),
+        ],
+        title: `Axcess Brief · ${commercialName} · ${periodLabel(reportPeriod)}`,
+      });
+      if (!blob) throw new Error('El generador no devolvió el archivo.');
+      const url = URL.createObjectURL(blob);
+      setPdfLink({ url, filename });
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setExportMessage({ tone: 'ok', text: `PDF generado (${pageCount} ${pageCount === 1 ? 'página' : 'páginas'}, ${(blob.size / 1048576).toFixed(2)} MB). Si no se descargó solo, usa el enlace:` });
     } catch (err) {
       console.error('PDF export error:', err);
-      alert('Error al generar el PDF. Intente de nuevo.');
+      setExportMessage({ tone: 'error', text: `No se pudo generar el PDF: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
       setIsExporting(false);
     }
   };
 
   const exportExcel = async () => {
+    if (!reportSettingsLoaded || !reportCommentsLoaded || !extrasReady) return;
     try {
     const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
@@ -818,9 +960,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
 
     if (aforoHistory.length > 0) {
       const rows: (string | number)[][] = [
-        ['Aforo requerido', ...aforoHistory.map(() => fmtAforoValue(client.aforoRequerido || ''))],
+        ['Aforo requerido', ...aforoHistory.map(() => fmtAforoValue(requiredAforo || ''))],
         ['Aforo observado', ...aforoHistory.map(a => fmtAforoValue(a.value))],
-        ['Estado', ...aforoHistory.map(a => a.status)],
+        ['Estado', ...aforoHistory.map(a => aforoMissingAsBreach(a) ? 'Sin dato · incumple' : hasEvaluatedAforo(a) ? (reportMode === 'interno' ? a.status : investorAforoMark(a, requiredAforo)) : 'Sin dato')],
         ['Facility', ...aforoHistory.map(a => scopedFacilityName(a))],
       ];
       XLSX.utils.book_append_sheet(wb, sheetFromRows(rows), 'Aforo');
@@ -831,6 +973,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         ['Concepto', ...paymentHistory.map(item => periodLabel(item.month))],
         ['Capital estado', ...paymentHistory.map(item => item.principalStatus)],
         ['Capital monto', ...paymentHistory.map(item => item.principalAmount ? fmtMoney(item.principalAmount, client.currency || 'MXN') : '')],
+        ['Capital días de atraso', ...paymentHistory.map(item => item.capitalFromTransaction ? item.principalDaysLate || 0 : '')],
         ['Intereses estado', ...paymentHistory.map(item => item.interestStatus)],
         ['Intereses monto', ...paymentHistory.map(item => item.interestAmount ? fmtMoney(item.interestAmount, client.currency || 'MXN') : '')],
         ['Facility', ...paymentHistory.map(item => scopedFacilityName(item))],
@@ -1025,7 +1168,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           rows.push([
             cov.name,
             scopedFacilityName(cov),
-            fmtCovenantThreshold(cov),
+            formatCovenantRequirementAt(cov, covenantCutPeriod || monitoringPeriod),
             ...group.periods.map(period => {
               const statement = statementForMonth(period);
               if (!statement) return 'NA';
@@ -1158,7 +1301,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           const groupPeriodSet = new Set(group.periods);
           const actualSourceRow = sourceRowNumber;
           const limitSourceRow = sourceRowNumber + 1;
-          const threshold = parseFinancialNumber(cov.threshold, Number.NaN);
+          const threshold = resolveCovenantThreshold(cov) ?? Number.NaN;
           const facility = scopedFacilityName(cov);
           const values = periods.map(period => {
             if (!groupPeriodSet.has(period)) return '';
@@ -1191,7 +1334,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           });
           const statusFormulaStrings = periods.map((_, i) => {
             const col = xlCol(firstPeriodCol + i);
-            return cov.operator === 'none' || !Number.isFinite(threshold) ? '=""' : `=${compareFormula(`${col}${realRow}`, `${col}${limitRow}`, cov.operator)}`;
+            return cov.monitoringPaused ? '="SIN MONITOREO"' : cov.operator === 'none' || !Number.isFinite(threshold) ? '=""' : `=${compareFormula(`${col}${realRow}`, `${col}${limitRow}`, cov.operator)}`;
           });
           calcRows.push([cov.name, facility, 'Real', cov.formula || cov.name, 'Cov Datos', ...realFormulaStrings.map(formula => fcell(formula))]);
           calcRows.push([cov.name, facility, `Limite ${opLabel(cov.operator) || 'N/A'}`, Number.isFinite(threshold) ? cov.threshold : 'N/A', 'Cov Datos', ...limitFormulaStrings.map(formula => fcell(formula))]);
@@ -1273,6 +1416,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       XLSX.utils.book_append_sheet(wb, sheetFromRows(pasivosConcentracion), 'Pasivos Analisis');
     }
 
+    const canvasPages = (Array.from(reportRootRef.current?.querySelectorAll('.pdf-page') || []) as HTMLElement[])
+      .sort((a, b) => Number(a.dataset.reportBlock ? block(a.dataset.reportBlock as ReportBlockId).order : -1) - Number(b.dataset.reportBlock ? block(b.dataset.reportBlock as ReportBlockId).order : -1));
+    const canvasRows = canvasPages.flatMap(page => [[page.dataset.reportBlock ? block(page.dataset.reportBlock as ReportBlockId).label : 'Primera página'], ...Array.from(page.querySelectorAll('h1,h2,h3,p,tr')).map(node => node.tagName === 'TR' ? Array.from(node.querySelectorAll('th,td')).map(cell => cell.textContent || '') : [node.textContent || '']), []]);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(canvasRows), 'Canvas completo');
     XLSX.writeFile(wb, `Reporte_Monitoreo_${safeClientName}.xlsx`);
     } catch (err) {
       console.error('Excel export error:', err);
@@ -1301,8 +1448,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     marginBottom: 4,
   };
 
-  const ReportFooter = () => (
-    <div style={{ position: 'absolute', left: 44, right: 44, bottom: 24, display: 'grid', gridTemplateColumns: showContractFooter ? '1fr 1fr 1fr' : '1fr 1fr', gap: 12, borderTop: '2px solid #0018E6', paddingTop: 12, backgroundColor: '#ffffff' }}>
+  // En el PDF este bloque se dibuja al pie de CADA hoja (exportReportPdf → signature), así que aquí se omite.
+  const ReportFooter = ({ firstPage = false }: { firstPage?: boolean }) => (
+    <div data-pdf-skip="" style={{ position: 'relative', order: 1000, marginTop: firstPage ? 'auto' : 24, width: '100%', display: 'grid', gridTemplateColumns: showContractFooter ? '1fr 1fr 1fr' : '1fr 1fr', gap: 12, borderTop: '2px solid #0018E6', paddingTop: 12, backgroundColor: '#ffffff' }}>
       <div style={{ ...vccCol, textAlign: 'center' }}>
         <p style={{ fontSize: 8, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#94a3b8', margin: 0 }}>Analista Responsable</p>
         <p style={{ fontSize: 12, fontWeight: 900, color: '#0066E6', margin: '2px 0 0 0' }}>{client.analystName || 'No asignado'}</p>
@@ -1321,24 +1469,35 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const StatusPill = ({ status }: { status: CondStatus }) => {
     const s = STATUS_STYLE[status];
     return (
-      <span style={{ backgroundColor: s.bg, color: s.color, padding: '2px 8px', borderRadius: 4, fontSize: 8, fontWeight: 900, border: `1px solid ${s.color}40` }}>
+      <span style={{ backgroundColor: s.bg, color: s.color, padding: '2px 4px', borderRadius: 4, fontSize: 7, fontWeight: 900, whiteSpace: 'nowrap', display: 'inline-block', border: `1px solid ${s.color}40` }}>
         {s.label}
       </span>
     );
   };
 
-  const pageClass = 'pdf-page bg-white w-[210mm] p-[8mm] relative text-slate-800';
+  const pageClass = 'pdf-page text-slate-800';
+  const reportPageStyle: React.CSSProperties = {
+    width: 794, flexShrink: 0, backgroundColor: '#ffffff', padding: '32px 36px',
+    fontFamily: 'Arial, Helvetica, sans-serif', boxSizing: 'border-box', position: 'relative',
+    color: '#1e293b', lineHeight: 1.45, overflowWrap: 'anywhere',
+  };
 
   return (
-    <div className="bg-slate-100 min-h-screen py-10 px-4 flex flex-col items-center gap-6">
+    <div ref={reportRootRef} className="bg-slate-100 min-h-screen py-10 px-4 flex flex-col items-center gap-6">
+      {commentError && <p role="alert" className="text-sm text-rose-700 print:hidden">{commentError}</p>}
+      <label className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 print:hidden">
+        <input type="checkbox" checked={includeDetails} onChange={e => setIncludeDetails(e.target.checked)} />
+        Incluir tablas de detalle después de las gráficas
+      </label>
       {/* Toolbar */}
       <div className="flex flex-col items-center gap-3 print:hidden">
-        <div className="flex gap-3 items-center">
+        <div className="flex flex-wrap justify-center gap-3 items-center">
           <button onClick={onClose} className="bg-white text-slate-600 px-5 py-2 rounded-xl font-bold shadow-sm hover:bg-slate-50 transition-all border border-slate-200">
             Volver al Tablero
           </button>
           <button
             onClick={exportExcel}
+            disabled={!reportSettingsLoaded || !reportCommentsLoaded || !extrasReady}
             className="flex items-center gap-2 bg-white border border-slate-200 text-slate-700 font-bold px-4 py-2.5 rounded-xl text-sm hover:bg-slate-50 transition-all"
           >
             <FileSpreadsheet className="w-4 h-4" />
@@ -1346,18 +1505,32 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           </button>
           <button
             onClick={exportPDF}
-            disabled={isExporting}
-            className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-400 text-white font-bold px-4 py-2.5 rounded-xl text-sm transition-all"
+            disabled={isExporting || !!exportBlocker}
+            title={exportBlocker || 'Descargar el reporte en PDF (A4)'}
+            className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-400 disabled:cursor-wait text-white font-bold px-4 py-2.5 rounded-xl text-sm transition-all"
           >
             <Download className="w-4 h-4" />
-            {isExporting ? 'Generando PDF...' : 'Exportar PDF'}
+            {isExporting ? 'Generando PDF...' : exportBlocker ? 'Preparando reporte...' : 'Exportar PDF'}
           </button>
           <button onClick={exportReportPNG} className="flex items-center gap-2 bg-white border border-slate-200 text-slate-700 font-bold px-4 py-2.5 rounded-xl text-sm hover:bg-slate-50 transition-all">
             <ImageDown className="w-4 h-4" />
             Exportar PNG
           </button>
         </div>
-        <div className="flex gap-3 bg-white p-2 rounded-2xl shadow-sm border border-slate-200 items-center">
+        {(exportBlocker || exportMessage) && (
+          <p role={exportMessage?.tone === 'error' ? 'alert' : 'status'} className={`text-xs font-bold ${exportMessage?.tone === 'error' || (!exportMessage && commentError) ? 'text-rose-700' : exportMessage?.tone === 'ok' ? 'text-emerald-700' : 'text-slate-500'}`}>
+            {exportMessage?.text || exportBlocker}
+            {exportMessage?.tone === 'ok' && pdfLink && (
+              <a href={pdfLink.url} download={pdfLink.filename} className="ml-2 underline text-indigo-700">Descargar PDF</a>
+            )}
+          </p>
+        )}
+        {extrasFailed.length > 0 && (
+          <p role="alert" className="text-xs font-bold text-amber-700">
+            No cargaron estas secciones y saldrán con aviso en el PDF: {extrasFailed.map(id => blocks.find(b => b.id === id)?.label || id).join(', ')}. Reintenta o exclúyelas del reporte.
+          </p>
+        )}
+        <div className="flex flex-wrap justify-center gap-3 bg-white p-2 rounded-2xl shadow-sm border border-slate-200 items-center max-w-5xl">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Facility del reporte:</span>
           <select
             value={activeReportTransactionId}
@@ -1368,7 +1541,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             {transactions.length === 0 ? (
               <option value="">Sin facilities registradas</option>
             ) : (
-              transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}</option>)
+              transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}{tx.monitoringPaused ? ' · Sin monitoreo (terminada)' : ' · En monitoreo'}</option>)
             )}
           </select>
           <label className="flex items-center gap-2 px-2">
@@ -1376,7 +1549,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest whitespace-nowrap">Contrato en reporte</span>
           </label>
         </div>
-        <div className="flex gap-3 bg-white p-2 rounded-2xl shadow-sm border border-slate-200 items-center">
+        <div className="flex flex-wrap justify-center gap-3 bg-white p-2 rounded-2xl shadow-sm border border-slate-200 items-center max-w-5xl">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Versión:</span>
           <button onClick={() => setReportMode('interno')}
             className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase transition-all ${reportMode === 'interno' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-400'}`}>
@@ -1387,15 +1560,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             Inversionista
           </button>
         </div>
-        <div className="flex gap-3 bg-white p-2 rounded-2xl shadow-sm border border-slate-200 items-center">
+        <div className="flex flex-wrap justify-center gap-3 bg-white p-2 rounded-2xl shadow-sm border border-slate-200 items-center max-w-5xl">
           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Incluir:</span>
-          {[
-            { label: 'Aforo', id: 'aforo' as ReportBlockId },
-            { label: 'Indicadores', id: 'financialCovenants' as ReportBlockId },
-            { label: 'Pasivos', id: 'institutionalLiabilities' as ReportBlockId },
-            { label: 'Doc.', id: 'documentation' as ReportBlockId },
-            { label: 'Loan Tape', id: 'loanTape' as ReportBlockId },
-          ].map(({ label, id }) => (
+          {orderedBlocks.map(({ label, id }) => (
             <button key={label} onClick={() => toggleBlock(id)}
               className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase transition-all ${blockVisible(id) ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-400'}`}>
               {label}
@@ -1426,10 +1593,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {reportCanvasBlocks.map((b, idx) => (
             <div key={b.id} className="flex items-center gap-3 border border-slate-200 rounded-xl px-4 py-3 bg-slate-50">
-              <input type="checkbox" checked={b.visible} onChange={() => toggleBlock(b.id)} />
+              <input type="checkbox" aria-label={`Incluir ${b.label}`} checked={b.visible} onChange={() => toggleBlock(b.id)} />
               <span className="flex-1 text-sm font-black text-slate-800">{b.label}</span>
-              <button onClick={() => moveBlock(b.id, -1)} disabled={idx === 0} className="p-1.5 rounded-lg bg-white border border-slate-200 disabled:opacity-30"><ArrowUp className="w-3.5 h-3.5" /></button>
-              <button onClick={() => moveBlock(b.id, 1)} disabled={idx === reportCanvasBlocks.length - 1} className="p-1.5 rounded-lg bg-white border border-slate-200 disabled:opacity-30"><ArrowDown className="w-3.5 h-3.5" /></button>
+              <button aria-label={`Subir ${b.label}`} onClick={() => moveBlock(b.id, -1)} disabled={idx === 0} className="p-1.5 rounded-lg bg-white border border-slate-200 disabled:opacity-30"><ArrowUp className="w-3.5 h-3.5" /></button>
+              <button aria-label={`Bajar ${b.label}`} onClick={() => moveBlock(b.id, 1)} disabled={idx === reportCanvasBlocks.length - 1} className="p-1.5 rounded-lg bg-white border border-slate-200 disabled:opacity-30"><ArrowDown className="w-3.5 h-3.5" /></button>
             </div>
           ))}
         </div>
@@ -1450,10 +1617,22 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             <label>
               <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Contrato del reporte</span>
               <select value={activeReportTransactionId} onChange={e => updateSelectedReportTransaction(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400">
-                {transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}</option>)}
+                {transactions.map(tx => <option key={tx.id} value={tx.id}>{tx.name}{tx.monitoringPaused ? ' · Sin monitoreo (terminada)' : ' · En monitoreo'}</option>)}
               </select>
             </label>
           )}
+          <label>
+            <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Vista de Estados Financieros</span>
+            <select value={financialView} onChange={e => { const v = e.target.value as typeof financialView; setFinancialView(v); void db.setClientSetting(client.id, `finmonitor_report_fin_view_${client.id}`, v); }} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none">
+              <option value="ambos">Análisis + gráficas</option>
+              <option value="graficas">Solo gráficas</option>
+              <option value="analisis">Solo análisis</option>
+            </select>
+          </label>
+          <label className="flex items-end gap-2 pb-2">
+            <input type="checkbox" checked={showCapitalAmounts} onChange={e => { setShowCapitalAmounts(e.target.checked); void db.setClientSetting(client.id, `finmonitor_report_show_capital_amounts_${client.id}`, e.target.checked); }} />
+            <span className="text-xs font-black text-slate-500 uppercase tracking-widest">Mostrar montos de capital en cobranza</span>
+          </label>
           <label className="flex items-end gap-2 pb-2">
             <input type="checkbox" checked={showContractFooter} onChange={e => updateShowContractFooter(e.target.checked)} />
             <span className="text-xs font-black text-slate-500 uppercase tracking-widest">Mostrar contrato en reporte</span>
@@ -1525,6 +1704,20 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             <p className="text-xs font-black text-slate-400 uppercase tracking-widest">Cobranza · periodo de monitoreo + 5 meses atrás</p>
             <button onClick={addReportPeriod} className="bg-indigo-600 text-white px-3 py-2 rounded-lg text-xs font-black">Siguiente periodo</button>
           </div>
+          <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+            {!activeReportTransactionId ? (
+              <span>Selecciona la facility del reporte para registrar pagos de capital en su transacción.</span>
+            ) : !reportDispositions.length ? (
+              <span>La facility no tiene disposiciones registradas: captura las disposiciones en Transacciones para registrar pagos de capital. Mientras tanto, el capital se captura a mano.</span>
+            ) : (
+              <span>
+                <b>Pagos de capital → transacción {selectedReportTransaction?.name}.</b>{' '}
+                Dispuesto {fmtCents(reportDispositions.reduce((s, d) => s + (parseFinancialNumber(d.amount) || 0), 0))} · capital pagado {fmtCents(reportDispositions.reduce((s, d) => s + (parseFinancialNumber(d.amount) || 0) - dispositionBalance(d), 0))} · saldo actual <b>{facilityBalance === null ? 'N/D' : fmtCents(facilityBalance)}</b> {selectedCurrency}.
+                {' '}Lo que registres aquí mueve el saldo de la línea, las disposiciones, la cobranza y el atraso.
+              </span>
+            )}
+            {capitalError && !capitalDraft && <p className="mt-1 font-bold text-rose-600">{capitalError}</p>}
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
@@ -1542,25 +1735,52 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                 {aforoPeriodKeys.map((month, idx) => {
                   const pay = paymentHistory[idx] || { month, principalStatus: 'none', interestStatus: 'none' };
                   const aforo = aforoHistory[idx] || { month, value: '', status: 'warning' as const };
+                  const monthAmortizations = reportAmortizations.filter(a => monthKey(a.dueDate) === month);
+                  const draftHere = capitalDraft?.month === month;
                   return (
-                    <tr key={month} className="border-t border-slate-100">
+                    <React.Fragment key={month}>
+                    <tr className="border-t border-slate-100">
                       <td className="px-3 py-2">
                         <span className="w-28 block bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 font-bold text-slate-700">{periodLabel(month)}</span>
                       </td>
+                      {monthAmortizations.length > 0 ? (
+                        <td className="px-3 py-2" colSpan={2}>
+                          <div className="space-y-1">
+                            {monthAmortizations.map(a => (
+                              <div key={a.key} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${a.status === 'a_tiempo' ? 'bg-emerald-50 text-emerald-700' : a.status === 'por_vencer' ? 'bg-slate-100 text-slate-500' : 'bg-rose-50 text-rose-700'}`}>{AMORTIZATION_STATUS_LABEL[a.status]}</span>
+                                <span className="font-mono font-bold text-slate-800">{fmtCents(a.amount)}</span>
+                                <span className="text-slate-500">exigible {fmtDay(a.dueDate)} · pago {a.paidAt ? fmtDay(a.paidAt) : '—'}{a.daysLate ? ` · ${a.daysLate} ${a.daysLate === 1 ? 'día' : 'días'}` : ''}</span>
+                                <button onClick={() => openCapitalDraft(month, a)} className="text-indigo-600 font-bold hover:underline">Editar</button>
+                                <button onClick={() => void deleteAmortization(a)} className="text-slate-400 hover:text-rose-600" title="Quitar amortización"><Trash2 size={12} /></button>
+                              </div>
+                            ))}
+                            <button onClick={() => openCapitalDraft(month)} className="text-[11px] font-bold text-indigo-600 hover:underline">+ Otro pago de capital</button>
+                          </div>
+                        </td>
+                      ) : (
+                        <>
+                          <td className="px-3 py-2">
+                            <select disabled={!reportMonitored} value={reportMonitored ? pay.principalStatus : 'pausado'} onChange={e => updatePaymentPeriod(month, { principalStatus: e.target.value as any })} className="bg-white border border-slate-200 rounded-lg px-2 py-1">
+                              {!reportMonitored && <option value="pausado">Sin monitoreo</option>}
+                              <option value="paid">Cumple</option>
+                              <option value="late">Pagó con atraso</option>
+                              {reportMonitored && <option value="unpaid">Incumple</option>}
+                              <option value="none">N/A</option>
+                            </select>
+                            {canCaptureCapital && <button onClick={() => openCapitalDraft(month)} className="block mt-1 text-[11px] font-bold text-indigo-600 hover:underline">+ Registrar pago de capital</button>}
+                          </td>
+                          <td className="px-3 py-2">
+                            <input value={pay.principalAmount || ''} onChange={e => updatePaymentPeriod(month, { principalAmount: e.target.value })} placeholder="Opcional" className="w-28 bg-white border border-slate-200 rounded-lg px-2 py-1 font-mono" />
+                          </td>
+                        </>
+                      )}
                       <td className="px-3 py-2">
-                        <select value={pay.principalStatus} onChange={e => updatePaymentPeriod(month, { principalStatus: e.target.value as any })} className="bg-white border border-slate-200 rounded-lg px-2 py-1">
+                        <select disabled={!reportMonitored} value={reportMonitored ? pay.interestStatus : 'pausado'} onChange={e => updatePaymentPeriod(month, { interestStatus: e.target.value as any })} className="bg-white border border-slate-200 rounded-lg px-2 py-1">
+                          {!reportMonitored && <option value="pausado">Sin monitoreo</option>}
                           <option value="paid">Cumple</option>
-                          {isClientMonitored(client) && <option value="unpaid">Incumple</option>}
-                          <option value="none">N/A</option>
-                        </select>
-                      </td>
-                      <td className="px-3 py-2">
-                        <input value={pay.principalAmount || ''} onChange={e => updatePaymentPeriod(month, { principalAmount: e.target.value })} placeholder="Opcional" className="w-28 bg-white border border-slate-200 rounded-lg px-2 py-1 font-mono" />
-                      </td>
-                      <td className="px-3 py-2">
-                        <select value={pay.interestStatus} onChange={e => updatePaymentPeriod(month, { interestStatus: e.target.value as any })} className="bg-white border border-slate-200 rounded-lg px-2 py-1">
-                          <option value="paid">Cumple</option>
-                          {isClientMonitored(client) && <option value="unpaid">Incumple</option>}
+                              <option value="late">Pagó con atraso</option>
+                          {reportMonitored && <option value="unpaid">Incumple</option>}
                           <option value="none">N/A</option>
                         </select>
                       </td>
@@ -1568,16 +1788,69 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                         <input value={pay.interestAmount || ''} onChange={e => updatePaymentPeriod(month, { interestAmount: e.target.value })} placeholder="Opcional" className="w-28 bg-white border border-slate-200 rounded-lg px-2 py-1 font-mono" />
                       </td>
                       <td className="px-3 py-2">
-                        <input value={aforo.value} onChange={e => updateAforoPeriod(month, { value: e.target.value })} className="w-24 bg-white border border-slate-200 rounded-lg px-2 py-1 font-mono" />
+                        <input disabled={!registeredAforo && !hasRecordedAforo(aforo)} placeholder={registeredAforo ? 'Sin dato' : 'No registrado'} value={aforo.value} onChange={e => updateAforoPeriod(month, { value: e.target.value })} className="w-24 bg-white border border-slate-200 rounded-lg px-2 py-1 font-mono" />
                       </td>
                       <td className="px-3 py-2">
-                        <select value={aforo.status} onChange={e => updateAforoPeriod(month, { status: e.target.value as any })} className="bg-white border border-slate-200 rounded-lg px-2 py-1">
+                        {!hasRecordedAforo(aforo) && registeredAforo && reportMonitored ? (
+                          // Mes sin aforo compartido: gris por default; el analista decide si cuenta como incumplimiento.
+                          <select value={aforo.missingAsBreach ? 'sin_dato_incumple' : 'sin_dato'} onChange={e => updateAforoPeriod(month, { missingAsBreach: e.target.value === 'sin_dato_incumple' })}
+                            className={`border rounded-lg px-2 py-1 ${aforo.missingAsBreach ? 'bg-rose-50 border-rose-300 text-rose-700' : 'bg-white border-slate-200'}`}>
+                            <option value="sin_dato">Sin dato</option>
+                            <option value="sin_dato_incumple">No compartido · incumple</option>
+                          </select>
+                        ) : (
+                        <select disabled={!reportMonitored || !hasRecordedAforo(aforo)} value={!hasEvaluatedAforo(aforo) ? 'sin_dato' : reportMonitored ? aforo.status : 'pausado'} onChange={e => updateAforoPeriod(month, { status: e.target.value as any })} className="bg-white border border-slate-200 rounded-lg px-2 py-1">
+                          {!hasEvaluatedAforo(aforo) && <option value="sin_dato">{registeredAforo ? 'Sin dato' : 'No registrado'}</option>}
+                          {!reportMonitored && <option value="pausado">Sin monitoreo</option>}
                           <option value="good">Cumple</option>
                           <option value="warning">Alerta</option>
-                          {isClientMonitored(client) && <option value="bad">Incumple</option>}
+                          {reportMonitored && <option value="bad">Incumple</option>}
                         </select>
+                        )}
                       </td>
                     </tr>
+                    {draftHere && capitalDraft && (
+                      <tr className="bg-indigo-50/60">
+                        <td colSpan={7} className="px-3 py-3">
+                          <p className="mb-2 text-[11px] font-black uppercase tracking-wider text-indigo-700">{capitalDraft.key ? 'Editar' : 'Registrar'} pago de capital · {periodLabel(month)} · {selectedReportTransaction?.name}</p>
+                          <div className="flex flex-wrap items-end gap-3">
+                            <label className="text-[10px] font-bold uppercase text-slate-500">Disposición
+                              <select value={capitalDraft.dispositionId} onChange={e => setCapitalDraft({ ...capitalDraft, dispositionId: e.target.value })} className="block mt-1 bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs normal-case font-normal">
+                                <option value="">Todas las vigentes (en proporción a su saldo)</option>
+                                {reportDispositions.map((d, i) => <option key={d.id} value={d.id}>{`Disp. ${i + 1} · ${fmtDay(d.date)} · saldo ${fmtCents(dispositionBalance(d))}${dispositionStatus(d) !== 'vigente' ? ' (cerrada)' : ''}`}</option>)}
+                              </select>
+                            </label>
+                            <label className="text-[10px] font-bold uppercase text-slate-500">Monto de capital ({selectedCurrency})
+                              <input inputMode="decimal" value={capitalDraft.amount} onChange={e => setCapitalDraft({ ...capitalDraft, amount: e.target.value })} placeholder="0.00" className="block mt-1 w-36 bg-white border border-slate-200 rounded-lg px-2 py-1 font-mono text-xs" />
+                            </label>
+                            <label className="text-[10px] font-bold uppercase text-slate-500">Fecha exigible
+                              <input type="date" value={capitalDraft.dueDate} onChange={e => setCapitalDraft({ ...capitalDraft, dueDate: e.target.value })} className="block mt-1 bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs" />
+                            </label>
+                            <label className="text-[10px] font-bold uppercase text-slate-500">Fecha de pago <span className="normal-case font-normal">(vacía = no pagado)</span>
+                              <input type="date" value={capitalDraft.paidAt} onChange={e => setCapitalDraft({ ...capitalDraft, paidAt: e.target.value })} className="block mt-1 bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs" />
+                            </label>
+                            <label className="text-[10px] font-bold uppercase text-slate-500 flex-1 min-w-[160px]">Nota
+                              <input value={capitalDraft.notes} onChange={e => setCapitalDraft({ ...capitalDraft, notes: e.target.value })} placeholder="Opcional" className="block mt-1 w-full bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs normal-case font-normal" />
+                            </label>
+                            <div className="flex gap-2">
+                              <button disabled={capitalSaving} onClick={() => void submitCapitalDraft()} className="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-xs font-black disabled:opacity-50">{capitalSaving ? 'Guardando…' : 'Guardar en la transacción'}</button>
+                              <button onClick={() => { setCapitalDraft(null); setCapitalError(''); }} className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-500 hover:bg-slate-100">Cancelar</button>
+                            </div>
+                          </div>
+                          {(() => {
+                            const amount = parseFinancialNumber(capitalDraft.amount, Number.NaN);
+                            const late = capitalDraft.paidAt && capitalDraft.dueDate && capitalDraft.paidAt > capitalDraft.dueDate
+                              ? Math.round((Date.parse(capitalDraft.paidAt) - Date.parse(capitalDraft.dueDate)) / 86_400_000) : 0;
+                            return <p className="mt-2 text-[11px] text-slate-600">
+                              {capitalDraft.paidAt ? (late > 0 ? <span className="font-bold text-rose-600">Pagado con {late} {late === 1 ? 'día' : 'días'} de atraso.</span> : <span className="font-bold text-emerald-700">Pagado a tiempo.</span>) : capitalDraft.dueDate && capitalDraft.dueDate < todayIso ? <span className="font-bold text-rose-600">Exigible y sin pago: cuenta como atraso a hoy.</span> : 'Sin fecha de pago: queda por vencer.'}
+                              {facilityBalance !== null && Number.isFinite(amount) && amount > 0 && !capitalDraft.key && capitalDraft.paidAt ? ` Saldo de la facility después del pago: ${fmtCents(Math.max(0, facilityBalance - amount))} ${selectedCurrency}.` : ''}
+                            </p>;
+                          })()}
+                          {capitalError && <p className="mt-1 text-xs font-bold text-rose-600">{capitalError}</p>}
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>
@@ -1587,7 +1860,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       </div>
 
       {/* ── Pre-export comment editor ────────────────────────────────────────── */}
-      {(condCovenants.length > 0 || latestTape) && (
+      {(
         <div className="w-full max-w-5xl bg-white border border-indigo-200 rounded-2xl overflow-hidden shadow-sm print:hidden">
           <button
             onClick={() => setEditOpen(v => !v)}
@@ -1605,13 +1878,13 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             <div className="px-6 pb-6 space-y-6 border-t border-indigo-100">
 
               {/* Loan tape commentary */}
-              {latestTape && (
+              {(
                 <div className="pt-5">
                   <div className="flex items-center justify-between mb-2">
-                    <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Observaciones de Cartera (Loan Tape)</p>
+                    <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Comentario de cartera · va después del comentario de la línea</p>
                     {tapeAnalysis && (
                       <span className="text-xs text-slate-400 font-medium">
-                        Riesgo IA: {tapeAnalysis.overallStatus === 'good' ? '✅ Bueno' : tapeAnalysis.overallStatus === 'warning' ? '⚠️ Alerta' : '🔴 Crítico'} · Score {tapeAnalysis.riskScore}/100
+                        Riesgo de cartera: {Number.isFinite(tapeAnalysis.riskScore) ? `${tapeAnalysis.overallStatus === 'good' ? '✅ Bueno' : tapeAnalysis.overallStatus === 'warning' ? '⚠️ Alerta' : '🔴 Crítico'} · Puntaje ${tapeAnalysis.riskScore}/100` : 'N/D · No evaluable'}
                       </span>
                     )}
                   </div>
@@ -1636,13 +1909,153 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                 </div>
               )}
 
+              {/* Comentario del analista: uno por línea y periodo; es el que sale en la primera hoja del reporte. */}
+              <div>
+                <div className="flex items-center justify-between mb-2 gap-3">
+                  <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Comentario del analista · {selectedContractLabel} · {periodLabel(monitoringPeriod)}</p>
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs text-slate-400">{analystDraft.length.toLocaleString('es-MX')} caracteres</span>
+                    {analystDraft && (
+                      <button
+                        type="button"
+                        onClick={() => { if (confirm('¿Borrar el comentario del analista de este periodo? Se quitará del reporte.')) { setAnalystDraft(''); saveAnalystComment(''); } }}
+                        className="text-xs font-bold text-rose-600 hover:text-rose-700"
+                      >
+                        Borrar
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  value={analystDraft}
+                  onChange={e => setAnalystDraft(e.target.value)}
+                  onBlur={() => saveAnalystComment(analystDraft)}
+                  rows={8}
+                  placeholder="Situación de la línea en el corte: saldo, pagos, mora, riesgos y siguientes pasos. Sale en la primera hoja del reporte."
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                />
+                <p className="mt-1 text-xs text-slate-400">Se guarda al salir del campo, ligado a esta línea y este periodo; los de periodos anteriores quedan en el historial.{!currentAnalystComment && legacyOpinion ? ' Hoy se muestra la opinión general del cliente; al editar se guarda como comentario de este periodo.' : ''}</p>
+              </div>
+
+              {/* Notas internas: cuantitativas / de la app. Nunca salen en el reporte (también en Company Overview). */}
+              <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
+                <p className="text-xs font-black text-amber-900 uppercase tracking-widest mb-1">Notas internas · no salen en el reporte</p>
+                <p className="text-xs text-amber-800 mb-2">Para análisis cuantitativo o notas de la app. Se consultan en Company Overview.</p>
+                <textarea
+                  value={internalDraft}
+                  onChange={e => setInternalDraft(e.target.value)}
+                  rows={3}
+                  placeholder="Nota interna para este periodo"
+                  className="w-full bg-white border border-amber-200 rounded-lg px-3 py-2 text-sm text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-amber-400"
+                />
+                <div className="flex justify-end mt-2">
+                  <button
+                    type="button"
+                    disabled={!internalDraft.trim()}
+                    onClick={() => { persistLineComments(addInternalNote(lineComments, { transactionId: activeReportTransactionId || '', period: monitoringPeriod, text: internalDraft, author: commentAuthor })); setInternalDraft(''); }}
+                    className="text-xs font-bold bg-amber-600 disabled:bg-amber-300 text-white rounded-lg px-3 py-1.5"
+                  >
+                    Guardar nota interna
+                  </button>
+                </div>
+              </div>
+
+              {/* Historial de la línea: comentarios del analista de otros periodos y notas internas. */}
+              {lineHistory.length > 0 && (
+                <details className="rounded-xl border border-slate-200 bg-white p-4">
+                  <summary className="text-xs font-black text-slate-700 uppercase tracking-widest cursor-pointer">Historial de comentarios · {selectedContractLabel} ({lineHistory.length})</summary>
+                  <div className="mt-3 space-y-2">
+                    {lineHistory.map(c => (
+                      <div key={c.id} className={`rounded-lg border px-3 py-2 ${c.kind === 'interno' ? 'border-amber-200 bg-amber-50/60' : 'border-slate-200 bg-slate-50'}`}>
+                        <div className="flex items-center gap-2 mb-1 text-[11px]">
+                          <span className="font-black text-slate-700">{periodLabel(c.period)}</span>
+                          <span className={`font-black px-1.5 rounded ${c.kind === 'interno' ? 'bg-amber-200 text-amber-900' : 'bg-indigo-100 text-indigo-800'}`}>{c.kind === 'interno' ? 'Interno' : 'Analista · reporte'}</span>
+                          <span className="text-slate-400">{c.author} · {c.updatedAt.slice(0, 10)}</span>
+                          <button type="button" onClick={() => { if (confirm('¿Borrar este comentario del historial?')) persistLineComments(removeLineComment(lineComments, c.id)); }} className="ml-auto font-bold text-rose-600">Borrar</button>
+                        </div>
+                        <p className="text-xs text-slate-700 whitespace-pre-wrap">{c.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+
+              {/* Documentación del reporte: alta, estatus, comentario y baja. */}
+              {(
+                <div>
+                  <p className="text-xs font-black text-slate-700 uppercase tracking-widest mb-3">Documentación · estatus y comentario</p>
+                  {docDrafts.length === 0 && <p className="text-xs text-slate-400 mb-2">Sin documentos registrados. Agrega los que pide el contrato (EEFF, Buró, opinión SAT, evidencias…).</p>}
+                  <div className="space-y-2">
+                    {docDrafts.map((doc, index) => (
+                      <div key={doc.id || index} className="rounded-xl border border-slate-200 bg-white p-3">
+                        <div className="flex flex-wrap items-center gap-3 mb-2">
+                          <span className="text-sm font-bold text-slate-800 flex-1 min-w-48">{doc.name}</span>
+                          <span className="text-xs text-slate-500">{doc.date} · {doc.periodicity}</span>
+                          <select
+                            value={doc.isCompliant ? 'si' : 'no'}
+                            onChange={e => saveDocs(docDrafts.map((d, i) => i === index ? { ...d, isCompliant: e.target.value === 'si' } : d))}
+                            className="text-xs font-bold border border-slate-200 rounded-lg px-2 py-1 bg-slate-50"
+                          >
+                            <option value="si">Cumple</option>
+                            <option value="no">No cumple</option>
+                          </select>
+                          <button type="button" onClick={() => { if (confirm(`¿Quitar «${doc.name}» de la documentación?`)) saveDocs(docDrafts.filter((_, i) => i !== index)); }} className="text-xs font-bold text-slate-500 hover:text-rose-700">
+                            Quitar
+                          </button>
+                          {doc.comments && (
+                            <button type="button" onClick={() => saveDocs(docDrafts.map((d, i) => i === index ? { ...d, comments: '' } : d))} className="text-xs font-bold text-rose-600 hover:text-rose-700">
+                              Borrar comentario
+                            </button>
+                          )}
+                        </div>
+                        <textarea
+                          value={doc.comments || ''}
+                          onChange={e => setDocDrafts(docDrafts.map((d, i) => i === index ? { ...d, comments: e.target.value } : d))}
+                          onBlur={() => saveDocs(docDrafts)}
+                          rows={2}
+                          placeholder="Comentario del documento"
+                          className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-end gap-2 rounded-xl border border-dashed border-slate-300 p-3">
+                    <label className="flex-1 min-w-48 text-[10px] font-black text-slate-400 uppercase">Documento
+                      <input value={newDoc.name} onChange={e => setNewDoc({ ...newDoc, name: e.target.value })} placeholder="Ej. Estados financieros internos" className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800 normal-case font-normal" />
+                    </label>
+                    <label className="text-[10px] font-black text-slate-400 uppercase">Fecha
+                      <input type="month" value={newDoc.date} onChange={e => setNewDoc({ ...newDoc, date: e.target.value })} className="mt-1 block bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800" />
+                    </label>
+                    <label className="text-[10px] font-black text-slate-400 uppercase">Periodicidad
+                      <select value={newDoc.periodicity} onChange={e => setNewDoc({ ...newDoc, periodicity: e.target.value })} className="mt-1 block bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800">
+                        {['Mensual', 'Bimestral', 'Trimestral', 'Semestral', 'Anual', 'Por evento'].map(p => <option key={p}>{p}</option>)}
+                      </select>
+                    </label>
+                    <label className="text-[10px] font-black text-slate-400 uppercase">Estatus
+                      <select value={newDoc.isCompliant ? 'si' : 'no'} onChange={e => setNewDoc({ ...newDoc, isCompliant: e.target.value === 'si' })} className="mt-1 block bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800">
+                        <option value="si">Cumple</option>
+                        <option value="no">No cumple</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!newDoc.name.trim() || !newDoc.date}
+                      onClick={() => { saveDocs([...docDrafts, { id: `doc_${Date.now()}`, name: newDoc.name.trim(), date: newDoc.date, periodicity: newDoc.periodicity, isCompliant: newDoc.isCompliant, comments: '' }]); setNewDoc({ ...newDoc, name: '' }); }}
+                      className="text-xs font-bold bg-indigo-600 disabled:bg-indigo-300 text-white rounded-lg px-3 py-2"
+                    >
+                      Agregar documento
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Condition comments */}
               {condCovenants.length > 0 && (
                 <div>
                   <p className="text-xs font-black text-slate-700 uppercase tracking-widest mb-4">Estado y Comentario por Condición</p>
                   <div className="space-y-3">
                     {condCovenants.map(cov => {
-                      const currentStatus = condStatuses[cov.id] || 'CUMPLE';
+                      const currentStatus = cov.monitoringPaused ? 'PAUSADO' : condStatuses[cov.id] || 'SIN_DATO';
                       const isHacer = cov.type === 'hacer';
                       return (
                         <div key={cov.id} className={`rounded-xl border p-4 ${isHacer ? 'bg-emerald-50 border-emerald-200' : 'bg-rose-50 border-rose-200'}`}>
@@ -1659,7 +2072,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                               )}
                               <div className="flex items-center gap-3 mb-2">
                                 <p className="text-xs font-bold text-slate-600">Estado:</p>
-                                {(['CUMPLE', 'ALERTA', 'INCUMPLE'] as CondStatus[]).map(s => (
+                                {((cov.monitoringPaused ? ['PAUSADO'] : ['CUMPLE', 'ALERTA', 'INCUMPLE']) as CondStatus[]).map(s => (
                                   <button
                                     key={s}
                                     onClick={() => setCondStatuses(prev => ({ ...prev, [cov.id]: s }))}
@@ -1696,16 +2109,20 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         </div>
       )}
 
+      {!reportMonitored && <div className="w-full max-w-5xl rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 print:hidden">
+        {selectedReportTransaction?.monitoringPaused ? 'Esta facility está terminada y su monitoreo está pausado.' : 'El cliente no está activo y su monitoreo está pausado.'} Selecciona una facility en monitoreo para evaluar sus indicadores.
+      </div>}
+
       {/* ── PAGE 1 ────────────────────────────────────────────────────────────── */}
       <div
         ref={page1Ref}
         id="pdf-page-1"
         className={`${pageClass} shadow-2xl mb-4`}
-        style={{ fontFamily: "Arial, Helvetica, sans-serif", boxSizing: 'border-box', minHeight: 1123, paddingBottom: 96, position: 'relative' }}
+        style={{ ...reportPageStyle, minHeight: 1091 }}
       >
-        <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 0 }}>
+        <div style={{ width: '100%', minHeight: 1027, display: 'flex', flexDirection: 'column', gap: 0 }}>
           {/* Header */}
-          <div style={{ display: 'grid', gridTemplateColumns: '80px 1fr 80px', alignItems: 'center', marginBottom: 32, width: '100%', minHeight: 80 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '80px minmax(0, 1fr) 80px', alignItems: 'center', marginBottom: 24, width: '100%', minHeight: 80 }}>
             <div style={{ ...vc, width: 80, height: 80, justifyContent: 'flex-start', overflow: 'hidden' }}>
               {client.logoLeft ? (
                 <img src={client.logoLeft} alt="Logo Left" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} />
@@ -1714,8 +2131,8 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
               )}
             </div>
             <div style={{ ...vccCol }}>
-              <h1 style={{ fontSize: 28, fontWeight: 900, color: '#0018E6', borderBottom: '4px solid #0018E6', paddingBottom: 10, textTransform: 'uppercase', display: 'inline-block', lineHeight: 1.3, margin: 0 }}>
-                Reporte de Monitoreo
+              <h1 style={{ fontSize: 23, fontWeight: 900, color: '#0018E6', borderBottom: '4px solid #0018E6', paddingBottom: 10, textTransform: 'uppercase', display: 'inline-block', lineHeight: 1.3, margin: 0 }}>
+                Axcess Brief
               </h1>
             </div>
             <div style={{ ...vc, width: 80, height: 80, justifyContent: 'flex-end', overflow: 'hidden' }}>
@@ -1740,7 +2157,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                   <div style={{ ...vcc, width: 112, minWidth: 112, backgroundColor: '#0018E6', color: 'white', padding: '6px 12px', fontSize: 9, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.05em', alignSelf: 'stretch' }}>
                     {label}
                   </div>
-                  <div style={{ ...vcc, flex: 1, border: '1px solid #e2e8f0', padding: '6px 12px', fontSize: 12, fontWeight: 700, alignSelf: 'stretch', textAlign: 'center' }}>
+                  <div style={{ ...vcc, flex: 1, minWidth: 0, overflowWrap: 'anywhere', border: '1px solid #e2e8f0', padding: '6px 12px', fontSize: 12, fontWeight: 700, alignSelf: 'stretch', textAlign: 'center' }}>
                     {value}
                   </div>
                 </div>
@@ -1755,9 +2172,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           {/* Stats Row */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12, marginBottom: 16 }}>
             {[
-              { label: 'Atrasos (12 meses)', value: `${client.defaultFrequency12m || 0}` },
-              { label: 'Días incumplimiento', value: `${client.maxDefaultDays || 0}` },
-              { label: `Monto máximo (${selectedCurrency})`, value: fmtMoney(client.maxDefaultAmount || 0, selectedCurrency) },
+              { label: 'Atrasos (12 meses)', value: `${facilityDefaultStats ? facilityDefaultStats.count : client.defaultFrequency12m || 0}` },
+              { label: 'Días incumplimiento', value: `${facilityDefaultStats ? facilityDefaultStats.maxDays : client.maxDefaultDays || 0}` },
+              { label: `Monto máximo (${selectedCurrency})`, value: fmtMoney(facilityDefaultStats ? facilityDefaultStats.maxAmount : client.maxDefaultAmount || 0, selectedCurrency) },
             ].map(({ label, value }) => (
               <div key={label} style={{ ...vccCol, border: '1px solid #e2e8f0', borderRadius: 12, padding: 8, textAlign: 'center' }}>
                 <span style={{ fontSize: 7, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.1em', display: 'block', marginBottom: 2 }}>{label}</span>
@@ -1774,7 +2191,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             </div>
             <div style={{ ...vc, justifyContent: 'space-between', border: '1px solid #0018E6', borderRadius: 12, padding: '6px 12px', backgroundColor: '#0018E6', color: 'white', minHeight: 36 }}>
               <span style={{ fontSize: 9, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Saldo Actual ({selectedCurrency})</span>
-              <span style={{ fontSize: 12, fontWeight: 900, fontFamily: 'monospace' }}>{fmtMoney(client.currentDue || 0, selectedCurrency)}</span>
+              <span style={{ fontSize: 12, fontWeight: 900, fontFamily: 'monospace' }}>{fmtMoney(facilityBalance ?? client.currentDue ?? 0, selectedCurrency)}</span>
             </div>
           </div>
 
@@ -1794,8 +2211,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                   <td style={{ ...tdVC, padding: '14px 4px', fontSize: 11, fontWeight: 900, color: '#64748b', textTransform: 'uppercase' }}>Capital</td>
                   {paymentHistory.map(h => (
                     <TD key={h.month} style={{ ...cellCStyle }}>
-                      <StatusCircle status={h.principalStatus} />
-                      {h.principalAmount && <div style={{ marginTop: 4, fontSize: 7, fontFamily: 'monospace', fontWeight: 900, color: '#64748b' }}>{fmtMoney(h.principalAmount, selectedCurrency)}</div>}
+                      {reportMonitored ? <StatusCircle status={h.principalStatus} /> : <span style={{ color: '#64748b', fontSize: 9 }}>Sin monitoreo</span>}
+                      {showCapitalAmounts && h.principalAmount && <div style={{ marginTop: 4, fontSize: 7, fontFamily: 'monospace', fontWeight: 900, color: '#64748b' }}>{fmtMoney(h.principalAmount, selectedCurrency)}</div>}
+                      {reportMonitored && !!h.principalDaysLate && <div style={{ marginTop: 2, fontSize: 7, fontWeight: 900, color: '#e11d48' }}>{h.principalDaysLate} {h.principalDaysLate === 1 ? 'día' : 'días'} de atraso</div>}
                     </TD>
                   ))}
                 </tr>
@@ -1803,7 +2221,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                   <td style={{ ...tdVC, padding: '14px 4px', fontSize: 11, fontWeight: 900, color: '#64748b', textTransform: 'uppercase' }}>Intereses</td>
                   {paymentHistory.map(h => (
                     <TD key={h.month} style={{ ...cellCStyle }}>
-                      <StatusCircle status={h.interestStatus} />
+                      {reportMonitored ? <StatusCircle status={h.interestStatus} /> : <span style={{ color: '#64748b', fontSize: 9 }}>Sin monitoreo</span>}
                       {h.interestAmount && <div style={{ marginTop: 4, fontSize: 7, fontFamily: 'monospace', fontWeight: 900, color: '#64748b' }}>{fmtMoney(h.interestAmount, selectedCurrency)}</div>}
                     </TD>
                   ))}
@@ -1817,25 +2235,53 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         {aforoHistory.length > 0 && blockVisible('aforo') && (
           <div style={{ marginBottom: 24, width: '100%', ...blockStyle('aforo') }}>
             <h3 style={{ fontSize: 9, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#0066E6', margin: '0 0 8px 0' }}>Aforo</h3>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+              <thead><tr>
+                <TH style={{ width: 112 }}>Requerido</TH>
+                {aforoHistory.map(a => <TH key={a.month} style={{ textAlign: 'center' }}>{periodLabel(a.month)}</TH>)}
+              </tr></thead>
               <tbody>
                 <tr>
-                  <TD style={{ width: 112, backgroundColor: '#0018E6', color: '#fff', textAlign: 'center', fontWeight: 900 }}>{fmtAforoValue(client.aforoRequerido || '')}</TD>
-                  {aforoHistory.map(a => (
-                    <TD key={a.month} style={{ ...cellCStyle, backgroundColor: a.status === 'bad' ? '#fee2e2' : a.status === 'warning' ? '#fef3c7' : '#dcfce7', fontFamily: 'monospace', fontWeight: 900, color: a.status === 'bad' ? '#e11d48' : '#059669' }}>
-                      {reportMode === 'interno' ? fmtAforoValue(a.value) : <AforoCircle status={a.status} />}
-                    </TD>
-                  ))}
+                  <TD style={{ width: 112, backgroundColor: '#0018E6', color: '#fff', textAlign: 'center', fontWeight: 900 }}>{fmtAforoValue(requiredAforo || '')}</TD>
+                  {aforoHistory.map(a => {
+                    // Inversionista: solo ✓ / ! / ✗ (! = hasta 10% abajo del requerido). Interno: la cifra con el estatus guardado.
+                    const mark = investorAforoMark(a, requiredAforo);
+                    const missingBreach = mark === 'sin_dato_incumple';
+                    const shown = reportMode === 'interno' ? (missingBreach ? 'bad' : hasEvaluatedAforo(a) ? a.status : null) : (mark === 'sin_dato' ? null : mark === 'sin_dato_incumple' ? 'bad' : mark);
+                    const muted = !reportMonitored || !shown;
+                    return (
+                      <TD key={a.month} style={{ ...cellCStyle, backgroundColor: muted ? '#f1f5f9' : shown === 'bad' ? '#fee2e2' : shown === 'warning' ? '#fef3c7' : '#dcfce7', fontFamily: 'monospace', fontWeight: 900, color: muted ? '#64748b' : shown === 'bad' ? '#e11d48' : shown === 'warning' ? '#b45309' : '#059669' }}>
+                        {!reportMonitored ? (hasEvaluatedAforo(a) ? `${fmtAforoValue(a.value)} · Sin monitoreo` : 'Sin dato')
+                          : missingBreach ? 'Sin dato'
+                          : !hasEvaluatedAforo(a) ? 'Sin dato'
+                          : reportMode === 'interno' ? <span style={{ fontWeight: 900, fontVariantNumeric: 'tabular-nums' }}>{fmtAforoValue(a.value)}</span>
+                          : <AforoCircle status={shown as 'good' | 'warning' | 'bad'} />}
+                      </TD>
+                    );
+                  })}
                 </tr>
               </tbody>
             </table>
+            {lastAforo && (
+              <p style={{ fontSize: 8, color: '#64748b', margin: '6px 0 0 0' }}>
+                Último aforo reportado: {periodLabel(lastAforo.month.slice(0, 7))}{reportMode === 'interno' ? ` · ${fmtAforoValue(lastAforo.value)} vs ${fmtAforoValue(requiredAforo || '')} requerido` : ''}.
+                {reportMode !== 'interno' ? ' ✓ en o arriba del requerido · ! hasta 10% abajo · ✗ más de 10% abajo.' : ''}
+              </p>
+            )}
           </div>
         )}
 
         {/* Financial covenants */}
         {financialCovenants.length > 0 && blockVisible('financialCovenants') && (
           <div style={{ marginBottom: 24, width: '100%', ...blockStyle('financialCovenants') }}>
-            <h3 style={{ fontSize: 12, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#0066E6', margin: '0 0 16px 0' }}>Indicadores Financieros</h3>
+            <h3 style={{ fontSize: 12, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#0066E6', margin: '0 0 6px 0' }}>Indicadores Financieros</h3>
+            <p style={{ fontSize: 9, color: '#64748b', margin: '0 0 10px 0' }}>
+              {!covenantCutPeriod
+                ? 'Sin estados financieros cargados hasta el periodo del reporte; los indicadores aparecen sin dato.'
+                : covenantCutPeriod === monitoringPeriod
+                  ? `Corte evaluado: ${periodLabel(covenantCutPeriod)}. Requerido = límite vigente en ese corte.`
+                  : `Último estado financiero: ${periodLabel(covenantCutPeriod)} (el reporte es de ${periodLabel(monitoringPeriod)}); los indicadores se muestran a partir de ese corte. Requerido = límite vigente en ese corte.`}
+            </p>
             {covenantFrequencyGroups.map(group => (
               <div key={group.frequency} style={{ marginBottom: 12 }}>
                 {covenantFrequencyGroups.length > 1 && (
@@ -1847,7 +2293,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                   <thead>
                     <tr>
                       <TH>Indicador</TH>
-                      <TH style={{ textAlign: 'center' }}>Requerido</TH>
+                      <TH style={{ textAlign: 'center', width: 82 }}>Requerido</TH>
                       {group.periods.map(period => <TH key={period} style={{ textAlign: 'center' }}>{periodLabel(period)}</TH>)}
                     </tr>
                   </thead>
@@ -1856,23 +2302,23 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                       <tr key={cov.id} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
                         <TD>
                           <span style={{ fontWeight: 900, color: '#0070c9' }}>{cov.name}</span>
-                          <br/><span style={{ fontSize: 7, color: '#94a3b8' }}>{cov.description}</span>
+                          {(() => {
+                            // Solo si el límite es mínimo o máximo (con la regla vigente del corte); la fórmula y los umbrales viven en la pestaña de covenants.
+                            const op = resolveCovenantPeriod(cov, covenantCutPeriod || monitoringPeriod, covenantCutPeriod || monitoringPeriod).covenant.operator;
+                            const kind = op === 'gte' || op === 'gt' ? 'Mínimo' : op === 'lte' || op === 'lt' ? 'Máximo' : '';
+                            // «Índice de rentabilidad, mínimo»: el nombre en minúsculas con el tipo de límite.
+                            const phrase = cov.name.charAt(0) + cov.name.slice(1).replace(/\b([A-ZÁÉÍÓÚÑ])([a-záéíóúñ]+)/g, (_, a: string, b: string) => a.toLowerCase() + b);
+                            return kind ? <><br/><span style={{ fontSize: 7.5, fontWeight: 700, color: '#64748b' }}>{phrase}, {kind.toLowerCase()}</span></> : null;
+                          })()}
                         </TD>
-                        <TD style={{ ...cellCStyle, fontFamily: 'monospace', fontWeight: 900 }}>{fmtCovenantThreshold(cov)}</TD>
+                        <TD style={{ ...cellCStyle, fontFamily: 'monospace', fontWeight: 900 }}>{formatCovenantRequirementAt(cov, covenantCutPeriod || monitoringPeriod)}</TD>
                         {group.periods.map(period => {
                           const statement = statementForMonth(period);
-                          if (!statement) {
-                            return (
-                              <TD key={period} style={{ ...cellCStyle, backgroundColor: '#f8fafc', color: '#94a3b8', fontWeight: 900 }}>
-                                NA
-                              </TD>
-                            );
-                          }
                           const { value, status } = covenantEvaluationByPeriod.get(`${cov.id}:${period}`) || evaluateCovenant(cov, [statement]);
-                          const bg = status === 'INCUMPLE' ? '#fee2e2' : status === 'ALERTA' ? '#fef3c7' : '#dcfce7';
+                          const bg = status === 'PAUSADO' || status === 'SIN_DATO' || status === 'NO_APLICA' ? '#f1f5f9' : status === 'INCUMPLE' ? '#fee2e2' : status === 'ALERTA' ? '#fef3c7' : '#dcfce7';
                           return (
                             <TD key={period} style={{ ...cellCStyle, backgroundColor: bg, fontFamily: 'monospace', fontWeight: 900 }}>
-                              {reportMode === 'interno' ? fmtCovenantValue(cov, value) : <AforoCircle status={status === 'INCUMPLE' ? 'bad' : status === 'ALERTA' ? 'warning' : 'good'} />}
+                              {status === 'PAUSADO' || status === 'SIN_DATO' || status === 'NO_APLICA' ? <StatusPill status={status} /> : reportMode === 'interno' ? fmtCovenantValue(cov, value) : <AforoCircle status={status === 'INCUMPLE' ? 'bad' : status === 'ALERTA' ? 'warning' : 'good'} />}
                             </TD>
                           );
                         })}
@@ -1885,6 +2331,57 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           </div>
         )}
 
+        {/* Documentation */}
+        {blockVisible('documentation') && (
+          <div style={{ marginBottom: 24, width: '100%', ...blockStyle('documentation') }}>
+            <h3 style={{ fontSize: 12, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#0066E6', margin: '0 0 16px 0' }}>Documentación</h3>
+            {!(client.documentation?.length) ? <p style={{ fontSize: 10.5, color: '#64748b', margin: 0 }}>Sin documentación registrada.</p> : (
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr>
+                  <TH>Documento</TH>
+                  <TH style={{ textAlign: 'center' }}>Fecha</TH>
+                  <TH style={{ textAlign: 'center' }}>Periodicidad</TH>
+                  <TH style={{ textAlign: 'center' }}>Status</TH>
+                  <TH>Comentarios</TH>
+                </tr>
+              </thead>
+              <tbody>
+                {(client.documentation || []).map((doc, i) => (
+                  <tr key={doc.id} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
+                    <TD>{doc.name}</TD>
+                    <TD style={{ ...cellCStyle }}>{doc.date.toUpperCase()}</TD>
+                    <TD style={{ ...cellCStyle }}>{doc.periodicity}</TD>
+                    <TD style={{ ...cellCStyle }}><BoolCircle val={doc.isCompliant} /></TD>
+                    <TD>{doc.comments || '-'}</TD>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            )}
+          </div>
+        )}
+
+        {/* Comentarios en la primera hoja, completos (si no caben, el PDF continúa en la hoja siguiente sin partir renglones). */}
+        {blockVisible('opinion') && <section data-report-comments style={{ order: 900, margin: '16px 0 12px', padding: '12px 14px', border: '1px solid #cbd5e1', borderRadius: 8, backgroundColor: '#f8fbff' }}>
+          <h3 style={{ ...sectionTitle, margin: '0 0 8px', fontSize: 11 }}>Comentarios del analista · {periodLabel(monitoringPeriod)}</h3>
+          {reportComment.analyst
+            ? reportComment.analyst.split(/\n\s*\n/).map((paragraph, i) => <p key={i} style={{ fontSize: 10.5, lineHeight: 1.55, color: '#334155', whiteSpace: 'pre-wrap', margin: '0 0 8px' }}>{paragraph.trim()}</p>)
+            : !reportComment.cartera && <p style={{ fontSize: 10.5, color: '#64748b', margin: 0 }}>Sin comentarios del analista para este periodo.</p>}
+          {reportComment.cartera && <>
+            {reportComment.analyst && <div style={{ fontSize: 8, fontWeight: 900, color: '#0066E6', textTransform: 'uppercase', letterSpacing: '0.08em', margin: '6px 0 4px' }}>Cartera</div>}
+            {reportComment.cartera.split(/\n\s*\n/).map((paragraph, i) => <p key={`c${i}`} style={{ fontSize: 10.5, lineHeight: 1.55, color: '#334155', whiteSpace: 'pre-wrap', margin: '0 0 8px' }}>{paragraph.trim()}</p>)}
+          </>}
+        </section>}
+
+        <ReportFooter firstPage />
+        </div>
+      </div>
+
+      {blockVisible('institutionalLiabilities') && (
+        <div ref={liabilitiesRef} data-report-page="supplemental" data-report-block="institutionalLiabilities" className="pdf-page" style={{ ...reportPageStyle, order: block('institutionalLiabilities').order }}>
+          <div style={{ fontSize: 20, fontWeight: 900, marginBottom: 20 }}>{commercialName} · Pasivos Institucionales</div>
+          {institutionalLiabilities.length === 0 && <p>Sin pasivos institucionales registrados.</p>}
         {/* Institutional liabilities */}
         {institutionalLiabilities.length > 0 && blockVisible('institutionalLiabilities') && (
           <div style={{ ...sectionCard, ...blockStyle('institutionalLiabilities') }}>
@@ -1903,7 +2400,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                 </div>
               ))}
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
+            {liabilityConcentration.some(row => row.currentBalance < 0) ? <ReportBars title="Saldos por acreedor" items={liabilityConcentration.map(row => ({label:row.key,value:row.currentBalance}))} /> : <ReportComposition title="Quién financia al cliente" items={liabilityConcentration.map(row => ({label:row.key,value:row.currentBalance}))} />}
+            <ReportBars title="Calendario de vencimientos del fondeo" items={liabilityMaturityLadder.map(row => ({label:row.year === 0 ? 'Sin fecha registrada' : String(row.year),value:row.currentBalance}))} />
+            {includeDetails && <div>            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                 <thead>
                   <tr>
@@ -1931,7 +2430,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                   </tr>
                 </thead>
                 <tbody>
-                  {liabilityMaturityLadder.slice(0, 6).map((row, index) => (
+                  {liabilityMaturityLadder.map((row, index) => (
                     <tr key={row.year} style={{ backgroundColor: index % 2 === 0 ? '#fff' : '#f8fafc' }}>
                       <TD>{row.year === 0 ? 'Sin fecha' : row.year}</TD>
                       <TD style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 700 }}>{formatLiabilityMoney(row.currentBalance)}</TD>
@@ -1941,7 +2440,8 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                 </tbody>
               </table>
             </div>
-            {reportMode === 'interno' && (
+</div>}
+            {(
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 {liabilityInsights.slice(0, 4).map((item, index) => {
                   const color = item.severity === 'critical' ? '#991b1b' : item.severity === 'warning' ? '#92400e' : '#334155';
@@ -1958,615 +2458,97 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           </div>
         )}
 
-        {/* Loan tape summary + commentary */}
-        {blockVisible('loanTape') && reportMode === 'interno' && (tapeAnalysis || tapeComment) && (
-          <div style={{ ...sectionCard, ...blockStyle('loanTape') }}>
-            <div style={sectionKicker}>Cartera</div>
-            <div style={sectionTitle}>Análisis de Cartera</div>
-            {tapeAnalysis && (
-              <>
-                <div style={{ backgroundColor: '#f0fdf4', borderRadius: 8, padding: '8px 12px', border: '1px solid #bbf7d0', marginBottom: 8 }}>
-                  <p style={{ fontSize: 9, color: '#166534', margin: 0, lineHeight: 1.5 }}>{tapeAnalysis.executiveSummary}</p>
-                </div>
-                {tapeAnalysis.metrics?.length > 0 && (
-                  <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: 8 }}>
-                    <thead>
-                      <tr>
-                        <TH>Métrica</TH>
-                        <TH style={{ textAlign: 'right' }}>Valor</TH>
-                        <TH style={{ textAlign: 'right' }}>Anterior</TH>
-                        <TH style={{ textAlign: 'center' }}>Estado</TH>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tapeAnalysis.metrics.slice(0, 6).map((m, i) => {
-                        const sc = m.status === 'good' ? '#059669' : m.status === 'warning' ? '#d97706' : '#e11d48';
-                        return (
-                          <tr key={i} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                            <TD>{m.name}</TD>
-                            <TD style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 700 }}>{m.latestValue}</TD>
-                            <TD style={{ textAlign: 'right', fontFamily: 'monospace', color: '#94a3b8' }}>{m.previousValue || '—'}</TD>
-                            <TD style={{ textAlign: 'center' }}>
-                              <span style={{ backgroundColor: sc + '20', color: sc, padding: '2px 6px', borderRadius: 4, fontSize: 8, fontWeight: 900 }}>
-                                {m.status === 'good' ? 'BUENO' : m.status === 'warning' ? 'ALERTA' : 'CRÍTICO'}
-                              </span>
-                            </TD>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </>
-            )}
-            {/* Analyst commentary on loan tape */}
-            {tapeComment && (
-              <div style={{ backgroundColor: '#fffbeb', borderRadius: 8, padding: '10px 14px', border: '1px solid #fde68a' }}>
-                <div style={{ fontSize: 8, fontWeight: 900, color: '#92400e', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 6 }}>Observaciones del Analista</div>
-                <p style={{ fontSize: 9, color: '#78350f', lineHeight: 1.6, whiteSpace: 'pre-wrap', margin: 0 }}>{tapeComment}</p>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Documentation */}
-        {client.documentation?.length > 0 && blockVisible('documentation') && (
-          <div style={{ marginBottom: 24, width: '100%', ...blockStyle('documentation') }}>
-            <h3 style={{ fontSize: 12, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#0066E6', margin: '0 0 16px 0' }}>Documentación</h3>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr>
-                  <TH>Documento</TH>
-                  <TH style={{ textAlign: 'center' }}>Fecha</TH>
-                  <TH style={{ textAlign: 'center' }}>Periodicidad</TH>
-                  <TH style={{ textAlign: 'center' }}>Status</TH>
-                  <TH>Comentarios</TH>
-                </tr>
-              </thead>
-              <tbody>
-                {client.documentation.map((doc, i) => (
-                  <tr key={doc.id} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                    <TD>{doc.name}</TD>
-                    <TD style={{ ...cellCStyle }}>{doc.date.toUpperCase()}</TD>
-                    <TD style={{ ...cellCStyle }}>{doc.periodicity}</TD>
-                    <TD style={{ ...cellCStyle }}><BoolCircle val={doc.isCompliant} /></TD>
-                    <TD>{doc.comments || '-'}</TD>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* Analyst opinion */}
-        {reportMode === 'interno' && client.opinion && blockVisible('opinion') && (
-          <div style={{ ...sectionCard, ...blockStyle('opinion'), backgroundColor: '#f8fbff', borderColor: '#bfdbfe' }}>
-            <div style={sectionKicker}>Comentario</div>
-            <div style={sectionTitle}>Opinión del Analista</div>
-            <p style={{ fontSize: 9, color: '#334155', lineHeight: 1.6, whiteSpace: 'pre-wrap', margin: 0 }}>{client.opinion}</p>
-          </div>
-        )}
-
-        <ReportFooter />
+          <ReportFooter />
         </div>
-      </div>
+      )}
 
       {/* ── PAGE 2: Conditions with status + commentary ───────────────────────── */}
-      {(hacerCovenants.length > 0 || noHacerCovenants.length > 0) && (
+      {blockVisible('conditions') && (
         <div
+          data-report-block="conditions"
           ref={condRef}
           className="pdf-page"
-          style={{ width: 794, backgroundColor: '#f8fafc', padding: '36px 44px', fontFamily: "'Inter', 'Helvetica Neue', Arial, sans-serif", boxSizing: 'border-box' }}
+          style={{ ...reportPageStyle, order: block('conditions').order }}
         >
           <div style={{ ...vc, gap: 14, marginBottom: 24 }}>
-            <div style={{ ...vcc, width: 46, height: 46, borderRadius: 14, backgroundColor: '#ffffff', color: '#0018E6', fontSize: 20, fontWeight: 900, border: '1px solid #dbe3ef' }}>FM</div>
+            {client.logoLeft && <img src={client.logoLeft} alt={commercialName} style={{ width: 46, height: 46, objectFit: 'contain' }} />}
             <div>
               <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', letterSpacing: '-0.04em', lineHeight: 1 }}>{commercialName}</div>
               <div style={{ fontSize: 12, fontWeight: 900, color: '#6b98ff', marginTop: 5 }}>Condiciones Contractuales</div>
             </div>
           </div>
 
-          {hacerCovenants.length > 0 && (
-            <div style={sectionCard}>
-              <div style={sectionKicker}>Cumplimiento</div>
-              <div style={sectionTitle}>Obligaciones de Hacer ({hacerCovenants.length})</div>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead>
-                  <tr>
-                    <TH style={{ width: '45%' }}>Obligación</TH>
-                    <TH style={{ textAlign: 'center', width: '12%' }}>Estado</TH>
-                    <TH>Comentario de la Empresa</TH>
-                  </tr>
-                </thead>
-                <tbody>
-                  {hacerCovenants.map((cov, i) => {
-                    const status = condStatuses[cov.id] || 'CUMPLE';
-                    const comment = condComments[cov.id] || '';
-                    const s = STATUS_STYLE[status];
-                    return (
-                      <tr key={cov.id} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                        <TD style={{ verticalAlign: 'top' }}>{cov.description || cov.name}</TD>
-                        <TD style={{ ...cellCStyle, verticalAlign: 'top' }}>
-                          <StatusPill status={status} />
-                        </TD>
-                        <TD style={{ verticalAlign: 'top', fontSize: 8, color: comment ? '#334155' : '#94a3b8', fontStyle: comment ? 'normal' : 'italic' }}>
-                          {comment || 'Sin comentario'}
-                        </TD>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {noHacerCovenants.length > 0 && (
-            <div style={sectionCard}>
-              <div style={sectionKicker}>Restricciones</div>
-              <div style={sectionTitle}>No Hacer ({noHacerCovenants.length})</div>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead>
-                  <tr>
-                    <TH style={{ width: '45%' }}>Restricción</TH>
-                    <TH style={{ textAlign: 'center', width: '12%' }}>Estado</TH>
-                    <TH>Comentario de la Empresa</TH>
-                  </tr>
-                </thead>
-                <tbody>
-                  {noHacerCovenants.map((cov, i) => {
-                    const status = condStatuses[cov.id] || 'CUMPLE';
-                    const comment = condComments[cov.id] || '';
-                    return (
-                      <tr key={cov.id} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                        <TD style={{ verticalAlign: 'top' }}>{cov.description || cov.name}</TD>
-                        <TD style={{ ...cellCStyle, verticalAlign: 'top' }}>
-                          <StatusPill status={status} />
-                        </TD>
-                        <TD style={{ verticalAlign: 'top', fontSize: 8, color: comment ? '#334155' : '#94a3b8', fontStyle: comment ? 'normal' : 'italic' }}>
-                          {comment || 'Sin comentario'}
-                        </TD>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
+          {condCovenants.length === 0 && <p style={{ fontSize: 11, color: '#64748b' }}>Sin condiciones de hacer o no hacer registradas para esta facility.</p>}
+          {condCovenants.length > 0 && (() => {
+            const statusOf = (cov: Covenant_DB): CondStatus => cov.monitoringPaused ? 'PAUSADO' : condStatuses[cov.id] || 'SIN_DATO';
+            const count = (status: CondStatus) => condCovenants.filter(c => statusOf(c) === status).length;
+            const shortText = (text = '', max = 230) => text.length > max ? `${text.slice(0, max).replace(/\s+\S*$/, '')}…` : text;
+            const table = (title: string, items: Covenant_DB[]) => items.length > 0 && (
+              <div style={{ marginBottom: 20 }}>
+                <h3 style={{ ...sectionTitle, margin: '0 0 8px' }}>{title} ({items.length})</h3>
+                <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+                  <thead>
+                    <tr>
+                      <TH style={{ width: 62, textAlign: 'center' }}>Estatus</TH>
+                      <TH>Condición</TH>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((cov, i) => {
+                      const status = statusOf(cov);
+                      const description = (cov.description || '').trim();
+                      const comment = (condComments[cov.id] || '').trim();
+                      return (
+                        <tr key={cov.id} style={{ backgroundColor: status === 'INCUMPLE' ? '#fff1f2' : i % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
+                          <TD style={{ textAlign: 'center', padding: '7px 4px' }}><ConditionMark status={status} /></TD>
+                          <TD style={{ padding: '7px 8px' }}>
+                            <div style={{ fontSize: 9.5, fontWeight: 900, color: '#0f172a' }}>{cov.name}</div>
+                            {description && description !== cov.name && <div title={description} style={{ fontSize: 8, color: '#64748b', marginTop: 2, lineHeight: 1.4 }}>{shortText(description, 220)}</div>}
+                            {comment && <div style={{ fontSize: 8.5, color: '#1e293b', marginTop: 4, lineHeight: 1.45 }}><b>Comentario:</b> {comment}</div>}
+                          </TD>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+            return (
+              <>
+                <ReportKpis items={[
+                  { label: 'Cumplen', value: String(count('CUMPLE')), color: '#059669' },
+                  { label: 'Incumplen', value: String(count('INCUMPLE')), color: '#e11d48' },
+                  { label: 'En alerta', value: String(count('ALERTA')), color: '#d97706' },
+                  { label: 'Total obligaciones', value: String(condCovenants.length), note: `${hacerCovenants.length} hacer · ${noHacerCovenants.length} no hacer` },
+                ]} />
+                {table('Obligaciones de hacer', hacerCovenants)}
+                {table('Obligaciones de no hacer', noHacerCovenants)}
+              </>
+            );
+          })()}
           <ReportFooter />
         </div>
       )}
 
-      {/* ── PAGE 3: Cartera — Concentraciones y Análisis ── */}
-      <div
-        ref={carteraRef}
-        className="pdf-page"
-        style={{ width: 794, backgroundColor: '#f8fafc', padding: '36px 44px', fontFamily: "'Inter', 'Helvetica Neue', Arial, sans-serif", boxSizing: 'border-box' }}
-      >
-        <div style={{ ...vc, gap: 14, marginBottom: 20 }}>
-          <div style={{ ...vcc, width: 46, height: 46, borderRadius: 14, backgroundColor: '#ffffff', color: '#0018E6', fontSize: 20, fontWeight: 900, border: '1px solid #dbe3ef' }}>FM</div>
-          <div>
-            <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', letterSpacing: '-0.04em', lineHeight: 1 }}>{commercialName}</div>
-            <div style={{ fontSize: 12, fontWeight: 900, color: '#6b98ff', marginTop: 5 }}>Cartera — Concentraciones y Análisis</div>
-          </div>
-        </div>
+      <ClientReportSections key={client.id} includeDetails={includeDetails} client={client} transactions={transactions} statements={statements} covenants={covenants} loanTapes={loanTapes} customFields={customFields} institutionalLiabilities={institutionalLiabilities} monitoringPeriod={monitoringPeriod} reportTransactionId={activeReportTransactionId} financialView={financialView} measurementConfig={covenantMeasurementConfig} visible={blockVisible} order={id => block(id).order} pageStyle={reportPageStyle} footer={<ReportFooter />} onReady={handleExtrasReady} />
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginBottom: 16 }}>
-          {[
-            { label: 'Cartera Vigente', value: '91.2%', color: '#059669' },
-            { label: 'Cartera Atrasada', value: '5.7%', color: '#d97706' },
-            { label: 'Cartera Vencida', value: '3.1%', color: '#e11d48' },
-            { label: 'Score de Riesgo', value: '82/100', color: '#0f172a' },
-          ].map(item => (
-            <div key={item.label} style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, backgroundColor: '#fff' }}>
-              <div style={{ fontSize: 7, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.08em' }}>{item.label}</div>
-              <div style={{ fontSize: 15, fontWeight: 900, color: item.color, marginTop: 2 }}>{item.value}</div>
-            </div>
-          ))}
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
-          <div>
-            <div style={sectionKicker}>Cartera</div>
-            <div style={{ ...sectionTitle, fontSize: 10, marginBottom: 6 }}>Concentración por Cliente</div>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr><TH>Acreditado</TH><TH style={{ textAlign: 'right' }}>Saldo</TH><TH style={{ textAlign: 'right' }}>%</TH></tr></thead>
-              <tbody>
-                {[
-                  ['Industrias Monterrey SA', '$4,820,000', 24.3, 'high'],
-                  ['Comercializadora del Golfo', '$3,010,000', 15.1, 'medium'],
-                  ['Grupo Transportista Norte', '$1,950,000', 9.8, 'low'],
-                  ['Constructora Delta', '$1,640,000', 8.2, 'low'],
-                  ['Distribuidora Altamira', '$1,280,000', 6.4, 'low'],
-                  ['Servicios Integrales MX', '$980,000', 4.9, 'low'],
-                  ['Agroindustrial Reyes', '$760,000', 3.8, 'low'],
-                ].map(([name, saldo, pct, sev], i) => (
-                  <tr key={String(name)} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                    <TD>{name}</TD>
-                    <TD style={{ textAlign: 'right', fontFamily: 'monospace' }}>{saldo}</TD>
-                    <TD style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 700, color: sev === 'high' ? '#e11d48' : sev === 'medium' ? '#d97706' : '#334155' }}>{pct}%</TD>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <div>
-            <div style={sectionKicker}>Cartera</div>
-            <div style={{ ...sectionTitle, fontSize: 10, marginBottom: 6 }}>Concentración por Industria</div>
-            <BarChart
-              width={330} height={190}
-              data={[
-                { name: 'Automotriz', pct: 31.2 },
-                { name: 'Comercio', pct: 22.4 },
-                { name: 'Servicios', pct: 18.0 },
-                { name: 'Construcción', pct: 14.6 },
-                { name: 'Agroindustria', pct: 8.3 },
-                { name: 'Transporte', pct: 5.5 },
-              ]}
-              layout="vertical"
-              margin={{ top: 4, right: 20, left: 4, bottom: 4 }}
-            >
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
-              <XAxis type="number" tick={{ fontSize: 8, fill: '#94a3b8' }} unit="%" />
-              <YAxis type="category" dataKey="name" width={82} tick={{ fontSize: 8, fill: '#334155' }} />
-              <Bar dataKey="pct" fill="#0018E6" radius={[0, 4, 4, 0]} barSize={14} />
-            </BarChart>
-          </div>
-        </div>
-
-        <div style={{ marginBottom: 14 }}>
-          <div style={sectionKicker}>Calidad</div>
-          <div style={{ ...sectionTitle, fontSize: 10, marginBottom: 6 }}>Distribución DPD (% de Saldo)</div>
-          <BarChart
-            width={700} height={160}
-            data={[
-              { name: '0d', pct: 71.4 },
-              { name: '1-30d', pct: 15.6 },
-              { name: '31-60d', pct: 5.7 },
-              { name: '61-90d', pct: 4.3 },
-              { name: '91-180d', pct: 2.1 },
-              { name: '>180d', pct: 0.9 },
-            ]}
-            margin={{ top: 4, right: 8, left: 0, bottom: 4 }}
-          >
-            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-            <XAxis dataKey="name" tick={{ fontSize: 8, fill: '#334155' }} />
-            <YAxis tick={{ fontSize: 8, fill: '#94a3b8' }} unit="%" />
-            <Bar dataKey="pct" radius={[4, 4, 0, 0]} barSize={32}>
-              {['#059669', '#84cc16', '#d97706', '#f97316', '#e11d48', '#991b1b'].map((color, i) => (
-                <Cell key={i} fill={color} />
-              ))}
-            </Bar>
-          </BarChart>
-        </div>
-
-        <div>
-          <div style={sectionKicker}>Control Interno</div>
-          <div style={{ ...sectionTitle, fontSize: 10, marginBottom: 6 }}>Movimientos y Anomalías del Mes</div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
-            {[
-              { label: 'Créditos Nuevos', value: '6', color: '#059669' },
-              { label: 'Créditos Deteriorados', value: '3', color: '#e11d48' },
-              { label: 'Créditos Mejorados', value: '5', color: '#059669' },
-              { label: 'Inconsistencias DPD', value: '1', color: '#d97706' },
-            ].map(item => (
-              <div key={item.label} style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: 8, backgroundColor: '#fff' }}>
-                <div style={{ fontSize: 7, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em' }}>{item.label}</div>
-                <div style={{ fontSize: 13, fontWeight: 900, color: item.color, marginTop: 2 }}>{item.value}</div>
-              </div>
-            ))}
-          </div>
-        </div>
-
+      {/* Aforo histórico: sólo observaciones registradas, sin cifras de ejemplo. */}
+      {blockVisible('aforo') && <div ref={elegibilidadRef} data-report-block="aforo" className="pdf-page" style={{ ...reportPageStyle, order: block('aforo').order }}>
+        <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', marginBottom: 20 }}>{commercialName}</div>
+        <div style={{ ...sectionTitle, marginBottom: 8 }}>Aforo</div>
+        <AforoReportPage client={client} covenants={covenants} transactionId={activeReportTransactionId || ''} facilityName={transactions.find(t => t.id === activeReportTransactionId)?.name || ''}
+          monitoringPeriod={monitoringPeriod.slice(0, 7)} history={allScopedAforoHistory} includeDetails={includeDetails} mode={reportMode} onReady={setAforoReady} />
         <ReportFooter />
-      </div>
+      </div>}
 
-      {/* ── PAGE 4: Aforo — Análisis vs. Criterios de Elegibilidad ── */}
-      <div
-        ref={elegibilidadRef}
-        className="pdf-page"
-        style={{ width: 794, backgroundColor: '#f8fafc', padding: '36px 44px', fontFamily: "'Inter', 'Helvetica Neue', Arial, sans-serif", boxSizing: 'border-box' }}
-      >
-        <div style={{ ...vc, gap: 14, marginBottom: 20 }}>
-          <div style={{ ...vcc, width: 46, height: 46, borderRadius: 14, backgroundColor: '#ffffff', color: '#0018E6', fontSize: 20, fontWeight: 900, border: '1px solid #dbe3ef' }}>FM</div>
-          <div>
-            <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', letterSpacing: '-0.04em', lineHeight: 1 }}>{commercialName}</div>
-            <div style={{ fontSize: 12, fontWeight: 900, color: '#6b98ff', marginTop: 5 }}>Aforo — Concentración vs. Criterios de Elegibilidad</div>
-          </div>
-        </div>
-
-        <div style={{ marginBottom: 20 }}>
-          <div style={sectionKicker}>Aforo</div>
-          <div style={{ ...sectionTitle, marginBottom: 8 }}>Evolución Mensual (Real vs. Requerido Mínimo)</div>
-          <LineChart
-            width={700} height={200}
-            data={[
-              { name: 'ABR 26', aforo: 1.37 },
-              { name: 'MAY 26', aforo: 1.55 },
-              { name: 'JUN 26', aforo: 1.35 },
-              { name: 'JUL 26', aforo: 1.33 },
-              { name: 'AGO 26', aforo: 1.41 },
-              { name: 'SEP 26', aforo: 1.44 },
-            ]}
-            margin={{ top: 8, right: 16, left: 0, bottom: 4 }}
-          >
-            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-            <XAxis dataKey="name" tick={{ fontSize: 9, fill: '#334155' }} />
-            <YAxis domain={[1.0, 1.7]} tick={{ fontSize: 9, fill: '#94a3b8' }} />
-            <Tooltip />
-            <ReferenceLine y={1.25} stroke="#e11d48" strokeDasharray="4 4" label={{ value: 'Mín. 1.25', position: 'insideBottomLeft', fontSize: 9, fill: '#e11d48' }} />
-            <Line type="monotone" dataKey="aforo" stroke="#0018E6" strokeWidth={2.5} dot={{ r: 4, fill: '#0018E6' }} />
-          </LineChart>
-        </div>
-
-        <div>
-          <div style={sectionKicker}>Elegibilidad</div>
-          <div style={{ ...sectionTitle, marginBottom: 8 }}>Concentración vs. Criterios de Elegibilidad del Contrato</div>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead>
-              <tr><TH>Criterio</TH><TH style={{ textAlign: 'right' }}>Real</TH><TH style={{ textAlign: 'right' }}>Límite</TH><TH style={{ textAlign: 'center' }}>Estado</TH></tr>
-            </thead>
-            <tbody>
-              {[
-                { label: 'Concentración máx. por acreditado', real: '24.3%', limit: '≤ 20%', ok: false },
-                { label: 'Concentración máx. por industria', real: '31.2%', limit: '≤ 35%', ok: true },
-                { label: 'Top 10 créditos / cartera total', real: '38.4%', limit: '≤ 40%', ok: true },
-                { label: 'Cartera atrasada (1-90d)', real: '5.7%', limit: '≤ 8%', ok: true },
-                { label: 'Cartera vencida (>90d)', real: '3.1%', limit: '≤ 5%', ok: true },
-                { label: 'Plazo promedio ponderado', real: '18 meses', limit: '≤ 24 meses', ok: true },
-                { label: 'Ticket promedio', real: '$142,000', limit: '≤ $250,000', ok: true },
-                { label: 'Créditos a partes relacionadas', real: '0%', limit: '≤ 5%', ok: true },
-              ].map((row, i) => (
-                <tr key={row.label} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                  <TD>{row.label}</TD>
-                  <TD style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 700 }}>{row.real}</TD>
-                  <TD style={{ textAlign: 'right', fontFamily: 'monospace', color: '#94a3b8' }}>{row.limit}</TD>
-                  <TD style={{ textAlign: 'center' }}>
-                    <span style={{ backgroundColor: (row.ok ? '#059669' : '#e11d48') + '20', color: row.ok ? '#059669' : '#e11d48', padding: '2px 8px', borderRadius: 4, fontSize: 8, fontWeight: 900 }}>
-                      {row.ok ? 'CUMPLE' : 'NO CUMPLE'}
-                    </span>
-                  </TD>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
+      {/* Conciliación respaldada por las fuentes del cliente; sin cifras de ejemplo. */}
+      {blockVisible('dun') && <div ref={fiscalBuroRef} data-report-block="dun" className="pdf-page" style={{ ...reportPageStyle, order: block('dun').order }}>
+        <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', marginBottom: 20 }}>{commercialName}</div>
+        <DunReportSummary client={client} statements={statements} liabilities={institutionalLiabilities} onReady={setDunReady} />
         <ReportFooter />
-      </div>
+      </div>}
 
-      {/* ── PAGE 5: Línea de Vida del Crédito ── */}
-      <div
-        ref={lineaVidaRef}
-        className="pdf-page"
-        style={{ width: 794, backgroundColor: '#f8fafc', padding: '36px 44px', fontFamily: "'Inter', 'Helvetica Neue', Arial, sans-serif", boxSizing: 'border-box' }}
-      >
-        <div style={{ ...vc, gap: 14, marginBottom: 20 }}>
-          <div style={{ ...vcc, width: 46, height: 46, borderRadius: 14, backgroundColor: '#ffffff', color: '#0018E6', fontSize: 20, fontWeight: 900, border: '1px solid #dbe3ef' }}>FM</div>
-          <div>
-            <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', letterSpacing: '-0.04em', lineHeight: 1 }}>{commercialName}</div>
-            <div style={{ fontSize: 12, fontWeight: 900, color: '#6b98ff', marginTop: 5 }}>Línea de Vida del Crédito — Hallazgos Relevantes</div>
-          </div>
-        </div>
 
-        <div>
-          {[
-            { date: 'SEP 26', type: 'Covenant', title: 'Cobertura de Servicio de Deuda en alerta (0.98x vs. 0.93/0.90 req.)', severity: 'warning' as const },
-            { date: 'AGO 26', type: 'Aforo', title: 'Aforo se mantuvo dentro de rango (1.41 vs. 1.25/1.40 req.)', severity: 'good' as const },
-            { date: 'JUL 26', type: 'Amortización', title: 'Amortización programada aplicada sin incidencias — $850,000', severity: 'good' as const },
-            { date: 'JUN 26', type: 'Covenant', title: 'Cartera Atrasada se acercó al límite superior (18.66% vs. 17/20% req.)', severity: 'warning' as const },
-            { date: 'MAY 26', type: 'Disposición', title: 'Disposición adicional de línea autorizada — $2,000,000', severity: 'info' as const },
-            { date: 'ABR 26', type: 'Deterioro', title: 'Acreditado "Constructora Delta" migró de 1-30d a 31-60d DPD', severity: 'bad' as const },
-            { date: 'MAR 26', type: 'Documentación', title: 'Reporte Buró de Crédito actualizado — Score 712', severity: 'info' as const },
-            { date: 'FEB 26', type: 'Covenant', title: 'Apalancamiento Ajustado en alerta (113% vs. 118/125% req.)', severity: 'warning' as const },
-            { date: 'ENE 26', type: 'Amortización', title: 'Amortización extraordinaria voluntaria aplicada — $1,200,000', severity: 'good' as const },
-            { date: 'DIC 25', type: 'Aforo', title: 'Cierre de ejercicio — Aforo 1.26, dentro de rango', severity: 'good' as const },
-          ].map((ev, i, arr) => {
-            const color = ev.severity === 'bad' ? '#e11d48' : ev.severity === 'warning' ? '#d97706' : ev.severity === 'good' ? '#059669' : '#64748b';
-            return (
-              <div key={i} style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '9px 0', borderBottom: i < arr.length - 1 ? '1px solid #e2e8f0' : 'none' }}>
-                <span style={{ width: 9, height: 9, borderRadius: 999, backgroundColor: color, marginTop: 5, flexShrink: 0 }} />
-                <div style={{ flex: 1 }}>
-                  <span style={{ fontSize: 9, fontWeight: 900, color: '#94a3b8', width: 42, display: 'inline-block' }}>{ev.date}</span>
-                  <span style={{ fontSize: 8, fontWeight: 900, color, textTransform: 'uppercase', letterSpacing: '0.04em', backgroundColor: color + '15', padding: '2px 6px', borderRadius: 4, marginLeft: 6 }}>{ev.type}</span>
-                  <span style={{ fontSize: 10, color: '#334155', marginLeft: 10 }}>{ev.title}</span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        <ReportFooter />
-      </div>
-
-      {/* ── PAGE 6: Estatus Fiscal y Buró de Crédito ── */}
-      <div
-        ref={fiscalBuroRef}
-        className="pdf-page"
-        style={{ width: 794, backgroundColor: '#f8fafc', padding: '36px 44px', fontFamily: "'Inter', 'Helvetica Neue', Arial, sans-serif", boxSizing: 'border-box' }}
-      >
-        <div style={{ ...vc, gap: 14, marginBottom: 20 }}>
-          <div style={{ ...vcc, width: 46, height: 46, borderRadius: 14, backgroundColor: '#ffffff', color: '#0018E6', fontSize: 20, fontWeight: 900, border: '1px solid #dbe3ef' }}>FM</div>
-          <div>
-            <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', letterSpacing: '-0.04em', lineHeight: 1 }}>{commercialName}</div>
-            <div style={{ fontSize: 12, fontWeight: 900, color: '#6b98ff', marginTop: 5 }}>Estatus Fiscal y Buró de Crédito</div>
-          </div>
-        </div>
-
-        <div style={{ marginBottom: 20 }}>
-          <div style={sectionKicker}>SAT</div>
-          <div style={{ ...sectionTitle, marginBottom: 8 }}>Cumplimiento Fiscal</div>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead><tr><TH>Concepto</TH><TH style={{ textAlign: 'center' }}>Estado</TH><TH>Comentarios</TH></tr></thead>
-            <tbody>
-              {[
-                ['Opinión de Cumplimiento 32D', true, 'Positiva, vigente'],
-                ['Declaración Anual 2025', true, 'Presentada en tiempo'],
-                ['Declaraciones Mensuales (IVA/ISR)', true, 'Al corriente'],
-                ['CFDI Activo / Sin Restricción', true, 'Sin restricción de folios'],
-                ['Créditos Fiscales Firmes', true, 'Sin adeudos reportados'],
-              ].map(([concept, ok, note], i) => (
-                <tr key={String(concept)} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                  <TD>{concept}</TD>
-                  <TD style={{ textAlign: 'center' }}>
-                    <span style={{ backgroundColor: (ok ? '#059669' : '#e11d48') + '20', color: ok ? '#059669' : '#e11d48', padding: '2px 8px', borderRadius: 4, fontSize: 8, fontWeight: 900 }}>
-                      {ok ? 'CUMPLE' : 'NO CUMPLE'}
-                    </span>
-                  </TD>
-                  <TD style={{ fontSize: 8, color: '#64748b' }}>{note}</TD>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div>
-          <div style={sectionKicker}>Buró de Crédito</div>
-          <div style={{ ...sectionTitle, marginBottom: 8 }}>Historial Crediticio</div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginBottom: 10 }}>
-            {[
-              { label: 'Score Buró', value: '712' },
-              { label: 'Línea Otorgada', value: '$8,500,000' },
-              { label: 'Saldo Actual Reportado', value: '$7,352,134' },
-              { label: 'Última Consulta', value: 'Sep 2026' },
-            ].map(item => (
-              <div key={item.label} style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, backgroundColor: '#fff' }}>
-                <div style={{ fontSize: 7, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.08em' }}>{item.label}</div>
-                <div style={{ fontSize: 13, fontWeight: 900, color: '#0f172a', marginTop: 2 }}>{item.value}</div>
-              </div>
-            ))}
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 12 }}>
-            <div style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px', backgroundColor: '#fff' }}>
-              <div style={{ fontSize: 8, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 2 }}>Score Buró (300–850)</div>
-              <BarChart width={320} height={70} data={[{ name: 'Score', value: 712 }]} layout="vertical" margin={{ top: 4, right: 10, left: 0, bottom: 4 }}>
-                <XAxis type="number" domain={[300, 850]} tick={{ fontSize: 7, fill: '#94a3b8' }} />
-                <YAxis type="category" dataKey="name" hide />
-                <ReferenceLine x={650} stroke="#94a3b8" strokeDasharray="3 3" />
-                <Bar dataKey="value" radius={[0, 6, 6, 0]} barSize={20} fill="#059669" />
-              </BarChart>
-            </div>
-            <div style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px', backgroundColor: '#fff' }}>
-              <div style={{ fontSize: 8, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 2 }}>Utilización de Línea Reportada</div>
-              <BarChart width={320} height={70} data={[{ name: 'Utilización', value: 86.5 }]} layout="vertical" margin={{ top: 4, right: 10, left: 0, bottom: 4 }}>
-                <XAxis type="number" domain={[0, 100]} tick={{ fontSize: 7, fill: '#94a3b8' }} />
-                <YAxis type="category" dataKey="name" hide />
-                <Bar dataKey="value" radius={[0, 6, 6, 0]} barSize={20} fill="#0018E6" />
-              </BarChart>
-            </div>
-          </div>
-
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead><tr><TH>Acreedor</TH><TH style={{ textAlign: 'right' }}>Saldo</TH><TH style={{ textAlign: 'center' }}>Atraso Máx.</TH><TH style={{ textAlign: 'center' }}>Estatus</TH></tr></thead>
-            <tbody>
-              {[
-                ['Banco Comercial del Norte', '$3,200,000', '0d', true],
-                ['Fondeadora Alterna I', '$2,450,134', '0d', true],
-                ['Arrendadora Industrial', '$1,701,000', '0d', true],
-              ].map(([lender, balance, atraso, ok], i) => (
-                <tr key={String(lender)} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                  <TD>{lender}</TD>
-                  <TD style={{ textAlign: 'right', fontFamily: 'monospace' }}>{balance}</TD>
-                  <TD style={{ textAlign: 'center', fontFamily: 'monospace' }}>{atraso}</TD>
-                  <TD style={{ textAlign: 'center' }}>
-                    <span style={{ backgroundColor: (ok ? '#059669' : '#e11d48') + '20', color: ok ? '#059669' : '#e11d48', padding: '2px 8px', borderRadius: 4, fontSize: 8, fontWeight: 900 }}>AL CORRIENTE</span>
-                  </TD>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p style={{ fontSize: 8, color: '#94a3b8', marginTop: 10, fontStyle: 'italic' }}>Documento de buró adjunto disponible en la sección "Documentación" de la página 1.</p>
-        </div>
-
-        <ReportFooter />
-      </div>
-
-      {/* ── PAGE 7: Cliente vs. Benchmark del Mes ── */}
-      <div
-        ref={benchmarkRef}
-        className="pdf-page"
-        style={{ width: 794, backgroundColor: '#f8fafc', padding: '36px 44px', fontFamily: "'Inter', 'Helvetica Neue', Arial, sans-serif", boxSizing: 'border-box' }}
-      >
-        <div style={{ ...vc, gap: 14, marginBottom: 20 }}>
-          <div style={{ ...vcc, width: 46, height: 46, borderRadius: 14, backgroundColor: '#ffffff', color: '#0018E6', fontSize: 20, fontWeight: 900, border: '1px solid #dbe3ef' }}>FM</div>
-          <div>
-            <div style={{ fontSize: 24, fontWeight: 900, color: '#020617', letterSpacing: '-0.04em', lineHeight: 1 }}>{commercialName}</div>
-            <div style={{ fontSize: 12, fontWeight: 900, color: '#6b98ff', marginTop: 5 }}>Cliente vs. Cohorte del Mes (Benchmark)</div>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginBottom: 16 }}>
-          {[
-            { label: 'Segmento', value: 'SOFOM · Factoraje · Pyme' },
-            { label: 'Clientes en Cohorte', value: '18' },
-            { label: 'Periodo', value: 'Sep 2026' },
-          ].map(item => (
-            <div key={item.label} style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, backgroundColor: '#fff' }}>
-              <div style={{ fontSize: 7, fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.08em' }}>{item.label}</div>
-              <div style={{ fontSize: 13, fontWeight: 900, color: '#0f172a', marginTop: 2 }}>{item.value}</div>
-            </div>
-          ))}
-        </div>
-
-        {(() => {
-          const benchRatios = [
-            { name: 'Margen Financiero', client: '42.1%', cohort: '38.6%', pct: 68, better: true },
-            { name: 'Rentabilidad Operativa', client: '15.0%', cohort: '12.4%', pct: 71, better: true },
-            { name: 'Deuda / EBITDA', client: '2.4x', cohort: '3.1x', pct: 62, better: true },
-            { name: 'DSCR', client: '1.6x', cohort: '1.3x', pct: 59, better: true },
-            { name: 'Razón Corriente', client: '0.9x', cohort: '1.2x', pct: 28, better: false },
-            { name: 'Apalancamiento', client: '113%', cohort: '121%', pct: 55, better: true },
-            { name: 'ROA', client: '15.0%', cohort: '11.2%', pct: 74, better: true },
-            { name: 'ROE', client: '11.2%', cohort: '9.8%', pct: 63, better: true },
-            { name: 'IMOR (Cartera Vencida)', client: '3.1%', cohort: '4.4%', pct: 70, better: true },
-          ];
-          return (
-            <>
-              <div style={{ ...sectionTitle, fontSize: 11, marginBottom: 4 }}>Percentil del Cliente vs. Cohorte (por razón)</div>
-              <BarChart
-                width={700} height={210}
-                data={benchRatios}
-                layout="vertical"
-                margin={{ top: 4, right: 24, left: 8, bottom: 4 }}
-              >
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
-                <XAxis type="number" domain={[0, 100]} tick={{ fontSize: 8, fill: '#94a3b8' }} />
-                <YAxis type="category" dataKey="name" width={150} tick={{ fontSize: 8.5, fill: '#334155' }} />
-                <Tooltip />
-                <ReferenceLine x={50} stroke="#94a3b8" strokeDasharray="3 3" />
-                <Bar dataKey="pct" radius={[0, 4, 4, 0]} barSize={12}>
-                  {benchRatios.map((row, i) => (
-                    <Cell key={i} fill={row.better ? '#059669' : '#e11d48'} />
-                  ))}
-                </Bar>
-              </BarChart>
-
-              <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 10 }}>
-                <thead>
-                  <tr><TH>Razón</TH><TH style={{ textAlign: 'right' }}>Cliente</TH><TH style={{ textAlign: 'right' }}>Mediana Cohorte</TH><TH style={{ textAlign: 'center' }}>vs. Cohorte</TH></tr>
-                </thead>
-                <tbody>
-                  {benchRatios.map((row, i) => (
-                    <tr key={row.name} style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8fafc' }}>
-                      <TD>{row.name}</TD>
-                      <TD style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 900 }}>{row.client}</TD>
-                      <TD style={{ textAlign: 'right', fontFamily: 'monospace', color: '#94a3b8' }}>{row.cohort}</TD>
-                      <TD style={{ textAlign: 'center' }}>
-                        <span style={{ backgroundColor: (row.better ? '#059669' : '#e11d48') + '20', color: row.better ? '#059669' : '#e11d48', padding: '2px 8px', borderRadius: 4, fontSize: 8, fontWeight: 900 }}>
-                          {row.better ? 'MEJOR' : 'POR DEBAJO'}
-                        </span>
-                      </TD>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </>
-          );
-        })()}
-
-        <ReportFooter />
-      </div>
     </div>
   );
 };

@@ -35,3 +35,30 @@ export function rateForMonth(f: RateFormula, tiiePct: number | null | undefined)
 }
 
 export type MonthlySeries = Record<string, number>;   // 'YYYY-MM' → % anual al cierre del mes
+
+// Business rule (2026-10-23): un pasivo "TIIE + sobretasa" SIN tasa capturada usa la TIIE de Banxico del mes de análisis (o la
+// última publicada antes) + su sobretasa. Así entra a la tasa ponderada, al costo anual y a los rangos de tasa en vez de quedar
+// "sin tasa". La tasa capturada (fija) siempre manda.
+export interface EffectiveRateInfo { variableCount: number; variableBalance: number; tiieBySeries: Partial<Record<ReferenceSeries, { month: string; pct: number }>> }
+export function latestOnOrBefore(series: MonthlySeries | undefined, month: string): { month: string; pct: number } | null {
+  if (!series) return null;
+  const m = Object.keys(series).filter(k => k <= month).sort().at(-1);
+  return m ? { month: m, pct: series[m] } : null;
+}
+export function withEffectiveRates<T extends { interestRate: number | null; rateDescription?: string | null; currentBalance: number | null }>(
+  liabilities: T[], rates: Partial<Record<ReferenceSeries, MonthlySeries>>, month: string,
+): { rows: T[]; info: EffectiveRateInfo } {
+  const info: EffectiveRateInfo = { variableCount: 0, variableBalance: 0, tiieBySeries: {} };
+  const rows = liabilities.map(l => {
+    const f = parseRateFormula(l.rateDescription);
+    if (!f) return l;
+    info.variableCount += 1; info.variableBalance += l.currentBalance || 0;
+    if (l.interestRate !== null) return l;
+    const t = latestOnOrBefore(rates[f.series], month);
+    if (!t) return l;
+    info.tiieBySeries[f.series] = t;
+    const r = rateForMonth(f, t.pct);
+    return r === null ? l : { ...l, interestRate: r };
+  });
+  return { rows, info };
+}

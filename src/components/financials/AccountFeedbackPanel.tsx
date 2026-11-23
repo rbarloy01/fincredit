@@ -8,7 +8,7 @@ import { accountFeedbackFor, normalizeAccountName, saveAccountFeedback } from '.
 const CONCEPTS = [
   'totalAssets', 'totalLiabilities', 'equity', 'cash', 'loanPortfolio', 'managedPortfolio', 'pastDuePortfolio', 'loanLossReserves',
   'totalDebt', 'banksFundsShortTerm', 'banksFundsLongTerm', 'currentAssets', 'currentLiabilities',
-  'revenue', 'interestIncome', 'feeIncome', 'interestExpense', 'adminSellingOperatingExpenses', 'ebitda', 'netIncome',
+  'revenue', 'interestIncome', 'feeIncome', 'coreBusinessIncome', 'adjustedFinancialMargin', 'adjustedOperatingIncome', 'interestExpense', 'adminSellingOperatingExpenses', 'ebitda', 'netIncome',
 ] as const;
 
 const money = (v: number | null) => (v === null ? '—' : v.toLocaleString('es-MX', { maximumFractionDigits: 0 }));

@@ -4,7 +4,7 @@ import LoginPage from './components/auth/LoginPage';
 import ClientList from './components/clients/ClientList';
 import { Client, CustomField, db, RolloutGuardFeature, RolloutGuardResult } from './db/index';
 import { AISettings, loadAISettings } from './services/ai';
-import { Activity, AlertTriangle, BarChart3, Building2, ClipboardList, Inbox, LayoutDashboard, Settings, LogOut, RefreshCw, ShieldAlert, ShieldCheck, Moon, Sun, Sparkles, HelpCircle } from 'lucide-react';
+import { Activity, AlertTriangle, BarChart3, Building2, ClipboardList, Gauge, LayoutDashboard, Settings, LogOut, RefreshCw, ShieldAlert, ShieldCheck, Moon, Sun, Sparkles, HelpCircle, Menu, X } from 'lucide-react';
 import { isSupabaseConfigured, supabaseConfigError } from './lib/supabase';
 import { lazyWithChunkRetry, resetChunkRetryStateForCurrentBuild } from './lib/lazyWithChunkRetry';
 import { logDiag } from './lib/telemetry';
@@ -24,8 +24,9 @@ const AssistantDock = lazyWithChunkRetry(() => import('./components/assistant/As
 const OnboardingTour = lazyWithChunkRetry(() => import('./components/onboarding/OnboardingTour'), 'onboarding-tour');
 const HelpCenter = lazyWithChunkRetry(() => import('./components/onboarding/HelpCenter'), 'help-center');
 const CompanyDefaultPage = lazyWithChunkRetry(() => import('./components/zscore/CompanyDefaultPage'), 'zscore');
+const ScoreAxcessPage = lazyWithChunkRetry(() => import('./components/score/ScoreAxcessPage'), 'score');
 
-type Route = 'dashboard' | 'clients' | 'client_new' | 'client_edit' | 'client_detail' | 'crm' | 'benchmarking' | 'consolidation' | 'lifecycle' | 'zscore' | 'ingestion' | 'settings';
+type Route = 'dashboard' | 'clients' | 'client_new' | 'client_edit' | 'client_detail' | 'crm' | 'benchmarking' | 'consolidation' | 'lifecycle' | 'zscore' | 'ingestion' | 'score' | 'settings';
 
 resetChunkRetryStateForCurrentBuild();
 
@@ -189,6 +190,18 @@ class RouteErrorBoundary extends Component<
 const App: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
   const [route, setRoute] = useState<Route>('dashboard');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [settingSaveFailed, setSettingSaveFailed] = useState(false);
+  useEffect(() => {
+    const failed = () => setSettingSaveFailed(true);
+    window.addEventListener('finmonitor-setting-save-failed', failed);
+    return () => window.removeEventListener('finmonitor-setting-save-failed', failed);
+  }, []);
+  useEffect(() => {
+    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') setMobileNavOpen(false); };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, []);
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
   const [editingClient, setEditingClient] = useState<Client | undefined>(undefined);
   const [aiSettings, setAiSettings] = useState<AISettings>(loadAISettings);
@@ -336,7 +349,8 @@ const App: React.FC = () => {
     { id: 'benchmarking' as Route, label: 'Benchmarking', icon: BarChart3 },
     { id: 'lifecycle' as Route, label: 'Línea de vida', icon: Activity },
     { id: 'zscore' as Route, label: 'Z-Score', icon: ShieldAlert },
-    ...(session.role === 'manager' ? [{ id: 'ingestion' as Route, label: 'Ingestion', icon: Inbox }] : []),
+    // Ingestión salió del menú (2026-10-26, pedido del usuario): en su lugar va el Score Axcess.
+    { id: 'score' as Route, label: 'Score', icon: Gauge },
     ...(session.role === 'manager' ? [{ id: 'settings' as Route, label: 'Configuración', icon: Settings }] : []),
   ];
   const activeNavItem = navItems.find(item =>
@@ -347,7 +361,9 @@ const App: React.FC = () => {
   return (
     <div className={`finmonitor-shell theme-${theme} flex h-screen overflow-hidden`}>
       {/* Sidebar */}
-      <aside className="app-sidebar w-[17.5rem] bg-white border-r border-slate-200 flex flex-col shadow-sm flex-shrink-0">
+      {mobileNavOpen && <button className="mobile-nav-backdrop" aria-label="Cerrar menú lateral" onClick={() => setMobileNavOpen(false)} />}
+      <aside id="app-navigation" aria-label="Navegación principal" className={`app-sidebar ${mobileNavOpen ? 'is-open' : ''} w-[17.5rem] bg-white border-r border-slate-200 flex flex-col shadow-sm flex-shrink-0`}>
+        <button type="button" className="mobile-nav-control self-end m-2 rounded-lg p-2 text-slate-600" aria-label="Cerrar navegación" onClick={() => setMobileNavOpen(false)}><X className="h-5 w-5" /></button>
         {/* Logo */}
         <div className="p-6 border-b border-slate-100">
           <div className="flex items-center gap-3">
@@ -374,7 +390,7 @@ const App: React.FC = () => {
             <button
               key={item.id}
               data-tour={`nav-${item.id}`}
-              onClick={() => setRoute(item.id)}
+              onClick={() => { setRoute(item.id); setMobileNavOpen(false); }}
               className={`w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold transition-all ${
                 route === item.id || (route === 'client_detail' && item.id === 'clients') || (route === 'client_new' && item.id === 'clients') || (route === 'client_edit' && item.id === 'clients')
                   ? 'bg-indigo-600 text-white shadow-md shadow-indigo-200 translate-x-1'
@@ -438,10 +454,11 @@ const App: React.FC = () => {
       </aside>
 
       {/* Main content */}
-      <main className="app-main flex-1 overflow-y-auto">
+      <main className="app-main flex-1 min-w-0 overflow-y-auto">
         <div className="app-topbar sticky top-0 z-30 border-b border-slate-200 bg-white/80 px-8 py-4 backdrop-blur-xl">
           <div className="flex items-center justify-between gap-4">
-            <div>
+            <button type="button" className="mobile-nav-control rounded-lg border border-slate-200 p-2 text-slate-600" aria-label="Abrir navegación" aria-expanded={mobileNavOpen} aria-controls="app-navigation" onClick={() => setMobileNavOpen(true)}><Menu className="h-5 w-5" /></button>
+            <div className="flex-1">
               <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">FinMonitor</p>
               <h2 className="mt-1 text-lg font-black tracking-tight text-slate-900">{activeNavItem?.label || 'Vista'}</h2>
             </div>
@@ -455,6 +472,7 @@ const App: React.FC = () => {
             </div>
           </div>
         </div>
+        {settingSaveFailed && <div role="alert" className="mx-4 my-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"><p className="font-bold">No se pudo guardar un cambio.</p><p>El servidor no confirmó el guardado. Vuelve a intentarlo antes de dar ese cambio por guardado.</p><button type="button" className="mt-2 font-bold underline" onClick={() => setSettingSaveFailed(false)}>Cerrar aviso</button></div>}
         <RouteErrorBoundary key={route} onReset={() => setRoute('clients')}>
         <Suspense fallback={<RouteFallback />}>
           {route === 'dashboard' && (
@@ -493,6 +511,9 @@ const App: React.FC = () => {
             <CompanyDefaultPage />
           )}
 
+          {route === 'score' && (
+            <ScoreAxcessPage session={session} />
+          )}
           {route === 'ingestion' && session.role === 'manager' && (
             <IngestionInboxPage session={session} />
           )}

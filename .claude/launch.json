@@ -4,7 +4,9 @@
     {
       "name": "finmonitor",
       "runtimeExecutable": "/Users/syscap/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
-      "runtimeArgs": ["node_modules/.bin/vite"],
+      "runtimeArgs": [
+        "node_modules/.bin/vite"
+      ],
       "port": 4175
     }
   ]

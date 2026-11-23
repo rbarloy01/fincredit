@@ -1,7 +1,17 @@
+import { consolidateStatementVersions } from '../lib/statementVersions';
 // FinMonitor DB — Supabase backend
 import { supabase } from '../lib/supabase';
 import { normalizeFinancialNumberString, parseFinancialNumber } from '../lib/numberParsing';
 import { logDiag } from '../lib/telemetry';
+import { withHierarchySections } from '../lib/accountClassification';
+import { transactionPipelineKey, withCovenantMonitoring, withTransactionMonitoring, type TransactionMonitoringMap } from '../lib/transactionMonitoring';
+import { summarizeLifecycleLoanTape, type LifecycleLoanTape } from '../lib/lifecycleLoanTape';
+import { concurrentReads } from '../lib/concurrentReads';
+import { COVENANT_RULES_KEY } from '../lib/covenantPeriodRules';
+import { EXTERNAL_COVENANT_KEY } from '../lib/externalCovenants';
+import { connectCrmTransactions, transactionDispositionsKey, type CrmTransactionMeta } from '../lib/crmTransactionLinks';
+import type { MasterOrgPipelineMeta } from '../lib/pipelineAnalytics';
+import type { FacilityDisposition } from '../lib/facilityLife';
 
 export type Role = 'manager' | 'analyst' | 'pending';
 export type ActiveRole = Exclude<Role, 'pending'>;
@@ -33,8 +43,9 @@ export interface Client {
   createdAt: string;
   paymentHistory: Array<{
     month: string;
-    principalStatus: 'paid' | 'unpaid' | 'none';
-    interestStatus: 'paid' | 'unpaid' | 'none';
+    // late = pagó, pero con atraso (amarillo «!»); unpaid = no pagó / vencido.
+    principalStatus: 'paid' | 'late' | 'unpaid' | 'none';
+    interestStatus: 'paid' | 'late' | 'unpaid' | 'none';
     principalAmount?: string;
     interestAmount?: string;
     transactionId?: string;
@@ -45,7 +56,7 @@ export interface Client {
   defaultFrequency12m: number;
   opinion: string;
   aforoRequerido: string;
-  aforoHistory: Array<{ month: string; value: string; status: 'good' | 'warning' | 'bad'; transactionId?: string }>;
+  aforoHistory: Array<{ month: string; value: string; status: 'good' | 'warning' | 'bad'; transactionId?: string; evaluated?: boolean; missingAsBreach?: boolean }>;
   documentation: Array<{ id: string; name: string; date: string; periodicity: string; isCompliant: boolean; comments: string }>;
   reportDate: string;
   frequency: 'mensual' | 'trimestral';
@@ -128,6 +139,7 @@ export interface CrmTimelineItem {
 }
 
 export interface Transaction {
+  monitoringPaused?: boolean;
   id: string;
   clientId: string;
   name: string;
@@ -156,11 +168,12 @@ export interface ContractFile {
 }
 
 export interface Covenant_DB {
+  monitoringPaused?: boolean;
   id: string;
   clientId: string;
   transactionId?: string;
   name: string;
-  type: 'financial' | 'hacer' | 'noHacer';
+  type: 'financial' | 'hacer' | 'noHacer' | 'externo';
   formula: string;
   threshold: string;
   operator: 'gt' | 'lt' | 'gte' | 'lte' | 'none';
@@ -466,7 +479,7 @@ function toContractFile(r: any): ContractFile {
 function toCovenant(r: any): Covenant_DB {
   return {
     id: r.id, clientId: r.client_id, transactionId: r.transaction_id,
-    name: r.name, type: r.type, formula: r.formula || '', threshold: normalizeFinancialNumberString(r.threshold),
+    name: r.name, type: r.formula_by_period?.[EXTERNAL_COVENANT_KEY] ? 'externo' : r.type, formula: r.formula || '', threshold: normalizeFinancialNumberString(r.threshold),
     operator: r.operator || 'none', description: r.description || '',
     complianceStatus: r.compliance_status || 'pendiente',
     formulaByPeriod: r.formula_by_period || {},
@@ -599,7 +612,7 @@ function toStatement(r: any): FinancialStatement_DB {
     sourceCompanyName: r.source_company_name,
     documentType: r.document_type, period: r.period, periodDate: r.period_date,
     uploadDate: r.upload_date, fileName: r.file_name || '',
-    rawLineItems: jsonArray(r.raw_line_items), mappedData: jsonObject(r.mapped_data) as FinancialStatement_DB['mappedData'],
+    rawLineItems: withHierarchySections(jsonArray(r.raw_line_items)), mappedData: jsonObject(r.mapped_data) as FinancialStatement_DB['mappedData'],
     extraAccounts: jsonArray(r.extra_accounts),
   };
 }
@@ -617,85 +630,7 @@ function normalizedStatementAccountName(value: unknown) {
     .replace(/[^a-z0-9]/g, '');
 }
 
-function rawLineItemMergeKey(item: FinancialStatement_DB['rawLineItems'][number] & { sourceKey?: string; metric?: string }) {
-  return [
-    item.metric || '',
-    item.statementType || 'otro',
-    normalizedStatementAccountName(item.name),
-  ].join('|');
-}
-
-function mergeRawLineItems(items: FinancialStatement_DB['rawLineItems']) {
-  const grouped = new Map<string, FinancialStatement_DB['rawLineItems'][number]>();
-  for (const item of items || []) {
-    const key = rawLineItemMergeKey(item);
-    const existing = grouped.get(key);
-    if (!existing) {
-      grouped.set(key, { ...item, value: normalizeFinancialWriteValue(item.value), sectionPath: item.sectionPath ?? null });
-      continue;
-    }
-
-    const existingValue = normalizeFinancialWriteValue(existing.value);
-    const incomingValue = normalizeFinancialWriteValue(item.value);
-    grouped.set(key, {
-      ...existing,
-      value: existingValue === incomingValue ? existingValue : existingValue + incomingValue,
-      sectionPath: existing.sectionPath || item.sectionPath || null,
-      source: existing.source || item.source,
-      statementType: existing.statementType || item.statementType || 'otro',
-    });
-  }
-  return Array.from(grouped.values());
-}
-
-function mergeMappedMetric(current: unknown, incoming: unknown) {
-  const a = normalizeFinancialWriteValue(current);
-  const b = normalizeFinancialWriteValue(incoming);
-  if (!a) return b;
-  if (!b) return a;
-  if (a === b) return a;
-  return a + b;
-}
-
-function mergeStatementRows(statements: FinancialStatement_DB[]) {
-  const grouped = new Map<string, FinancialStatement_DB>();
-  for (const statement of statements) {
-    const key = `${statement.clientId}|${statement.periodDate || statement.period}`;
-    const existing = grouped.get(key);
-    if (!existing) {
-      grouped.set(key, {
-        ...statement,
-        rawLineItems: mergeRawLineItems(statement.rawLineItems || []),
-        mappedData: { ...EMPTY_MAPPED_DATA, ...(statement.mappedData || {}) },
-        extraAccounts: [...(statement.extraAccounts || [])],
-      });
-      continue;
-    }
-
-    existing.rawLineItems = mergeRawLineItems([...existing.rawLineItems, ...(statement.rawLineItems || [])]);
-
-    const allMetrics = new Set([...Object.keys(existing.mappedData || {}), ...Object.keys(statement.mappedData || {})]);
-    for (const metric of allMetrics) {
-      existing.mappedData[metric] = mergeMappedMetric(existing.mappedData?.[metric], statement.mappedData?.[metric]);
-    }
-
-    const extraKeys = new Set(existing.extraAccounts.map(account => `${account.key}|${account.label}|${normalizeFinancialWriteValue(account.value)}`));
-    for (const account of statement.extraAccounts || []) {
-      const accountKey = `${account.key}|${account.label}|${normalizeFinancialWriteValue(account.value)}`;
-      if (!extraKeys.has(accountKey)) {
-        existing.extraAccounts.push(account);
-        extraKeys.add(accountKey);
-      }
-    }
-
-    existing.sourceDocumentId = existing.sourceDocumentId || statement.sourceDocumentId;
-    existing.sourceCompanyName = existing.sourceCompanyName || statement.sourceCompanyName;
-    existing.documentType = joinStatementValues([existing.documentType, statement.documentType]) || existing.documentType || statement.documentType;
-    existing.fileName = joinStatementValues([existing.fileName, statement.fileName]);
-    existing.period = existing.period || statement.period;
-  }
-  return Array.from(grouped.values());
-}
+const mergeStatementRows = consolidateStatementVersions;
 
 function toLoanTape(r: any): LoanTape_DB {
   return {
@@ -1136,18 +1071,18 @@ export const db = {
     if (error) err('deleteClient', error);
   },
 
-  async getClientSetting<T>(clientId: string, key: string, fallback: T): Promise<T> {
-    const localFallback = () => legacyLocalValue(key, fallback);
-    const hasLegacyLocal = () => {
-      try { return localStorage.getItem(key) !== null; } catch { return false; }
-    };
+  // Business rule (2026-10-20): a client setting belongs to ONE client. The browser cache used to be keyed only by `key`, and a
+  // client without a row inherited (and SAVED) the last client's value: Altea got Red Girasol's liability history. The cache is
+  // now per client and is never used to create a row for another client.
+  async getClientSetting<T>(clientId: string, key: string, fallback: T, options: { strict?: boolean } = {}): Promise<T> {
+    const cacheKey = `${key}::${clientId}`;
     const { data, error } = await supabase
       .from('client_settings')
       .select('value')
       .eq('client_id', clientId)
       .eq('key', key)
       .maybeSingle();
-    if (error) {
+    if (error || data?.value === undefined || data?.value === null) {
       const legacy = await supabase
         .from('custom_fields')
         .select('value')
@@ -1156,21 +1091,20 @@ export const db = {
         .maybeSingle();
       if (!legacy.error && legacy.data?.value) {
         try {
-          const parsed = JSON.parse(legacy.data.value);
-          localStorage.setItem(key, JSON.stringify(parsed));
-          return parsed as T;
-        } catch {}
+          const value = JSON.parse(legacy.data.value) as T;
+          try { localStorage.setItem(cacheKey, JSON.stringify(value)); } catch {}
+          return value;
+        } catch { if (options.strict) throw new Error('El dato guardado no tiene un formato válido.'); }
       }
-      const value = localFallback();
-      if (value !== fallback) void this.setClientSetting(clientId, key, value);
-      return value;
+      // En conciliaciones, una falla de lectura no demuestra que la fuente esté vacía.
+      if (options.strict && (error || legacy.error)) err('getClientSetting', error || legacy.error);
+      if (error || legacy.error) {
+        try { const cached = localStorage.getItem(cacheKey); if (cached !== null) return JSON.parse(cached) as T; } catch {}
+      }
+      try { localStorage.setItem(cacheKey, JSON.stringify(fallback)); } catch {}
+      return fallback;
     }
-    if (data?.value === undefined || data?.value === null) {
-      const value = localFallback();
-      if (hasLegacyLocal()) void this.setClientSetting(clientId, key, value);
-      return value;
-    }
-    localStorage.setItem(key, JSON.stringify(data.value));
+    try { localStorage.setItem(cacheKey, JSON.stringify(data.value)); } catch {}
     return data.value as T;
   },
 
@@ -1188,21 +1122,47 @@ export const db = {
     }, {} as Record<string, T>);
   },
 
+  async getCrmPipelinesForClients(clientIds: string[], transactionsByClient?: Record<string, Transaction[]>): Promise<Record<string, MasterOrgPipelineMeta>> {
+    if (!clientIds.length) return {};
+    if (clientIds.length > 25) {
+      const batches = Array.from({ length: Math.ceil(clientIds.length / 25) }, (_, i) => clientIds.slice(i * 25, (i + 1) * 25));
+      const results = await concurrentReads(batches, ids => this.getCrmPipelinesForClients(ids, transactionsByClient), 3);
+      return Object.assign({}, ...results);
+    }
+    const keys = ['master_org_pipeline', ...clientIds.flatMap(id => [transactionPipelineKey(id), transactionDispositionsKey(id)])];
+    const [transactions, rows] = await Promise.all([
+      transactionsByClient || this.getTransactionsForClients(clientIds),
+      fetchAllRows((from, to) => supabase.from('client_settings').select('client_id,key,value')
+        .in('client_id', clientIds).in('key', keys).order('client_id').order('key').range(from, to), 'getCrmPipelinesForClients'),
+    ]);
+    const settings = new Map(rows.map(row => [`${row.client_id}::${row.key}`, row.value]));
+    const read = <T>(id: string, key: string, fallback: T): T => settings.has(`${id}::${key}`)
+      ? (settings.get(`${id}::${key}`) ?? fallback) as T : fallback;
+    return Object.fromEntries(clientIds.map(id => [id, connectCrmTransactions(id,
+      read<MasterOrgPipelineMeta>(id, 'master_org_pipeline', { underwriting: null, monitoring: [], historial: [] }),
+      transactions[id] || [],
+      read<Record<string, CrmTransactionMeta>>(id, transactionPipelineKey(id), {}),
+      read<Record<string, FacilityDisposition[]>>(id, transactionDispositionsKey(id), {}),
+    )]));
+  },
+
   async setClientSetting<T>(clientId: string, key: string, value: T): Promise<void> {
-    localStorage.setItem(key, JSON.stringify(value));
     const { error } = await supabase
       .from('client_settings')
       .upsert({ client_id: clientId, key, value, updated_at: new Date().toISOString() }, { onConflict: 'client_id,key' });
     if (error) {
-      await supabase.from('custom_fields').delete().eq('client_id', clientId).eq('label', `__setting:${key}`);
-      const legacy = await supabase.from('custom_fields').insert({
-        client_id: clientId,
-        label: `__setting:${key}`,
-        value: JSON.stringify(value),
-        field_type: 'setting',
-      });
-      if (legacy.error) console.warn(`setClientSetting fallback local (${key}):`, legacy.error.message);
+      // Actualizar el respaldo existente: borrar antes de insertar podía perder el ajuste anterior.
+      const existing = await supabase.from('custom_fields').select('id').eq('client_id', clientId).eq('label', `__setting:${key}`).maybeSingle();
+      const row = { client_id: clientId, label: `__setting:${key}`, value: JSON.stringify(value), field_type: 'setting' };
+      const legacy = existing.error ? existing : existing.data?.id
+        ? await supabase.from('custom_fields').update(row).eq('id', existing.data.id).eq('client_id', clientId)
+        : await supabase.from('custom_fields').insert(row);
+      if (legacy.error) {
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('finmonitor-setting-save-failed'));
+        err('setClientSetting', legacy.error);
+      }
     }
+    try { localStorage.setItem(`${key}::${clientId}`, JSON.stringify(value)); } catch {}
   },
 
   async getOrgSetting<T>(userId: string, key: string, fallback: T): Promise<T> {
@@ -1400,6 +1360,22 @@ export const db = {
   },
 
   // ── Transactions ───────────────────────────────────────────────────────────
+  async getTransactionMonitoringForClients(clientIds: string[]): Promise<Record<string, TransactionMonitoringMap>> {
+    if (!clientIds.length) return {};
+    const { data, error } = await supabase.from('client_settings').select('client_id,key,value')
+      .in('client_id', clientIds).in('key', clientIds.map(transactionPipelineKey));
+    const result: Record<string, TransactionMonitoringMap> = {};
+    for (const row of data || []) {
+      if (row.key === transactionPipelineKey(row.client_id)) result[row.client_id] = row.value || {};
+    }
+    // Compatibilidad con los estados guardados antes en ajustes locales o custom_fields.
+    await Promise.all(clientIds.filter(id => error || !result[id]).map(async id => {
+      result[id] = error ? await this.getClientSetting(id, transactionPipelineKey(id), {} as TransactionMonitoringMap)
+        : legacyLocalValue(transactionPipelineKey(id), {} as TransactionMonitoringMap);
+    }));
+    return result;
+  },
+
   async createTransaction(data: Omit<Transaction, 'id' | 'createdAt'>): Promise<Transaction> {
     const { data: row, error } = await supabase.from('transactions').insert({
       client_id: data.clientId, name: data.name, description: data.description,
@@ -1414,14 +1390,16 @@ export const db = {
   async getTransactions(clientId: string): Promise<Transaction[]> {
     const { data, error } = await supabase.from('transactions').select('*').eq('client_id', clientId).order('created_at', { ascending: false });
     if (error) err('getTransactions', error);
-    return (data || []).map(toTransaction);
+    const meta = await this.getTransactionMonitoringForClients([clientId]);
+    return (data || []).map(toTransaction).map(tx => withTransactionMonitoring(tx, meta[clientId] || {}));
   },
 
   async getTransactionsForClients(clientIds: string[]): Promise<Record<string, Transaction[]>> {
     if (!clientIds.length) return {};
     const data = await fetchAllRows((from, to) => supabase.from('transactions').select('*').in('client_id', clientIds).order('created_at', { ascending: false }).order('id').range(from, to), 'getTransactionsForClients');
+    const meta = await this.getTransactionMonitoringForClients(clientIds);
     return data.map(toTransaction).reduce((acc, transaction) => {
-      (acc[transaction.clientId] ||= []).push(transaction);
+      (acc[transaction.clientId] ||= []).push(withTransactionMonitoring(transaction, meta[transaction.clientId] || {}));
       return acc;
     }, {} as Record<string, Transaction[]>);
   },
@@ -1429,7 +1407,9 @@ export const db = {
   async getTransactionById(id: string): Promise<Transaction | undefined> {
     const { data, error } = await supabase.from('transactions').select('*').eq('id', id).maybeSingle();
     if (error) err('getTransactionById', error);
-    return data ? toTransaction(data) : undefined;
+    if (!data) return undefined;
+    const meta = await this.getTransactionMonitoringForClients([data.client_id]);
+    return withTransactionMonitoring(toTransaction(data), meta[data.client_id] || {});
   },
 
   async updateTransaction(id: string, updates: Partial<Transaction>): Promise<void> {
@@ -1535,7 +1515,16 @@ export const db = {
       is_custom: data.isCustom, extracted_from: data.extractedFrom || null,
     };
     let { data: row, error } = await supabase.from('covenants').insert(payload).select().single();
+    // Covenant externo: si la base aún tiene el CHECK viejo de tipo, se guarda como 'hacer' y se reconoce por su regla.
+    if (error && data.type === 'externo' && /check|covenants_type/i.test(String(error.message || ''))) {
+      payload.type = 'hacer';
+      const retry = await supabase.from('covenants').insert(payload).select().single();
+      row = retry.data;
+      error = retry.error;
+    }
     if (error && String(error.message || '').includes('formula_by_period')) {
+      if (data.type === 'externo') err('createCovenant', error);
+      if (data.formulaByPeriod?.[COVENANT_RULES_KEY]) err('createCovenant', error);
       delete payload.formula_by_period;
       const retry = await supabase.from('covenants').insert(payload).select().single();
       row = retry.data;
@@ -1548,15 +1537,17 @@ export const db = {
   async getCovenants(clientId: string): Promise<Covenant_DB[]> {
     const { data, error } = await supabase.from('covenants').select('*').eq('client_id', clientId).order('created_at');
     if (error) err('getCovenants', error);
-    return (data || []).map(toCovenant);
+    const meta = await this.getTransactionMonitoringForClients([clientId]);
+    return (data || []).map(toCovenant).map(cov => withCovenantMonitoring(cov, meta[clientId] || {}));
   },
 
   async getCovenantsForClients(clientIds: string[]): Promise<Record<string, Covenant_DB[]>> {
     if (!clientIds.length) return {};
     const { data, error } = await supabase.from('covenants').select('*').in('client_id', clientIds).order('created_at');
     if (error) err('getCovenantsForClients', error);
+    const meta = await this.getTransactionMonitoringForClients(clientIds);
     return (data || []).map(toCovenant).reduce((acc, covenant) => {
-      (acc[covenant.clientId] ||= []).push(covenant);
+      (acc[covenant.clientId] ||= []).push(withCovenantMonitoring(covenant, meta[covenant.clientId] || {}));
       return acc;
     }, {} as Record<string, Covenant_DB[]>);
   },
@@ -1564,7 +1555,9 @@ export const db = {
   async getCovenantById(id: string): Promise<Covenant_DB | undefined> {
     const { data, error } = await supabase.from('covenants').select('*').eq('id', id).maybeSingle();
     if (error) err('getCovenantById', error);
-    return data ? toCovenant(data) : undefined;
+    if (!data) return undefined;
+    const meta = await this.getTransactionMonitoringForClients([data.client_id]);
+    return withCovenantMonitoring(toCovenant(data), meta[data.client_id] || {});
   },
 
   async updateCovenant(id: string, updates: Partial<Covenant_DB>): Promise<void> {
@@ -1579,6 +1572,7 @@ export const db = {
     if ((updates as any).complianceStatus !== undefined) row.compliance_status = (updates as any).complianceStatus;
     let { error } = await supabase.from('covenants').update(row).eq('id', id);
     if (error && String(error.message || '').includes('formula_by_period')) {
+      if (updates.formulaByPeriod?.[COVENANT_RULES_KEY] || updates.formulaByPeriod?.[EXTERNAL_COVENANT_KEY]) err('updateCovenant', error);
       delete row.formula_by_period;
       if (Object.keys(row).length === 0) return;
       const retry = await supabase.from('covenants').update(row).eq('id', id);
@@ -1609,6 +1603,19 @@ export const db = {
     const { data, error } = await supabase.from('covenant_annotations').select('*').eq('covenant_id', covenantId).order('created_at');
     if (error) err('getAnnotations', error);
     return (data || []).map(toAnnotation);
+  },
+
+  async getAnnotationsForCovenants(covenantIds: string[]): Promise<Record<string, CovenantAnnotation[]>> {
+    const grouped: Record<string, CovenantAnnotation[]> = {};
+    for (let offset = 0; offset < covenantIds.length; offset += 200) {
+      const ids = covenantIds.slice(offset, offset + 200);
+      const rows = await fetchAllRows((from, to) => supabase.from('covenant_annotations').select('*').in('covenant_id', ids).order('created_at').order('id').range(from, to), 'getAnnotationsForCovenants');
+      for (const row of rows) {
+        const note = toAnnotation(row);
+        (grouped[note.covenantId] ||= []).push(note);
+      }
+    }
+    return grouped;
   },
 
   // ── Private Source Documents ───────────────────────────────────────────────
@@ -1692,6 +1699,13 @@ export const db = {
     return data.signedUrl;
   },
 
+  async downloadSourceDocument(id: string): Promise<Blob> {
+    const url = await this.createSignedDocumentUrl(id, 180);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('No se pudo descargar el documento original.');
+    return response.blob();
+  },
+
   // ── Financial Statements ───────────────────────────────────────────────────
   async createStatement(data: Omit<FinancialStatement_DB, 'id' | 'uploadDate'>): Promise<FinancialStatement_DB> {
     const payload = {
@@ -1712,10 +1726,11 @@ export const db = {
     return toStatement(row);
   },
 
-  async getStatements(clientId: string): Promise<FinancialStatement_DB[]> {
+  async getStatements(clientId: string, options: { consolidate?: boolean } = {}): Promise<FinancialStatement_DB[]> {
     const { data, error } = await supabase.from('financial_statements').select('*').eq('client_id', clientId).order('period_date');
     if (error) err('getStatements', error);
-    return mergeStatementRows((data || []).map(toStatement));
+    const statements = (data || []).map(toStatement);
+    return options.consolidate === false ? statements : mergeStatementRows(statements);
   },
 
   async getStatementsForClients(clientIds: string[]): Promise<Record<string, FinancialStatement_DB[]>> {
@@ -1794,10 +1809,73 @@ export const db = {
     return toLoanTape(row);
   },
 
-  async getLoanTapes(clientId: string): Promise<LoanTape_DB[]> {
-    const { data, error } = await supabase.from('loan_tapes').select('*').eq('client_id', clientId).order('upload_date', { ascending: false });
-    if (error) err('getLoanTapes', error);
-    return (data || []).map(toLoanTape);
+  async getLoanTapes(clientId: string, options: { signal?: AbortSignal; onProgress?: (completed: number, total: number) => void } = {}): Promise<LoanTape_DB[]> {
+    options.signal?.throwIfAborted();
+    const metadata = await db.getLoanTapeMetadata(clientId, options.signal);
+    let completed = 0;
+    options.onProgress?.(0, metadata.length);
+    // Cada JSON sigue en su propia consulta; hasta tres avanzan a la vez para no serializar toda la cartera.
+    return concurrentReads(metadata, async item => {
+      const tape = await db.getLoanTapeById(item.id, clientId, options.signal);
+      if (!tape) throw new Error(`No se pudo cargar el archivo «${item.fileName || item.name}». Vuelve a intentar.`);
+      options.onProgress?.(++completed, metadata.length);
+      return tape;
+    }, 3, options.signal);
+  },
+
+  // Aforo sólo necesita las filas estándar; evita descargar análisis, editor y tablas originales duplicadas.
+  async getLoanTapesForAforo(clientId: string, signal?: AbortSignal): Promise<LoanTape_DB[]> {
+    signal?.throwIfAborted();
+    const metadata: LoanTape_DB[] = await db.getLoanTapeMetadata(clientId, signal);
+    return concurrentReads(metadata, async tape => {
+      let query = supabase.from('loan_tapes').select('standardized:extracted_data->_standardized,cutoff:extracted_data->>_cutoff')
+        .eq('client_id', clientId).eq('id', tape.id);
+      if (signal) query = query.abortSignal(signal);
+      const { data, error } = await query.maybeSingle();
+      if (error) err('getLoanTapesForAforo', error);
+      if (Array.isArray(data?.standardized) && data.standardized.length) return { ...tape, extractedData: { _standardized: data.standardized, ...(typeof data.cutoff === 'string' ? { _cutoff: data.cutoff } : {}) } };
+      const legacy = await db.getLoanTapeById(tape.id, clientId, signal);
+      if (!legacy) throw new Error(`No se pudo cargar el archivo «${tape.fileName || tape.name}».`);
+      return legacy;
+    }, 3, signal);
+  },
+
+  async getLoanTapesForLifecycle(clientId: string): Promise<LifecycleLoanTape[]> {
+    const metadata = await db.getLoanTapeMetadata(clientId);
+    const tapes: LifecycleLoanTape[] = [];
+    for (const tape of metadata) {
+      // Un solo archivo por consulta; omite filas originales, análisis y estado del editor duplicados.
+      const { data, error } = await supabase.from('loan_tapes')
+        .select('standardized:extracted_data->_standardized,summary:extracted_data->_analysis->summary')
+        .eq('client_id', clientId).eq('id', tape.id).maybeSingle();
+      if (error) err('getLoanTapesForLifecycle', error);
+      if (!data) throw new Error(`No se pudo cargar el archivo «${tape.fileName || tape.name}».`);
+      if (Array.isArray(data.standardized)) {
+        tapes.push(summarizeLifecycleLoanTape({ ...tape, extractedData: { _standardized: data.standardized, _analysis: { summary: data.summary } } }));
+      } else {
+        // Los archivos antiguos aún no tienen filas estandarizadas; se leen individualmente.
+        const legacy = await db.getLoanTapeById(tape.id, clientId);
+        if (!legacy) throw new Error(`No se pudo cargar el archivo «${tape.fileName || tape.name}».`);
+        tapes.push(summarizeLifecycleLoanTape(legacy));
+      }
+    }
+    return tapes;
+  },
+
+  async getLoanTapeMetadata(clientId: string, signal?: AbortSignal): Promise<LoanTape_DB[]> {
+    const tapes: LoanTape_DB[] = [];
+    const pageSize = 200;
+    for (let offset = 0; ; offset += pageSize) {
+      let query = supabase.from('loan_tapes')
+        .select('id,client_id,name,upload_date,file_name,tape_type')
+        .eq('client_id', clientId).order('upload_date', { ascending: false }).order('id')
+        .range(offset, offset + pageSize - 1);
+      if (signal) query = query.abortSignal(signal);
+      const { data, error } = await query;
+      if (error) err('getLoanTapeMetadata', error);
+      tapes.push(...(data || []).map(toLoanTape));
+      if ((data || []).length < pageSize) return tapes;
+    }
   },
 
   // Which of these clients have at least one loan tape — one tiny query, no extracted_data.
@@ -1815,16 +1893,24 @@ export const db = {
     // Metadatos de todos los tapes + su fecha de corte (sin el JSON pesado); los DOS cortes más recientes se traen
     // completos (Underwriting / reporte usan el corte actual y lo comparan contra el anterior). Antes se traía el
     // último archivo SUBIDO, que no siempre es el corte más reciente → Underwriting quedaba vacío.
-    const { data, error } = await supabase.from('loan_tapes')
-      .select('id,client_id,name,upload_date,file_name,tape_type,cutoff:extracted_data->_standardized->0->>file_date')
-      .eq('client_id', clientId).order('upload_date', { ascending: false });
-    if (error) err('getLoanTapesForDetail', error);
-    const metas = (data || []).map((r: any) => ({ ...toLoanTape(r), extractedData: r.cutoff ? { _cutoff: r.cutoff } : null }));
+    const metas = await db.getLoanTapeMetadata(clientId);
+    // La extracción de una fecha del JSON también lee el documento: se acota a un archivo por consulta.
+    await concurrentReads(metas, async tape => {
+      const { data, error } = await supabase.from('loan_tapes')
+        .select('cutoff:extracted_data->_standardized->0->>file_date')
+        .eq('client_id', clientId).eq('id', tape.id).maybeSingle();
+      if (error) err('getLoanTapesForDetail', error);
+      tape.extractedData = data?.cutoff ? { _cutoff: data.cutoff } : null;
+    });
     if (metas.length === 0) return metas;
     const byCutoff = [...metas].sort((a, b) => String(b.extractedData?._cutoff || b.uploadDate).localeCompare(String(a.extractedData?._cutoff || a.uploadDate)));
     const fullIds = byCutoff.slice(0, 2).map(t => t.id);
-    const { data: full } = await supabase.from('loan_tapes').select('*').in('id', fullIds);
-    const fullById = new Map((full || []).map((r: any) => [r.id, toLoanTape(r)]));
+    const fullById = new Map<string, LoanTape_DB>();
+    for (const id of fullIds) {
+      const full = await db.getLoanTapeById(id, clientId);
+      if (!full) throw new Error('No se pudo cargar uno de los cortes de cartera. Vuelve a intentar.');
+      fullById.set(id, full);
+    }
     return metas.map(t => fullById.get(t.id) || t);
   },
 
@@ -1853,8 +1939,11 @@ export const db = {
     }, {} as Record<string, number>);
   },
 
-  async getLoanTapeById(id: string): Promise<LoanTape_DB | undefined> {
-    const { data, error } = await supabase.from('loan_tapes').select('*').eq('id', id).maybeSingle();
+  async getLoanTapeById(id: string, clientId?: string, signal?: AbortSignal): Promise<LoanTape_DB | undefined> {
+    let query = supabase.from('loan_tapes').select('*').eq('id', id);
+    if (clientId) query = query.eq('client_id', clientId);
+    if (signal) query = query.abortSignal(signal);
+    const { data, error } = await query.maybeSingle();
     if (error) err('getLoanTapeById', error);
     return data ? toLoanTape(data) : undefined;
   },

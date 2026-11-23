@@ -1,3 +1,6 @@
+import { evaluateDefinedConcept } from './financialMetrics';
+import { incomeStatementVerticalBase, incomeStatementVerticalValue } from './incomeStatementVertical';
+import { readClientConcepts } from './clientConcepts';
 // FinMonitor Export Utility — v2
 // Excel: ExcelJS | PDF/PNG: html2canvas + jsPDF
 
@@ -8,6 +11,7 @@ import type {
 import {
   buildCovenantAnalystInsight,
   evaluateFormula,
+  evaluateCovenantForStatement,
   formulaLabel,
   getMetric,
   isPercentCovenant,
@@ -18,6 +22,7 @@ import {
   standardRatioFormula,
   standardRatios,
 } from './financialMetrics';
+import { resolveCovenantPeriod, covenantPeriodRules, type CovenantPeriodRule } from './covenantPeriodRules';
 import { buildLoanTapeExportContexts, type LoanTapeExportContext } from './loanTapeAnalytics';
 import {
   normalizeLoanTapeAnalystState,
@@ -34,7 +39,11 @@ import { profileSourceColumns, type SourceTable } from './sourceColumns';
 import { type ComplianceLog, monthsEndingAt, monthLabel as complianceMonthLabel } from './covenantCompliance';
 import type { AssetLiabilityAnalysis } from './assetLiabilityAnalysis';
 import { classifyAccount } from './accountClassification';
-import type { CockpitData } from './loanTapeCockpit';
+import { buildCockpitData, buildVintage, snapshotAnalysis, type CockpitData } from './loanTapeCockpit';
+
+function hasMissingMonitoringInputs(formula: string, statement: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): boolean {
+  return evaluateFormula(formula, statement, siblings) === null;
+}
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -776,6 +785,13 @@ function covenantDataRowMap(statements: FinancialStatement_DB[], concepts: Defin
   return rows;
 }
 
+// Las referencias "del mes" restan el corte anterior, que en la hoja de datos no siempre es la columna contigua:
+// se escribe el valor calculado por la app en lugar de una fórmula de celdas.
+function covenantExcelValue(formula: string, dataCol: string, rowMap: Record<string, number>, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[]): string | number {
+  if ((formula || '').includes('"ref:month:')) return evaluateFormula(formula, stmt, siblings) ?? '=""';
+  return formulaToExcelCellRefs(formula, dataCol, rowMap);
+}
+
 function formulaToExcelCellRefs(formula: string, dataCol: string, rowMap: Record<string, number>): string {
   const f = (formula || '').trim();
   const ref = (key: string) => {
@@ -856,6 +872,14 @@ function covenantCompareFormula(actualCell: string, limitCell: string, operator:
     operator === 'lte' ? `${actualCell}<=${limitCell}` :
     'TRUE';
   return `=IF(OR(NOT(ISNUMBER(${actualCell})),NOT(ISNUMBER(${limitCell}))),"",IF(${compare},"CUMPLE","INCUMPLE"))`;
+}
+
+function covenantScheduledCompareFormula(actualCell: string, limitCell: string, effective: Covenant_DB, rule?: CovenantPeriodRule) {
+  const comparison = covenantCompareFormula(actualCell, limitCell, effective.operator);
+  if (!rule) return comparison;
+  const second = rule.level2 ? resolveCovenantThreshold({ ...effective, threshold: rule.level2 }) : null;
+  const breach = second === null ? '"INCUMPLE"' : `IF(${actualCell}${covenantOperatorLabel(effective.operator)}${second},"INCUMPLE NIVEL 1","INCUMPLE NIVEL 2")`;
+  return comparison.replace('"INCUMPLE"', breach).replace('"CUMPLE"', `IF(${limitCell}=0,"CUMPLE",IF(ABS((${actualCell}-${limitCell})/${limitCell})<0.15,"ALERTA","CUMPLE"))`);
 }
 
 function covenantCushionFormula(actualCell: string, limitCell: string, operator: Covenant_DB['operator']) {
@@ -964,13 +988,13 @@ function verticalBaseValue(stmt: FinancialStatement_DB, segment: string, bases: 
     return totalAssets;
   }
 
+  if (segment === 'Estado de Resultados') return incomeStatementVerticalValue(stmt, bases[segment] || '', concepts);
   const customKey = bases[segment];
   if (customKey) {
     const concept = customKey.startsWith('concept:') ? concepts.find(c => c.id === customKey.slice('concept:'.length)) : undefined;
-    const custom = concept ? evaluateFormula(`expr:${JSON.stringify(concept.tokens)}`, stmt) : rawValueByKey(stmt, customKey);
+    const custom = concept ? evaluateDefinedConcept(concept, stmt) : rawValueByKey(stmt, customKey);
     if (custom !== null) return custom;
   }
-  if (segment === 'Estado de Resultados') return stmt.mappedData.revenue || find(['total ingresos', 'ingresos', 'ventas']);
   return null;
 }
 
@@ -1493,11 +1517,13 @@ function addVerticalBaseRow(
   concepts: DefinedConcept[] = [],
 ) {
   const rowNumber = rows.length + 1;
-  const row: SheetDef['rows'][0] = [totalLabelForSection(section), section];
+  const row: SheetDef['rows'][0] = [section === 'Estado de Resultados' ? 'BASE DEL ANÁLISIS VERTICAL' : totalLabelForSection(section), section];
   const denominatorRow = denominatorRowNumber || rowNumber;
   periods.forEach((p, i) => {
     const valueCol = valueColForAnalysisPeriod(i);
-    const { value, note } = totalValueForSection(p.stmt, section, valueCol, detailRows, detailKeys, bases, concepts);
+    const { value, note } = section === 'Estado de Resultados'
+      ? { value: incomeStatementVerticalValue(p.stmt, bases[section] || '', concepts), note: `Base vertical: ${incomeStatementVerticalBase(p.stmt, bases[section] || '', concepts).label}` }
+      : totalValueForSection(p.stmt, section, valueCol, detailRows, detailKeys, bases, concepts);
     row.push(note ? fmtNum(value, '#,##0;[Red](#,##0);-', note) : value);
     row.push(`=IFERROR(${colName(valueCol)}${rowNumber}/${colName(valueCol)}$${denominatorRow},"")`);
   });
@@ -1704,7 +1730,7 @@ export function buildDefinedConcepts(statements: FinancialStatement_DB[], concep
     rows.push([
       concept.name,
       formulaLabel(formula, labels),
-      ...periods.map(p => evaluateFormula(formula, p.stmt)),
+      ...periods.map(p => evaluateDefinedConcept(concept, p.stmt)),
     ]);
   });
   return { name: 'Conceptos Definidos', rows, colWidths: [30, 60, ...Array(periods.length).fill(14)] };
@@ -1795,7 +1821,9 @@ export function buildCovenantTraceability(
   financial.forEach(cov => {
     const facility = cov.transactionId ? transactionNames[cov.transactionId] || 'Facility sin nombre' : 'General / legacy';
     periods.forEach(period => {
-      const formula = cov.formulaByPeriod?.[period.stmt.period] || cov.formula || cov.name;
+      const resolved = resolveCovenantPeriod(cov, period.stmt.periodDate, period.stmt.period);
+      const formula = resolved.covenant.formula;
+      if (!resolved.applicable) { rows.push([cov.name, facility, formula, formulaLabel(formula, labels), period.label, '', 'No aplica en este corte', '', resolved.rule?.name || '']); return; }
       const refs = formulaRefKeys(formula);
       if (refs.length === 0) {
         rows.push([cov.name, facility, formula, formulaLabel(formula, labels), period.label, '', 'Fórmula no tokenizada', '', 'Usar Chat Formula Builder para convertir a expr/ratio']);
@@ -1965,7 +1993,7 @@ export function buildBG(statements: FinancialStatement_DB[], bases: VerticalBase
   const periods = normalizedPeriods(statements);
   const calculated = covenants
     .filter(c => c.type === 'financial')
-    .map(c => ({ covenant: c, values: periods.map(p => evaluateCovValue(c, p.stmt)) }))
+    .map(c => ({ covenant: c, values: periods.map(p => evaluateCovValue(c, p.stmt, periods.map(q => q.stmt))) }))
     .filter(row => row.values.some(value => value !== null));
   const footerRows: SheetDef['rows'] = calculated.length
     ? [
@@ -2258,57 +2286,103 @@ export function buildMonitoreo(
   concepts: DefinedConcept[] = [],
   transactionNames: TransactionNameMap = {},
 ): SheetDef {
+  // Formato amigable (2026-10-23): un renglón de valor por covenant + renglón "Cumple" (fórmula, verde/rojo) cuando hay
+  // límite; los indicadores sin límite van aparte; los que no se pueden calcular se listan al final con el motivo.
   const financial = covenants.filter(c => c.type === 'financial');
   const periods = normalizedPeriods(statements);
   const labels = formulaLabelsFromStatements(statements, concepts);
   const rowMap = covenantDataRowMap(statements, concepts);
+  if (financial.length === 0 || periods.length === 0) return { name: 'Monitoreo', rows: [['Sin indicadores financieros definidos']] };
 
-  if (financial.length === 0 || periods.length === 0) {
-    return { name: 'Monitoreo', rows: [['Sin indicadores financieros definidos']] };
-  }
+  const rows: SheetDef['rows'] = [];
+  const kinds: NonNullable<SheetDef['rowKinds']> = [];
+  const cellStyles: NonNullable<SheetDef['cellStyles']> = [];
+  const push = (r: SheetDef['rows'][number], k?: NonNullable<SheetDef['rowKinds']>[number]) => { rows.push(r); kinds.push(k); return rows.length; };
+  const FIRST = 6;   // columna F = primer periodo (A covenant · B facility · C cálculo · D condición · E límite vigente)
+  const computable = (cov: Covenant_DB) => periods.some(p => { const r = resolveCovenantPeriod(cov, p.stmt.periodDate, p.stmt.period); return evaluateCovValue(r.covenant, p.stmt, periods.map(q => q.stmt)) !== null; });
+  // Un covenant "tiene límite" si CUALQUIER corte lo tiene (reglas por periodo: aplica en ciertos meses, nivel 2, etc.).
+  const hasLimit = (cov: Covenant_DB) => periods.some(p => { const r = resolveCovenantPeriod(cov, p.stmt.periodDate, p.stmt.period); return r.applicable && r.covenant.operator !== 'none' && resolveCovenantThreshold(r.covenant) !== null; });
+  // Con límite se muestra siempre (un corte sin dato dice SIN DATO, nunca desaparece); sin límite y sin datos → al final.
+  const withLimit = financial.filter(c => hasLimit(c));
+  const noLimit = financial.filter(c => !withLimit.includes(c) && computable(c));
+  const broken = financial.filter(c => !withLimit.includes(c) && !computable(c));
+  const facility = (cov: Covenant_DB) => (cov.transactionId ? transactionNames[cov.transactionId] || 'Facility sin nombre' : 'General');
+  const header = ['Covenant / indicador', 'Facility', 'Cómo se calcula', 'Condición', 'Límite', ...periods.map(p => p.label)];
 
-  const rows: SheetDef['rows'] = [
-    ['MONITOREO DE COVENANTS — ' + new Date().getFullYear()],
-    [],
-    ['COVENANT', 'FACILITY', 'FÓRMULA LEGIBLE', 'OPERADOR', 'UMBRAL', ...periods.map(p => p.label)],
-    [],
-  ];
+  push([`MONITOREO DE COVENANTS — ${periods.at(-1)?.label}`], 'title');
+  const latestStatuses = withLimit.map(cov => {
+    const last = periods.at(-1)!.stmt;
+    const result = evaluateCovenantForStatement(cov, last, statements);
+    const effective = resolveCovenantPeriod(cov, last.periodDate, last.period).covenant;
+    return result.status === 'cumple' && (effective.operator === 'none' || resolveCovenantThreshold(effective) === null) ? 'sin_limite' : result.status;
+  });
+  const incumple = latestStatuses.filter(status => status === 'incumple').length;
+  const summary = [
+    ['incumple', 'en incumplimiento'], ['alerta', 'en alerta'], ['cumple', 'cumplen'],
+    ['sin_dato', 'sin dato'], ['pausado', 'sin monitoreo'], ['no_aplica', 'no aplican'], ['sin_limite', 'sin límite en este corte'],
+  ].flatMap(([status, label]) => {
+    const count = latestStatuses.filter(item => item === status).length;
+    return count ? [`${count} ${label}`] : [];
+  }).join(' · ');
+  push([withLimit.length ? `${withLimit.length} covenant(s) con límite · Último periodo: ${summary} · ${noLimit.length} indicador(es) de seguimiento` : 'Sin covenants con límite: solo indicadores de seguimiento'], 'subheading');
+  if (incumple) cellStyles.push({ row: rows.length, col: 1, fill: 'FDECEB', font: 'C2271C' });
+  push([], 'blank');
 
-  for (const cov of financial) {
-    const valueRow = rows.length + 1;
-    const formula = cov.formula || cov.name;
+  const valueCells = (cov: Covenant_DB) => {
     const fmt = covenantNumFmt(cov);
-    const values = periods.map((p, i) => formulaToExcelCellRefs(cov.formulaByPeriod?.[p.stmt.period] || formula, colName(4 + i), rowMap));
-    const threshold = resolveCovenantThreshold(cov);
-    const facility = cov.transactionId ? transactionNames[cov.transactionId] || 'Facility sin nombre' : 'General / legacy';
-    rows.push([cov.name, facility, formulaLabel(formula, labels), cov.operator, threshold === null ? null : fmtNum(threshold, fmt), ...values.map(v => fmtNum(v, fmt))]);
-    rows.push(['', '', 'Cálculo automático con referencias internas; no editar las celdas de valor', '', 'UMBRAL', ...periods.map(() => threshold === null ? null : fmtNum(threshold, fmt))]);
-    if (cov.operator !== 'none' && threshold !== null) {
-      rows.push([
-        '',
-        '',
-        'Cumplimiento',
-        '',
-        '',
-        ...periods.map((_, i) => {
-          const cell = `${colName(6 + i)}${valueRow}`;
-          const op =
-            cov.operator === 'gt' ? '>' :
-            cov.operator === 'gte' ? '>=' :
-            cov.operator === 'lt' ? '<' :
-            '<=';
-          return `=IFERROR(IF(${cell}${op}${threshold},"CUMPLE","INCUMPLE"),"")`;
-        }),
-      ]);
-    }
-    rows.push([]); // spacer
-  }
-
-  return {
-    name: 'Monitoreo',
-    rows,
-    colWidths: [30, 24, 46, 10, 10, ...Array(periods.length).fill(14)],
+    return periods.map((p, i) => {
+      const r = resolveCovenantPeriod(cov, p.stmt.periodDate, p.stmt.period);
+      return fmtNum(r.applicable && !hasMissingMonitoringInputs(r.covenant.formula, p.stmt, periods.map(q => q.stmt)) ? covenantExcelValue(r.covenant.formula, colName(4 + i), rowMap, p.stmt, periods.map(q => q.stmt)) : '=""', fmt);
+    });
   };
+  if (withLimit.length) {
+    push(['COVENANTS CON LÍMITE'], 'subheading');
+    push(header, 'headers');
+    withLimit.forEach(cov => {
+      const fmt = covenantNumFmt(cov);
+      const last = periods.at(-1)!;
+      const lastRule = resolveCovenantPeriod(cov, last.stmt.periodDate, last.stmt.period).covenant;
+      const lim = resolveCovenantThreshold(lastRule) ?? resolveCovenantThreshold(cov);
+      const op = lastRule.operator !== 'none' ? lastRule.operator : cov.operator;
+      const limTxt = lim === null ? 'por periodo' : fmt.includes('%') ? `${(Number(lim) * 100).toFixed(2)}%` : `${Number(lim).toFixed(2)}x`;
+      const valueRow = push([cov.name, facility(cov), formulaLabel(cov.formula || cov.name, labels), `${covenantOperatorLabel(op)} ${limTxt}`, lim === null ? null : fmtNum(lim, fmt), ...valueCells(cov)], 'data');
+      const statusRow = rows.length + 1;
+      push(['', '', 'Cumplimiento', '', '', ...periods.map((p, i) => {
+        const r = resolveCovenantPeriod(cov, p.stmt.periodDate, p.stmt.period);
+        if (cov.monitoringPaused) return 'SIN MONITOREO';
+        if (!r.applicable) return 'NO APLICA';
+        if (hasMissingMonitoringInputs(r.covenant.formula, p.stmt, periods.map(q => q.stmt))) return 'SIN DATO';
+        const l = resolveCovenantThreshold(r.covenant);
+        if (r.covenant.operator === 'none' || l === null) return '';
+        const cell = `${colName(FIRST + i)}${valueRow}`;
+        const v = evaluateCovValue(r.covenant, p.stmt, periods.map(q => q.stmt));
+        if (v !== null && !r.rule) { const ok = compareCovenant(v, r.covenant.operator, Number(l)); cellStyles.push({ row: statusRow, col: FIRST + i, fill: ok ? 'E4F7EC' : 'FDECEB', font: ok ? '128A48' : 'C2271C' }); }
+        if (r.rule) return covenantScheduledCompareFormula(cell, String(l), r.covenant, r.rule);
+        return `=IFERROR(IF(${cell}${covenantOperatorLabel(r.covenant.operator)}${l},"CUMPLE","INCUMPLE"),"")`;
+      })], 'data');
+    });
+    push([], 'blank');
+  }
+  if (noLimit.length) {
+    push(['INDICADORES DE SEGUIMIENTO (sin límite contractual)'], 'subheading');
+    push(header, 'headers');
+    noLimit.forEach(cov => push([cov.name, facility(cov), formulaLabel(cov.formula || cov.name, labels), 'Sin límite', null, ...valueCells(cov)], 'data'));
+    push([], 'blank');
+  }
+  if (broken.length) {
+    push(['NO SE PUDIERON CALCULAR (revisa la fórmula o las cuentas del covenant)'], 'subheading');
+    push(['Covenant', 'Facility', 'Fórmula guardada', 'Motivo'], 'headers');
+    broken.forEach(cov => push([cov.name, facility(cov), cov.formula || '—', 'Ninguna cuenta de la fórmula existe en los estados cargados'], 'data'));
+  }
+  return { name: 'Monitoreo', rows, rowKinds: kinds, cellStyles, freezeRows: 0, colWidths: [34, 22, 54, 14, 11, ...Array(periods.length).fill(13)], wrapColumns: [3] };
+}
+
+function compareCovenant(v: number, op: Covenant_DB['operator'], lim: number): boolean {
+  if (op === 'gt') return v > lim;
+  if (op === 'gte') return v >= lim;
+  if (op === 'lt') return v < lim;
+  if (op === 'lte') return v <= lim;
+  return true;
 }
 
 export function buildCovenantsCalculados(
@@ -2317,7 +2391,11 @@ export function buildCovenantsCalculados(
   concepts: DefinedConcept[] = [],
   transactionNames: TransactionNameMap = {},
 ): SheetDef {
-  const financial = covenants.filter(c => c.type === 'financial');
+  // Solo covenants con límite que se pueden calcular: los indicadores sin límite ya están en Monitoreo (no 4 renglones vacíos).
+  const financial = covenants.filter(c => c.type === 'financial' && statements.some(st => {
+    const r = resolveCovenantPeriod(c, st.periodDate, st.period);
+    return r.applicable && r.covenant.operator !== 'none' && resolveCovenantThreshold(r.covenant) !== null;
+  }));
   const periods = normalizedPeriods(statements);
   const labels = formulaLabelsFromStatements(statements, concepts);
   const rowMap = covenantDataRowMap(statements, concepts);
@@ -2344,14 +2422,21 @@ export function buildCovenantsCalculados(
     const cushionRow = realRow + 2;
     const statusRow = realRow + 3;
     statusRowNumbers.push(statusRow);
-    const valueFormulas = periods.map((p, i) => formulaToExcelCellRefs(cov.formulaByPeriod?.[p.stmt.period] || formula, colName(4 + i), rowMap));
+    const resolved = periods.map(p => resolveCovenantPeriod(cov, p.stmt.periodDate, p.stmt.period));
+    const valueFormulas = periods.map((p, i) => resolved[i].applicable && !hasMissingMonitoringInputs(resolved[i].covenant.formula, p.stmt, periods.map(q => q.stmt)) ? covenantExcelValue(resolved[i].covenant.formula, colName(4 + i), rowMap, p.stmt, periods.map(q => q.stmt)) : '=""');
     const cushionFormulas = periods.map((_, i) => {
       const col = colName(6 + i);
-      return cov.operator === 'none' || threshold === null ? '=""' : covenantCushionFormula(`${col}${realRow}`, `${col}${limitRow}`, cov.operator);
+      const { covenant: effective, applicable } = resolved[i];
+      return !applicable || effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? '=""' : covenantCushionFormula(`${col}${realRow}`, `${col}${limitRow}`, effective.operator);
     });
     const statusFormulas = periods.map((_, i) => {
       const col = colName(6 + i);
-      return cov.operator === 'none' || threshold === null ? '=""' : covenantCompareFormula(`${col}${realRow}`, `${col}${limitRow}`, cov.operator);
+      const { covenant: effective, applicable, rule } = resolved[i];
+      if (cov.monitoringPaused) return 'SIN MONITOREO';
+      if (!applicable) return 'NO APLICA';
+      if (hasMissingMonitoringInputs(effective.formula, periods[i].stmt, periods.map(q => q.stmt))) return 'SIN DATO';
+      if (effective.operator === 'none' || resolveCovenantThreshold(effective) === null) return '=""';
+      return covenantScheduledCompareFormula(`${col}${realRow}`, `${col}${limitRow}`, effective, rule);
     });
 
     const fmt = covenantNumFmt(cov);
@@ -2369,7 +2454,7 @@ export function buildCovenantsCalculados(
       `Límite ${opLabel || 'N/A'}`,
       textFormula(opLabel ? (covenantIsMinimum(cov.operator) ? '=Mínimo requerido' : '=Máximo permitido') : '=Sin límite contractual'),
       'Umbral covenant',
-      ...periods.map(() => threshold === null ? null : fmtNum(threshold, fmt)),
+      ...resolved.map(item => { const limit = resolveCovenantThreshold(item.covenant); return !item.applicable || limit === null ? null : fmtNum(limit, fmt); }),
     ]);
     rows.push([
       cov.name,
@@ -2387,6 +2472,10 @@ export function buildCovenantsCalculados(
       'Cálculo',
       ...statusFormulas,
     ]);
+    if (resolved.some(item => item.rule)) {
+      rows.push([cov.name, facility, 'Regla de vigencia', 'Regla aplicable al corte', 'Configuración contractual', ...resolved.map(item => item.rule?.name || 'Global')]);
+      rows.push([cov.name, facility, 'Límite nivel 2', 'Incumplimiento más severo', 'Configuración contractual', ...resolved.map(item => item.applicable && item.rule?.level2 ? fmtNum(resolveCovenantThreshold({ ...item.covenant, threshold: item.rule.level2 }), fmt) : null)]);
+    }
     rows.push([]);
   });
 
@@ -2403,7 +2492,7 @@ export function buildCovenantsCalculados(
       ...periods.map((_, i) => {
         const col = colName(6 + i);
         const statusCells = statusRowNumbers.map(rowNumber => `${col}${rowNumber}`);
-        return `=${statusCells.map(cell => `COUNTIF(${cell},"INCUMPLE")`).join('+')}`;
+        return `=${statusCells.map(cell => `COUNTIF(${cell},"INCUMPLE*")`).join('+')}`;
       }),
     ],
   );
@@ -2678,13 +2767,15 @@ export function buildCovenantTrendAnalysis(
         : 'General / legacy',
       row.covenantName,
       row.period,
-      row.value,
-      row.previousValue,
-      row.delta,
-      row.deltaPct,
+      ...((): Array<FormattedCell | null> => {
+        const c = covenantById.get(row.covenantId);
+        const f = c ? covenantNumFmt(c) : '#,##0.00';
+        const v = (x: number | null | undefined) => (x === null || x === undefined || !Number.isFinite(x) ? null : fmtNum(x, f));
+        return [v(row.value), v(row.previousValue), v(row.delta), row.deltaPct === null || row.deltaPct === undefined || !Number.isFinite(row.deltaPct) ? null : fmtNum(row.deltaPct, '0.00%;[Red]-0.00%;-')];
+      })(),
       row.movementLabel,
       row.status.toUpperCase(),
-      row.operator === 'none' ? 'N/A' : `${row.operator} ${row.threshold}`,
+      row.operator === 'none' ? 'Sin límite' : `${covenantOperatorLabel(row.operator)} ${row.threshold}`,
     ]),
   ];
   return {
@@ -2694,9 +2785,11 @@ export function buildCovenantTrendAnalysis(
   };
 }
 
-function evaluateCovValue(cov: Covenant_DB, s: FinancialStatement_DB): number | null {
+function evaluateCovValue(cov: Covenant_DB, s: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): number | null {
+  if (hasMissingMonitoringInputs(resolveCovenantPeriod(cov, s.periodDate, s.period).covenant.formula, s, siblings)) return null;
+  if (covenantPeriodRules(cov).length) return evaluateCovenantForStatement(cov, s, siblings).value;
   const formula = cov.formulaByPeriod?.[s.period] || cov.formula || cov.name;
-  const computed = evaluateFormula(formula, s);
+  const computed = evaluateFormula(formula, s, siblings);
   if (computed !== null) return computed;
   const m = s.mappedData;
   const low = formula.toLowerCase();
@@ -2865,13 +2958,16 @@ function addComplianceSheets(wb: any, covenants: Covenant_DB[], c: HacerNoHacerC
   };
 
   const ws = wb.addWorksheet('Cumplimiento mensual', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
-  ws.columns = [{ width: 48 }, { width: 10 }, { width: 24 }, ...months.map(() => ({ width: 9 }))];
+  ws.columns = [{ width: 48 }, { width: 10 }, { width: 24 }, ...months.map(() => ({ width: 9 })), { width: 10 }, { width: 10 }, { width: 12 }];
   ws.addRow([`CUMPLIMIENTO MENSUAL — al ${complianceMonthLabel(c.month)}`]).font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF1430E6' } };
   ws.addRow(['✓ cumple · ✗ incumple · N.A. no aplica · vacío = pendiente de revisar']).font = { name: 'Arial', size: 8, italic: true, color: { argb: 'FF5D6B8A' } };
-  header(ws, ['Obligación', 'Tipo', 'Contrato', ...months.map(complianceMonthLabel)]);
+  header(ws, ['Obligación', 'Tipo', 'Contrato', ...months.map(complianceMonthLabel), 'Cumple', 'Incumple', '% cumple']);
+  // Conteos con fórmula (CONTAR.SI sobre ✓/✗) para que el resumen se pueda verificar en el propio archivo.
+  const firstM = colName(4), lastM = colName(3 + months.length), cCol = 4 + months.length;
+  const firstDataRow = ws.rowCount + 1;
   covenants.forEach(cov => {
     const row = ws.addRow([
-      cov.name, cov.type === 'hacer' ? 'Hacer' : 'No hacer', (cov.transactionId && c.transactionNames?.[cov.transactionId]) || 'General',
+      cov.name, cov.type === 'hacer' ? 'Hacer' : 'No hacer', `${(cov.transactionId && c.transactionNames?.[cov.transactionId]) || 'General'}${cov.monitoringPaused ? ' · Sin monitoreo (historial)' : ''}`,
       ...months.map(m => { const e = c.log[cov.id]?.[m]; return e ? STYLE[e.status].text : ''; }),
     ]);
     row.font = { name: 'Arial', size: 9 };
@@ -2884,15 +2980,31 @@ function addComplianceSheets(wb: any, covenants: Covenant_DB[], c: HacerNoHacerC
       cell.font = { name: 'Arial', size: 9, bold: true, color: { argb: STYLE[e.status].font } };
       if (e.reason) cell.note = e.reason;
     });
+    const r = row.number;
+    row.getCell(cCol).value = { formula: `COUNTIF(${firstM}${r}:${lastM}${r},"${STYLE.cumple.text}")` } as any;
+    row.getCell(cCol + 1).value = { formula: `COUNTIF(${firstM}${r}:${lastM}${r},"${STYLE.incumple.text}")` } as any;
+    row.getCell(cCol + 2).value = { formula: `IFERROR(${colName(cCol)}${r}/(${colName(cCol)}${r}+${colName(cCol + 1)}${r}),"")` } as any;
+    row.getCell(cCol + 2).numFmt = '0.00%';
+    [cCol, cCol + 1, cCol + 2].forEach(k => { row.getCell(k).alignment = { horizontal: 'center' }; row.getCell(k).font = { name: 'Arial', size: 9, bold: true }; });
   });
+  if (covenants.length) {
+    const lastDataRow = ws.rowCount;
+    const t = ws.addRow(['TOTAL', '', '', ...months.map(() => ''), '', '', '']);
+    t.getCell(cCol).value = { formula: `SUM(${colName(cCol)}${firstDataRow}:${colName(cCol)}${lastDataRow})` } as any;
+    t.getCell(cCol + 1).value = { formula: `SUM(${colName(cCol + 1)}${firstDataRow}:${colName(cCol + 1)}${lastDataRow})` } as any;
+    t.getCell(cCol + 2).value = { formula: `IFERROR(${colName(cCol)}${t.number}/(${colName(cCol)}${t.number}+${colName(cCol + 1)}${t.number}),"")` } as any;
+    t.getCell(cCol + 2).numFmt = '0.00%';
+    t.font = { name: 'Arial', size: 9, bold: true };
+    t.eachCell(cell => { cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE4F7EC' } }; cell.border = { top: { style: 'thin' } }; });
+  }
 
-  const wb2 = wb.addWorksheet('Incumplimientos', { views: [{ state: 'frozen', ySplit: 1 }] });
+  const wb2 = wb.addWorksheet('Historial de incumplimientos', { views: [{ state: 'frozen', ySplit: 1 }] });
   wb2.columns = [{ width: 10 }, { width: 44 }, { width: 24 }, { width: 70 }, { width: 14 }, { width: 28 }, { width: 22 }, { width: 14 }];
   header(wb2, ['Mes', 'Obligación', 'Contrato', 'Motivo', 'Fuente', 'Certificado', 'Capturó', 'Fecha']);
   const rows: any[][] = [];
   covenants.forEach(cov => Object.entries(c.log[cov.id] || {}).forEach(([m, e]) => {
     if (e.status !== 'incumple') return;
-    rows.push([m, cov.name, (cov.transactionId && c.transactionNames?.[cov.transactionId]) || 'General', e.reason || '', e.source === 'certificado' ? 'Certificado' : 'Manual', e.certificate || '', e.userName, e.updatedAt.slice(0, 10)]);
+    rows.push([m, cov.name, (cov.transactionId && c.transactionNames?.[cov.transactionId]) || 'General', e.reason || '', e.source === 'certificado' ? 'Certificado' : 'Manual', e.certificate || '', e.userName || '', (e.updatedAt || '').slice(0, 10)]);
   }));
   rows.sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0)).forEach(r => {
     const row = wb2.addRow([complianceMonthLabel(r[0]), ...r.slice(1)]);
@@ -3141,7 +3253,7 @@ function buildLoanTapeReadinessSheet(contexts: LoanTapeExportContext[]): SheetDe
       ['Registros', profile.totalRows, `Último corte: ${profile.latestFileDate || 'No identificado'} · ${profile.latestRows} registros en el corte`],
       ['Campos mapeados', profile.mappedFields.length, profile.mappedFields.join(', ') || 'Ninguno'],
       ['Alertas de validación', profile.validationCount, `${profile.duplicateCount} duplicado(s) detectado(s)`],
-      ['Riesgo local', analysis.riskScore, `Estado: ${analysis.overallStatus || 'N/D'} · Tendencia: ${analysis.trendDirection || 'N/D'}`],
+      ['Riesgo local', analysis.riskScore ?? 'N/D', Number.isFinite(analysis.riskScore) ? `Estado: ${analysis.overallStatus || 'N/D'} · Tendencia: ${analysis.trendDirection || 'N/D'}` : 'No evaluable: falta detalle o cobertura de DPD'],
     );
     rows.push([]);
     rows.push(['CAMPOS CRÍTICOS FALTANTES']);
@@ -3302,7 +3414,7 @@ function buildLoanTapePdfPages(tapes: LoanTape_DB[], clientName: string): HTMLDi
 
     const local = loanTapePdfPage(`Contexto analítico local — ${tape.name}`, subtitle);
     appendPdfSection(local, 'Lectura ejecutiva', [
-      ['Estado / riesgo', `${analysis.overallStatus || 'N/D'} · ${analysis.riskScore ?? 'N/D'}/100`],
+      ['Estado / riesgo', Number.isFinite(analysis.riskScore) ? `${analysis.overallStatus || 'N/D'} · ${analysis.riskScore}/100` : 'No evaluable · N/D'],
       ['Tendencia', analysis.trendDirection || 'N/D'],
       ['Resumen', analysis.executiveSummary || 'Sin resumen local'],
     ]);
@@ -3404,25 +3516,202 @@ export async function exportTransacciones(
   }
 }
 
+// ── Estados financieros "amigables" (2026-10-23) ─────────────────────────────────────────────────────────────────────
+// El usuario: "no se suman ni se validan". Regla de estas hojas:
+//   · una columna por periodo (solo montos), cuentas en el orden del documento con sangría por nivel;
+//   · todo subtotal/total con cuentas hijas es =SUM(hijas) cuando cuadran con la cifra reportada (±redondeo); si no cuadran
+//     se deja la cifra reportada, se pinta en ámbar y el bloque CUADRE muestra la diferencia;
+//   · bloque CUADRE al pie: (suma de hijas − reportado) por subtotal y periodo, y Activo − (Pasivo + Capital), verde = 0;
+//   · % vertical y variaciones en hojas aparte, con fórmulas que apuntan a estas hojas.
+type StmtType = 'balance_general' | 'estado_resultados';
+interface StmtNode { name: string; role?: string | null; parent: string | null; key: number; depth: number; kids: string[] }
+
+function statementTree(periods: Array<{ stmt: FinancialStatement_DB }>, type: StmtType): StmtNode[] {
+  const nodes = new Map<string, StmtNode>();
+  [...periods].reverse().forEach((p, pi) => p.stmt.rawLineItems.forEach((it, idx) => {
+    if (it.statementType !== type || nodes.has(it.name)) return;
+    nodes.set(it.name, { name: it.name, role: it.role, parent: it.parent ?? null, key: pi === 0 ? idx : Number.POSITIVE_INFINITY, depth: 0, kids: [] });
+  }));
+  nodes.forEach(n => { if (n.parent && nodes.has(n.parent) && n.parent !== n.name) nodes.get(n.parent)!.kids.push(n.name); else n.parent = null; });
+  // Cuentas que solo existen en periodos viejos: justo antes del subtotal al que suman (o al final).
+  let extra = 0;
+  nodes.forEach(n => { if (!Number.isFinite(n.key)) { const par = n.parent ? nodes.get(n.parent) : null; n.key = par && Number.isFinite(par.key) ? par.key - 0.5 + (extra += 0.0001) : 1e6 + (extra += 1); } });
+  nodes.forEach(n => { let d = 0, cur = n; const seen = new Set<string>(); while (cur.parent && !seen.has(cur.parent)) { seen.add(cur.parent); d += 1; cur = nodes.get(cur.parent)!; } n.depth = d; });
+  return [...nodes.values()].sort((a, b) => a.key - b.key);
+}
+
+// Tolerancia de redondeo: $5 o 0.001% del monto; si el periodo viene en miles (cifras redondeadas a cientos), hasta $500.
+const tiesTo = (sum: number, reported: number, unitTol = 5) => Math.abs(sum - reported) <= Math.max(unitTol, Math.abs(reported) * 0.00001);
+function roundingTolerance(values: Array<number | null | undefined>): number {
+  const nz = values.filter((v): v is number => typeof v === 'number' && Math.abs(v) >= 1);
+  if (nz.length < 5) return 5;
+  const share = (m: number) => nz.filter(v => Math.abs(v) % m === 0).length / nz.length;
+  return share(1000) >= 0.9 ? 3000 : share(100) >= 0.9 ? 500 : 5;
+}
+
+function buildFriendlyStatement(statements: FinancialStatement_DB[], type: StmtType, sheetName: string, clientName: string): { sheet: SheetDef; rowOf: Map<string, number>; nodes: StmtNode[]; firstDataRow: number } | null {
+  const periods = normalizedPeriods(statements);
+  const nodes = statementTree(periods, type);
+  if (!nodes.length || !periods.length) return null;
+  const valueOf = (i: number, name: string) => periods[i].stmt.rawLineItems.find(it => it.statementType === type && it.name === name)?.value ?? null;
+  // Las cuentas hijas se toman de CADA periodo (una cuenta puede cambiar de subtotal: Hexágono/Medusa de largo a corto plazo).
+  const kidsByPeriod = periods.map(p => {
+    const m = new Map<string, string[]>();
+    p.stmt.rawLineItems.forEach(it => { if (it.statementType === type && it.parent) { if (!m.has(it.parent)) m.set(it.parent, []); m.get(it.parent)!.push(it.name); } });
+    return m;
+  });
+  const kidsOf = (i: number, n: StmtNode) => (kidsByPeriod[i].size ? (kidsByPeriod[i].get(n.name) || []) : n.kids).filter(k => rowOfTmp.has(k));
+  const rowOfTmp = new Set(nodes.map(n => n.name));
+  const rows: SheetDef['rows'] = [];
+  const rowKinds: NonNullable<SheetDef['rowKinds']> = [];
+  const cellStyles: NonNullable<SheetDef['cellStyles']> = [];
+  const conditionalFormats: NonNullable<SheetDef['conditionalFormats']> = [];
+  const push = (r: SheetDef['rows'][number], k?: NonNullable<SheetDef['rowKinds']>[number]) => { rows.push(r); rowKinds.push(k); return rows.length; };
+  const lastCol = colName(1 + periods.length);
+  push([`${sheetName.toUpperCase()} — ${clientName}`], 'title');
+  const summaryRow = push([''], 'subheading');
+  push([], 'blank');
+  push(['Cuenta', ...periods.map(p => p.label)], 'headers');
+  const firstDataRow = rows.length + 1;
+  const rowOf = new Map<string, number>();
+  nodes.forEach((n, idx) => rowOf.set(n.name, firstDataRow + idx));
+  let mismatches = 0;
+  const unitTol = periods.map(p => roundingTolerance(p.stmt.rawLineItems.filter(it => it.statementType === type).map(it => it.value)));
+  const cuadreLines: Array<{ node: StmtNode; formulas: string[]; tolerance: number }> = [];
+  nodes.forEach(n => {
+    const r = rowOf.get(n.name)!;
+    const isTotal = n.kids.length > 0 || n.role === 'total' || n.role === 'subtotal';
+    const cells: SheetDef['rows'][number] = [`${'   '.repeat(n.depth)}${n.name}`];
+    const cuadre: string[] = [];
+    let tol = 5;
+    periods.forEach((_, i) => {
+      const col = colName(2 + i);
+      const own = valueOf(i, n.name);
+      const kids = kidsOf(i, n);
+      if (!kids.length) { cells.push(own); if (n.kids.length) cuadre.push(''); return; }
+      const kidCells = kids.map(k => `${col}${rowOf.get(k)}`);
+      const kidVals = kids.map(k => valueOf(i, k)).filter((v): v is number => typeof v === 'number');
+      const sum = kidVals.reduce((a, b) => a + b, 0);
+      if (own === null) { cells.push(kidVals.length ? `=SUM(${kidCells.join(',')})` : null); cuadre.push(''); return; }
+      tol = Math.max(tol, unitTol[i], Math.abs(own) * 0.00001);
+      if (kidVals.length && tiesTo(sum, own, unitTol[i])) cells.push(`=SUM(${kidCells.join(',')})`);
+      else { cells.push(own); if (kidVals.length) { mismatches += 1; cellStyles.push({ row: r, col: 2 + i, fill: 'FFF4D6', font: '8A5A00' }); } }
+      cuadre.push(kidVals.length ? `=SUM(${kidCells.join(',')})-(${own})` : '');
+    });
+    push(cells, isTotal ? 'total' : 'data');
+    if (n.kids.length) cuadreLines.push({ node: n, formulas: cuadre, tolerance: Math.round(tol) });
+  });
+  // ── CUADRE ──
+  push([], 'blank');
+  push(['CUADRE — cada renglón debe dar 0 (verde = cuadra, se tolera redondeo de la fuente)'], 'subheading');
+  push(['Validación', ...periods.map(p => p.label)], 'headers');
+  cuadreLines.forEach(({ node, formulas, tolerance }) => {
+    const r = push([`Suma de cuentas − reportado · ${node.name}`, ...formulas], 'data');
+    conditionalFormats.push({ ref: `B${r}:${lastCol}${r}`, tolerance });
+  });
+  if (type === 'balance_general') {
+    const find = (re: RegExp) => nodes.find(n => re.test(nkey(n.name)));
+    const A = find(/^totalactivo$|^sumaelactivo$|^activototal$/), L = find(/^totalpasivo$|^sumaelpasivo$|^pasivototal$/), E = find(/^totalcapitalcontable$|^totalcapital$|^capitalcontable$/);
+    if (A && L && E) {
+      const r = push(['Activo − (Pasivo + Capital)', ...periods.map((_, i) => { const c = colName(2 + i); return `=${c}${rowOf.get(A.name)}-${c}${rowOf.get(L.name)}-${c}${rowOf.get(E.name)}`; })], 'total');
+      const tol = Math.max(5, ...unitTol, ...periods.map((_, i) => Math.abs(valueOf(i, A.name) || 0) * 0.00001));
+      conditionalFormats.push({ ref: `B${r}:${lastCol}${r}`, tolerance: Math.round(tol) });
+      periods.forEach((_, i) => { const a = valueOf(i, A.name), l = valueOf(i, L.name), e = valueOf(i, E.name); if (a !== null && l !== null && e !== null && !tiesTo(l + e, a, unitTol[i])) mismatches += 1; });
+    }
+  }
+  rows[summaryRow - 1] = [mismatches
+    ? `⚠ ${mismatches} cifra(s) de la fuente no cuadran con la suma de sus cuentas: van en ámbar y su diferencia está en el bloque CUADRE.`
+    : `✓ Todos los subtotales y totales son fórmulas que cuadran con lo reportado (${periods.length} periodos). Pesos.`];
+  if (mismatches) cellStyles.push({ row: summaryRow, col: 1, fill: 'FFF4D6', font: '8A5A00' });
+  return {
+    sheet: { name: sheetName, rows, rowKinds, cellStyles, conditionalFormats, freezeRows: 4, colWidths: [58, ...periods.map(() => 16)] },
+    rowOf, nodes, firstDataRow,
+  };
+}
+
+function verticalBaseName(nodes: StmtNode[], type: StmtType): string | null {
+  const by = (re: RegExp) => nodes.find(n => re.test(nkey(n.name)))?.name ?? null;
+  if (type === 'balance_general') return by(/^totalactivo$|^sumaelactivo$|^activototal$/);
+  return by(/^totaldeingresos$|^ingresostotales$|^totalingresos$/) || by(/^ingresosporintereses$/) || nodes.find(n => n.kids.length && /ingres/.test(nkey(n.name)))?.name || null;
+}
+
+function buildFriendlyVerticalAndVariation(statements: FinancialStatement_DB[], built: Array<{ type: StmtType; title: string; res: NonNullable<ReturnType<typeof buildFriendlyStatement>> }>, bases: VerticalBaseConfig = {}, concepts: DefinedConcept[] = []): SheetDef[] {
+  const periods = normalizedPeriods(statements);
+  const vRows: SheetDef['rows'] = [['ANÁLISIS VERTICAL — cada cuenta como % de su base (Total activo / Total de ingresos)'], []];
+  const vKinds: NonNullable<SheetDef['rowKinds']> = ['title', 'blank'];
+  const dRows: SheetDef['rows'] = [['VARIACIÓN CONTRA EL PERIODO ANTERIOR'], []];
+  const dKinds: NonNullable<SheetDef['rowKinds']> = ['title', 'blank'];
+  built.forEach(({ type, title, res }) => {
+    const ref = (c: string, r: number) => `'${title}'!${c}${r}`;
+    const baseName = verticalBaseName(res.nodes, type);
+    const baseRow = baseName ? res.rowOf.get(baseName)! : null;
+    vRows.push([type === 'estado_resultados' ? `${title} · base de ventas/ingresos seleccionada por periodo` : `${title}${baseName ? ` · base: ${baseName}` : ' · sin base identificada'}`], ['Cuenta', ...periods.map(p => `${p.label} %`)]); vKinds.push('subheading', 'headers');
+    if (type === 'estado_resultados') {
+      vRows.push(['Base del análisis vertical', ...periods.map(period => {
+        const base = incomeStatementVerticalBase(period.stmt, bases['Estado de Resultados'] || '', concepts);
+        return `${base.label}: ${base.value === null ? 'N/D' : base.value}`;
+      })]);
+      vKinds.push('subheading');
+    }
+    res.nodes.forEach(n => {
+      const r = res.rowOf.get(n.name)!;
+      vRows.push([`${'   '.repeat(n.depth)}${n.name}`, ...periods.map((period, i) => {
+        const c = colName(2 + i);
+        if (type === 'estado_resultados') {
+          const base = incomeStatementVerticalBase(period.stmt, bases['Estado de Resultados'] || '', concepts);
+          if (base.value === null || base.value === 0) return null;
+          const ownBaseRow = bases['Estado de Resultados']?.startsWith('concept:') ? undefined : res.rowOf.get(base.label);
+          return fmtNum(`=IFERROR(${ref(c, r)}/${ownBaseRow ? ref(c, ownBaseRow) : String(base.value)},"")`, '0.00%');
+        }
+        return baseRow ? fmtNum(`=IFERROR(${ref(c, r)}/${ref(c, baseRow)},"")`, '0.00%') : null;
+      })]);
+      vKinds.push(n.kids.length ? 'total' : 'data');
+    });
+    vRows.push([]); vKinds.push('blank');
+    if (periods.length > 1) {
+      dRows.push([`${title} — cambio en pesos`], ['Cuenta', ...periods.slice(1).map(p => `Δ ${p.label}`)]); dKinds.push('subheading', 'headers');
+      res.nodes.forEach(n => { const r = res.rowOf.get(n.name)!; dRows.push([`${'   '.repeat(n.depth)}${n.name}`, ...periods.slice(1).map((_, i) => `=IFERROR(${ref(colName(3 + i), r)}-${ref(colName(2 + i), r)},"")`)]); dKinds.push(n.kids.length ? 'total' : 'data'); });
+      dRows.push([], [`${title} — cambio en %`], ['Cuenta', ...periods.slice(1).map(p => `Δ% ${p.label}`)]); dKinds.push('blank', 'subheading', 'headers');
+      res.nodes.forEach(n => { const r = res.rowOf.get(n.name)!; dRows.push([`${'   '.repeat(n.depth)}${n.name}`, ...periods.slice(1).map((_, i) => fmtNum(`=IFERROR((${ref(colName(3 + i), r)}-${ref(colName(2 + i), r)})/ABS(${ref(colName(2 + i), r)}),"")`, '0.00%;[Red]-0.00%;-'))]); dKinds.push(n.kids.length ? 'total' : 'data'); });
+      dRows.push([]); dKinds.push('blank');
+    }
+  });
+  const widths = [58, ...periods.map(() => 14)];
+  const out: SheetDef[] = [{ name: 'Análisis vertical', rows: vRows, rowKinds: vKinds, freezeRows: 3, colWidths: widths }];
+  if (periods.length > 1) out.push({ name: 'Variación', rows: dRows, rowKinds: dKinds, freezeRows: 3, colWidths: widths });
+  return out;
+}
+
+export function buildFriendlyStatementSheets(statements: FinancialStatement_DB[], clientName: string, bases: VerticalBaseConfig = {}, concepts: DefinedConcept[] = []): SheetDef[] | null {
+  const bg = buildFriendlyStatement(statements, 'balance_general', 'Balance General', clientName);
+  const er = buildFriendlyStatement(statements, 'estado_resultados', 'Estado de Resultados', clientName);
+  if (!bg && !er) return null;
+  const built = [...(bg ? [{ type: 'balance_general' as StmtType, title: 'Balance General', res: bg }] : []), ...(er ? [{ type: 'estado_resultados' as StmtType, title: 'Estado de Resultados', res: er }] : [])];
+  return [...built.map(b => b.res.sheet), ...buildFriendlyVerticalAndVariation(statements, built, bases, concepts)];
+}
+
+const sheetHasContent = (s: SheetDef) => s.rows.filter(r => r.some(c => c !== null && c !== undefined && c !== '')).length > 3;
+
 export async function exportEstadosFinancieros(
   statements: FinancialStatement_DB[], clientName: string, format: 'excel' | 'pdf', el?: HTMLElement, covenants: Covenant_DB[] = [], verticalBases: VerticalBaseConfig = {}, concepts: DefinedConcept[] = [], target?: ReservedDownloadTarget,
 ): Promise<void> {
   if (format === 'excel') {
-    await exportToExcel([
-      buildEFFDashboard(statements, clientName),
-      buildBG(statements, verticalBases, concepts, covenants),
-      buildER(statements, verticalBases, concepts),
+    // Hojas con jerarquía (role/parent) → formato amigable con fórmulas y cuadre; sin jerarquía → hojas anteriores.
+    const friendly = statements.some(st => st.rawLineItems.some(it => it.parent)) ? buildFriendlyStatementSheets(statements, clientName, verticalBases, concepts) : null;
+    const optional = [
       buildFlujoEfectivo(statements),
       buildCuentasSinClasificar(statements),
-      buildValidaciones(statements),
       buildDefinedConcepts(statements, concepts),
-      buildCovenantDataSheet(statements, concepts),
-      buildMonitoreo(covenants, statements, concepts),
-      buildCovenantsCalculados(covenants, statements, concepts),
-      buildIndicadores(statements, concepts),
+      ...(covenants.length ? [buildMonitoreo(covenants, statements, concepts), buildCovenantsCalculados(covenants, statements, concepts)] : []),
       buildGraficas(statements),
-      buildVariacion(statements, clientName),
-      ...buildBlankShells(),
+    ].filter(sheetHasContent);
+    await exportToExcel([
+      buildEFFDashboard(statements, clientName),
+      ...(friendly || [buildBG(statements, verticalBases, concepts, covenants), buildER(statements, verticalBases, concepts), buildVariacion(statements, clientName)]),
+      buildIndicadores(statements, concepts),
+      buildValidaciones(statements),
+      ...optional,
+      buildCovenantDataSheet(statements, concepts),
     ], `EFF_${clientName}`, target);
   } else {
     if (el) await exportToPdf([el], `EFF_${clientName}`, target);
@@ -3433,6 +3722,20 @@ export async function exportLoanTape(
   tapes: LoanTape_DB[], clientName: string, format: 'excel' | 'pdf', _el?: HTMLElement,
 ): Promise<void> {
   if (format === 'excel') {
+    // Mismo reporte que el cockpit (tablas con totales =SUM, % con fórmula, gráficas nativas) + mapeo y columnas originales.
+    const tapesWithRows = tapes.filter(t => Array.isArray(t.extractedData?._standardized) && t.extractedData._standardized.length);
+    if (tapesWithRows.length) {
+      const data = buildCockpitData(tapesWithRows);
+      const focus = data.series[data.series.length - 1];
+      if (focus) {
+        const legacy = buildLoanTapeSheets(tapes).filter(sh => /^(Mapeo|Columnas Reportadas|Datos Reportados)/.test(sh.name) && sheetHasContent(sh));
+        await exportToExcel([
+          ...buildLoanTapeReportSheets(clientName, data.series.map(s => s.period), { data, vintage: buildVintage(data, focus.period), snapshot: snapshotAnalysis(tapesWithRows, focus.period), focusPeriod: focus.period, focusLabel: focus.label }),
+          ...legacy,
+        ], `LoanTape_${clientName}`);
+        return;
+      }
+    }
     await exportToExcel(buildLoanTapeSheets(tapes), `LoanTape_${clientName}`);
   } else {
     const pages = buildLoanTapePdfPages(tapes, clientName);
@@ -3480,15 +3783,15 @@ export async function exportCovenantsFinancieros(
   if (format === 'excel') {
     let concepts: DefinedConcept[] = [];
     const clientId = statements[0]?.clientId || covenants[0]?.clientId || '';
-    try { concepts = JSON.parse(localStorage.getItem(`finmonitor_defined_concepts_${clientId}`) || '[]'); } catch {}
+    try { concepts = readClientConcepts(clientId, localStorage); } catch {}
     const transactionNames = Object.fromEntries(transactions.map(tx => [tx.id, tx.name || tx.creditType || 'Facility sin nombre']));
     await exportToExcel([
-      buildCovenantTrendAnalysis(covenants, statements, clientName, contractCovenantKeys, transactionNames),
-      buildCovenantDataSheet(statements, concepts),
-      buildCovenantTraceability(covenants, statements, concepts, transactionNames),
       buildMonitoreo(covenants, statements, concepts, transactionNames),
+      buildCovenantTrendAnalysis(covenants, statements, clientName, contractCovenantKeys, transactionNames),
       buildCovenantsCalculados(covenants, statements, concepts, transactionNames),
-    ], `Monitoreo_${clientName}`);
+      buildCovenantTraceability(covenants, statements, concepts, transactionNames),
+      buildCovenantDataSheet(statements, concepts),
+    ].filter(sheetHasContent), `Monitoreo_${clientName}`);
   } else {
     if (el) await exportToPdf([el], `Monitoreo_${clientName}`);
   }

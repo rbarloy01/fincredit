@@ -156,7 +156,9 @@ const AuditPanel: React.FC<Props> = ({ clientId, statements, onStatementsChange 
                         {section.computedSum === null ? (
                           <span className="text-[10px] font-black uppercase text-slate-400">Sin cuentas detalle</span>
                         ) : section.status === 'ok' ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-emerald-700"><CheckCircle2 className="w-3.5 h-3.5" />Coincide</span>
+                          section.gap !== null && Math.abs(section.gap) >= 0.005 ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-amber-700" title="La diferencia está dentro de la tolerancia de cuadre; no implica que los importes sean iguales ni valida la extracción contra el original."><AlertTriangle className="w-3.5 h-3.5" />Dentro de tolerancia</span>
+                          ) : <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-emerald-700"><CheckCircle2 className="w-3.5 h-3.5" />Coincide</span>
                         ) : section.status === 'unverifiable' ? (
                           <span
                             className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-amber-700"

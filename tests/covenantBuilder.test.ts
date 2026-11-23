@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { FinancialStatement_DB } from '../src/db/index';
 import { standardRatios } from '../src/lib/financialMetrics';
-import { KNOWN_INDICATORS, draftErrors, knownIndicatorDirection, knownIndicatorFormula, limitSentence, previewDraft, thresholdToStore } from '../src/lib/covenantBuilder';
+import { KNOWN_INDICATORS, draftErrors, knownIndicatorDirection, knownIndicatorFormula, limitSentence, previewDraft, thresholdToStore, canConfigureCovenantFormula } from '../src/lib/covenantBuilder';
 import { parseFormulaText } from '../src/lib/formulaText';
 
 const stmt = (period: string, periodDate: string, m: Record<string, number>): FinancialStatement_DB => ({ id: period, clientId: 'c', period, periodDate, uploadDate: periodDate, mappedData: m, rawLineItems: [], status: 'ok' }) as unknown as FinancialStatement_DB;
@@ -71,4 +71,16 @@ test('text → formula never mistakes words inside account names for operators',
   assert.deepEqual(parseFormulaText('bancos y fondos cp entre total activo', aliases).tokens, ['ref:banksFundsShortTerm', '/', 'ref:totalAssets']);
   assert.deepEqual(parseFormulaText('participación por impuestos más capital contable', aliases).tokens, ['ref:a1', '+', 'ref:equity']);
   assert.deepEqual(parseFormulaText('capital contable por 100', aliases).tokens, ['ref:equity', '*', 'num:100']);
+});
+
+test('un covenant conocido se configura sin estados financieros y se evalúa al llegar el primer corte', () => {
+  const formula = knownIndicatorFormula(KNOWN_INDICATORS.find(i => i.key === 'capitalization')!);
+  const draft = { name: 'ICAP de la nueva línea', formula, kind: 'gte' as const, limit: '30%', unit: 'percent' as const };
+  const emptyPreview = previewDraft(draft, []);
+  assert.equal(emptyPreview.computable, false);
+  assert.equal(canConfigureCovenantFormula(formula, emptyPreview), true);
+  assert.deepEqual(draftErrors(draft), []);
+  assert.equal(previewDraft(draft, series).rows.at(-1)?.status, 'incumple');
+  assert.equal(canConfigureCovenantFormula('', emptyPreview), false);
+  assert.equal(canConfigureCovenantFormula('expr:["ref:equity","/"]', emptyPreview), false);
 });

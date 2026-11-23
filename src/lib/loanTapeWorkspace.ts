@@ -1,6 +1,18 @@
 import { StructuredLoanTapeAnalysis } from '../services/ai';
-import { MappingNote, StandardLoan, buildLoanTapeDataProfile, activeRows } from './loanTapeAnalytics';
+import { MappingNote, StandardLoan, buildLoanTapeDataProfile, activeRows, dpdDistribution } from './loanTapeAnalytics';
 import { classifyDpd } from './portfolioRules';
+import { canAssessLoanTapeRisk } from './loanTapeRecovery';
+import { parseNullableFinancialNumber } from './numberParsing';
+
+export function formatLoanTapeBlockValue(value: unknown, format?: string): string {
+  if (value === null || value === undefined || value === '') return 'N/D';
+  if (!format || format === 'text') return String(value);
+  const numeric = parseNullableFinancialNumber(value);
+  if (numeric === null) return 'N/D';
+  if (format === 'money') return numeric.toLocaleString('es-MX', { style: 'currency', currency: 'MXN', maximumFractionDigits: 0 });
+  if (format === 'pct') return `${(numeric * 100).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+  return numeric.toLocaleString('es-MX', { maximumFractionDigits: 2 });
+}
 
 export type LoanTapeBlockType = 'kpi' | 'table' | 'bar' | 'line' | 'pie';
 
@@ -87,15 +99,16 @@ function groupRows(rows: StandardLoan[], field: keyof StandardLoan, limit = 12) 
 function portfolioTrend(rows: StandardLoan[]) {
   const dates = Array.from(new Set(rows.map(row => row.file_date).filter(Boolean) as string[])).sort();
   return dates.map(date => {
-    const periodRows = rows.filter(row => row.file_date === date);
+    const periodRows = activeRows(rows.filter(row => row.file_date === date));
     const balance = totalBalance(periodRows);
+    const usable = canAssessLoanTapeRisk(periodRows);
     const overdueBalance = totalBalance(periodRows.filter(row => (row.days_overdue || 0) > 0));
-    const severeBalance = totalBalance(periodRows.filter(row => classifyDpd(row.days_overdue ?? 0) === 'vencida'));
+    const severeBalance = totalBalance(periodRows.filter(row => classifyDpd(row.days_overdue) === 'vencida'));
     return {
       period: date,
       balance,
-      overduePct: balance ? overdueBalance / balance : 0,
-      severePct: balance ? severeBalance / balance : 0,
+      overduePct: usable ? overdueBalance / balance : null,
+      severePct: usable ? severeBalance / balance : null,
     };
   });
 }
@@ -127,8 +140,9 @@ export function createLoanTapeWorkspaceBlock(
   mappingReport: MappingNote[] = [],
 ): LoanTapeWorkspaceBlock {
   const q = normalize(prompt);
-  const latest = latestRows(rows);
+  const latest = activeRows(latestRows(rows));
   const balance = totalBalance(latest);
+  const usable = canAssessLoanTapeRisk(latest);
 
   if (/(tendencia|evolucion|historico|cambio|mes anterior|periodo)/.test(q)) {
     const data = portfolioTrend(rows);
@@ -142,8 +156,8 @@ export function createLoanTapeWorkspaceBlock(
   }
 
   if (/(mora|dpd|vencid|atras)/.test(q)) {
-    const data = analysis?.dpd_distribution || [];
-    return block(prompt, 'Distribución de mora', 'Saldo de cartera por bucket de días vencidos.', 'bar', data, {
+    const data = usable ? dpdDistribution(latest) : [];
+    return block(prompt, 'Distribución de mora', usable ? 'Saldo de cartera por bucket de días vencidos.' : 'Sin detalle o cobertura suficiente de días de atraso para evaluar la mora.', 'bar', data, {
       xKey: 'bucket',
       series: [{ key: 'balance', label: 'Saldo', color: COLORS[3], format: 'money' }],
       columns: [
@@ -224,14 +238,19 @@ export function createLoanTapeWorkspaceBlock(
   }
 
   const overdue = totalBalance(latest.filter(row => (row.days_overdue || 0) > 0));
-  const severe = totalBalance(latest.filter(row => classifyDpd(row.days_overdue ?? 0) === 'vencida'));
+  const severe = totalBalance(latest.filter(row => classifyDpd(row.days_overdue) === 'vencida'));
   const clients = new Set(latest.map(row => row.client).filter(Boolean)).size;
-  return block(prompt, 'Resumen de cartera', analysis?.executiveSummary || 'Vista ejecutiva del último corte.', 'kpi', [
+  return block(prompt, 'Resumen de cartera', usable ? 'Vista del último corte calculada con el detalle vigente del loan tape.' : 'Mora y riesgo no evaluables: falta detalle o cobertura suficiente de días de atraso.', 'kpi', [
     { label: 'Saldo total', value: balance, format: 'money' },
     { label: 'Créditos vivos', value: activeRows(latest).length, format: 'number' },
     { label: 'Clientes', value: clients, format: 'number' },
-    { label: 'Mora', value: balance ? overdue / balance : 0, format: 'pct' },
-    { label: 'Vencida >90', value: balance ? severe / balance : 0, format: 'pct' },
-    { label: 'Risk score', value: analysis?.riskScore || 0, format: 'number' },
+    { label: 'Con atraso >0 días', value: usable ? overdue / balance : null, format: 'pct' },
+    { label: 'Cartera vencida', value: usable ? severe / balance : null, format: 'pct' },
+    { label: 'Puntaje de riesgo', value: usable && Number.isFinite(analysis?.riskScore) ? analysis!.riskScore : null, format: 'number' },
   ]);
+}
+
+export function refreshLoanTapeWorkspaceBlock(item: LoanTapeWorkspaceBlock, rows: StandardLoan[], analysis: StructuredLoanTapeAnalysis | null, mappingReport: MappingNote[] = []): LoanTapeWorkspaceBlock {
+  const refreshed = createLoanTapeWorkspaceBlock(item.prompt, rows, analysis, mappingReport);
+  return { ...refreshed, id: item.id, createdAt: item.createdAt, type: item.type };
 }

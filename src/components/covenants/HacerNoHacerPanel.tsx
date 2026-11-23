@@ -29,9 +29,9 @@ const STATUS_STYLE: Record<CellStatus, { badge: string; dot: string; label: stri
   pendiente: { badge: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-white border border-slate-300', label: 'PENDIENTE', icon: <Clock className="w-3 h-3" /> },
 };
 
-const StatusBadge: React.FC<{ status: CellStatus }> = ({ status }) => {
+const StatusBadge: React.FC<{ status: CellStatus; paused?: boolean }> = ({ status, paused }) => {
   const monitored = useClientMonitored();
-  if (!monitored && status === 'incumple') {
+  if (!monitored || paused) {
     return <span className="flex items-center gap-1 text-xs font-black px-2.5 py-1 rounded-full border bg-slate-100 text-slate-500 border-slate-200">SIN MONITOREO</span>;
   }
   const st = STATUS_STYLE[status];
@@ -165,6 +165,7 @@ const HacerNoHacerPanel: React.FC<Props> = ({ clientId, clientName = '', transac
   const cellStatus = (covId: string, m = month): CellStatus => entryFor(covId, m)?.status || 'pendiente';
 
   const handleMonthStatus = async (cov: Covenant_DB, status: MonthlyStatus | null) => {
+    if (cov.monitoringPaused) return;
     if (!status) return applyEntries([{ covenantId: cov.id, month, entry: null }]);
     let reason: string | undefined;
     if (status === 'incumple') {
@@ -193,7 +194,7 @@ const HacerNoHacerPanel: React.FC<Props> = ({ clientId, clientName = '', transac
     if (!cert.reference.trim()) { alert('Captura la referencia del certificado (folio, fecha o nombre del archivo).'); return; }
     const missing = Object.keys(cert.breached).filter(k => !cert.breached[k].trim());
     if (missing.length) { alert('Cada incumplimiento necesita su motivo.'); return; }
-    const scoped = covenants.filter(c => inScope(c, cert.scope));
+    const scoped = covenants.filter(c => !c.monitoringPaused && inScope(c, cert.scope));
     const now = new Date().toISOString();
     await applyEntries(scoped.map(c => {
       const breachReason = cert.breached[c.id];
@@ -226,7 +227,7 @@ const HacerNoHacerPanel: React.FC<Props> = ({ clientId, clientName = '', transac
   const visible = covenants.filter(c => inScope(c, contractFilter));
   const hacer = visible.filter(c => c.type === 'hacer');
   const noHacer = visible.filter(c => c.type === 'noHacer');
-  const summary = useMemo(() => summarizeMonth(log, visible, month), [log, visible, month]);
+  const summary = useMemo(() => summarizeMonth(log, monitored ? visible.filter(c => !c.monitoringPaused) : [], month), [log, visible, month, monitored]);
   const historyMonths = useMemo(() => monthsEndingAt(month, 12), [month]);
   const transactionName = (transactionId?: string) => transactions.find(tx => tx.id === transactionId)?.name || '';
 
@@ -257,11 +258,11 @@ const HacerNoHacerPanel: React.FC<Props> = ({ clientId, clientName = '', transac
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-3 flex-wrap">
                       <h4 className="font-black text-slate-900 text-sm">{cov.name}</h4>
-                      <StatusBadge status={status} />
+                      <StatusBadge status={status} paused={cov.monitoringPaused} />
                       {transactionName(cov.transactionId) && <span className="text-[10px] font-black bg-slate-100 text-slate-700 border border-slate-200 rounded-full px-2 py-0.5">{transactionName(cov.transactionId)}</span>}
                     </div>
                     {cov.description && <p className="text-xs text-slate-500 mt-1 line-clamp-1">{cov.description}</p>}
-                    {entry?.status === 'incumple' && (
+                    {monitored && !cov.monitoringPaused && entry?.status === 'incumple' && (
                       <p className="text-xs text-rose-700 mt-1.5 flex items-start gap-1.5">
                         <span className="font-black">Motivo:</span>
                         <span className="flex-1">{entry.reason || 'Sin motivo capturado'}{streak > 1 ? ` · ${streak} meses consecutivos` : ''}</span>
@@ -285,7 +286,7 @@ const HacerNoHacerPanel: React.FC<Props> = ({ clientId, clientName = '', transac
                     </div>
                   </div>
                   <div className="flex-shrink-0">
-                    <MonthToggle status={status} onChange={s => handleMonthStatus(cov, s)} />
+                    {!cov.monitoringPaused && <MonthToggle status={status} onChange={s => handleMonthStatus(cov, s)} />}
                   </div>
                   <div className="flex items-center gap-2">
                     {covAnnotations.length > 0 && (
@@ -497,7 +498,7 @@ const HacerNoHacerPanel: React.FC<Props> = ({ clientId, clientName = '', transac
                 </div>
               </div>
               {(() => {
-                const scoped = covenants.filter(c => inScope(c, cert.scope));
+                const scoped = covenants.filter(c => !c.monitoringPaused && inScope(c, cert.scope));
                 const overwritten = scoped.filter(c => entryFor(c.id)).length;
                 return (
                   <>

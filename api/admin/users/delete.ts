@@ -10,7 +10,24 @@ export default async function handler(req: any, res: any) {
     const access = await requireManager(req, supabaseUrl, serviceKey);
     if (!access.ok) return sendJson(res, access.status, { error: access.error });
 
-    const response = await fetch(`${supabaseUrl}/auth/v1/admin/users/${body.userId}`, {
+    const orgId = access.profile?.org_id;
+    if (!orgId) return sendJson(res, 403, { error: 'El manager no tiene organización asignada.' });
+    const userId = body?.userId;
+    if (typeof userId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
+      return sendJson(res, 400, { error: 'Identificador de usuario inválido.' });
+    }
+    if (userId.toLowerCase() === String(access.user.id).toLowerCase()) return sendJson(res, 403, { error: 'No puedes eliminar tu propia cuenta.' });
+    // La clave administrativa omite RLS: verificar la organización antes de eliminar en Auth.
+    const targetResponse = await fetch(`${supabaseUrl}/rest/v1/profiles?select=id,org_id&id=eq.${encodeURIComponent(userId)}&org_id=eq.${encodeURIComponent(orgId)}&limit=1`, {
+      headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+    });
+    if (!targetResponse.ok) return sendJson(res, 502, { error: 'No se pudo verificar la organización del usuario.' });
+    const targets = await targetResponse.json();
+    if (!Array.isArray(targets) || targets.length !== 1 || targets[0].org_id !== orgId || String(targets[0].id).toLowerCase() !== userId.toLowerCase()) {
+      return sendJson(res, 404, { error: 'Usuario no encontrado en tu organización.' });
+    }
+
+    const response = await fetch(`${supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
       method: 'DELETE',
       headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
     });

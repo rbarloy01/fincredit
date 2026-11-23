@@ -1,3 +1,5 @@
+import { COMPLIANCE_LOG_KEY, type ComplianceLog } from '../../lib/covenantCompliance';
+import { loadTapePortfolio } from '../../lib/tapePortfolio';
 import React, { useEffect, useMemo, useState } from 'react';
 import { isClientMonitored } from '../../lib/clientStatus';
 import {
@@ -17,44 +19,20 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { db, Client, Covenant_DB, FinancialStatement_DB, LoanTape_DB, Transaction } from '../../db/index';
-import { ALL_FACILITIES, facilityDisplayName, matchesFacilityFilter } from '../../lib/facilityHistory';
-import { evaluateCovenantAuto, covenantPerformanceHistory } from '../../lib/financialMetrics';
+import { db, Client, Covenant_DB, FinancialStatement_DB, Transaction } from '../../db/index';
+import { ALL_FACILITIES } from '../../lib/facilityHistory';
+import { buildEvents, buildCovenantMatrix, type CovenantMatrix, type LifeRow, type TimelineEvent, type PipelineMetaMap } from '../../lib/lifecycleTimeline';
 import { facilityLife, statementsDuringLife, dispositionStatus, DISPOSITION_STATUS_LABEL, type FacilityDisposition, type FacilityLife } from '../../lib/facilityLife';
-import { loanTapePeriodDate } from '../../lib/loanTapeAnalytics';
+import type { LifecycleLoanTape } from '../../lib/lifecycleLoanTape';
 import { parseFinancialNumber } from '../../lib/numberParsing';
-import { classifyDpd } from '../../lib/portfolioRules';
 
 type Disposition = FacilityDisposition;
-type PipelineMetaMap = Record<string, { pipelineStage?: string }>;
+
 const pipelineMetaKey = (clientId: string) => `finmonitor_transaction_pipeline_meta_${clientId}`;
 
 type DispositionMap = Record<string, Disposition[]>;
 
 const dispositionsKey = (clientId: string) => `finmonitor_transaction_dispositions_${clientId}`;
-
-type LifeRow = {
-  client: Client;
-  transactions: Transaction[];
-  statements: FinancialStatement_DB[];
-  covenants: Covenant_DB[];
-  loanTapes: LoanTape_DB[];
-  dispositions: DispositionMap;
-  pipelineMeta: PipelineMetaMap;
-};
-
-type TimelineEvent = {
-  id: string;
-  date: string;
-  periodLabel: string;
-  title: string;
-  detail: string;
-  type: 'contract' | 'disposition' | 'payment' | 'aforo' | 'statement' | 'loantape' | 'covenant' | 'maturity';
-  severity: 'good' | 'warning' | 'bad' | 'info';
-  amount?: number;
-  currency?: string;
-  meta?: string;
-};
 
 type FacilitySummary = {
   id: string;
@@ -76,6 +54,8 @@ const eventIcon = {
   loantape: FileSpreadsheet,
   covenant: ClipboardCheck,
   maturity: CalendarDays,
+  comment: FileText,
+  default: AlertTriangle,
 };
 
 const severityClass = {
@@ -119,14 +99,14 @@ function parsePeriodDate(value?: string) {
 
 function fmtDate(value?: string) {
   if (!value) return 'Sin fecha';
-  const d = new Date(value);
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T12:00:00` : value);
   if (Number.isNaN(d.getTime())) return value;
   return new Intl.DateTimeFormat('es-MX', { month: 'short', year: 'numeric' }).format(d).replace('.', '');
 }
 
 function fmtFullDate(value?: string) {
   if (!value) return 'Sin fecha';
-  const d = new Date(value);
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T12:00:00` : value);
   if (Number.isNaN(d.getTime())) return value;
   return new Intl.DateTimeFormat('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }).format(d).replace('.', '');
 }
@@ -141,7 +121,7 @@ function fmtCurrency(value: number | undefined, currency: string) {
 }
 
 function lifeOf(row: LifeRow, tx: Transaction): FacilityLife {
-  return facilityLife(tx, row.dispositions[tx.id] || [], row.pipelineMeta[tx.id]?.pipelineStage);
+  return facilityLife({ ...tx, closedAt: row.pipelineMeta[tx.id]?.closedAt }, row.dispositions[tx.id] || [], row.pipelineMeta[tx.id]?.pipelineStage);
 }
 
 function facilitySummaries(row: LifeRow): FacilitySummary[] {
@@ -163,27 +143,6 @@ function facilitySummaries(row: LifeRow): FacilitySummary[] {
   }).sort((a, b) => new Date(b.startDate || 0).getTime() - new Date(a.startDate || 0).getTime());
 }
 
-function loanRows(tape: LoanTape_DB) {
-  const data = tape.extractedData;
-  if (Array.isArray(data?._standardized)) return data._standardized;
-  if (Array.isArray(data?.rows)) return data.rows;
-  return Array.isArray(data) ? data : [];
-}
-
-function tapeStats(tape: LoanTape_DB) {
-  const analysis = tape.extractedData?._analysis;
-  const rows = loanRows(tape);
-  const total = rows.reduce((sum: number, row: any) => sum + Number(row.outstanding_balance || row.balance || row.amount || 0), 0);
-  const overdue = rows.filter((row: any) => Number(row.days_overdue || row.dpd || 0) > 0);
-  const severe = rows.filter((row: any) => classifyDpd(Number(row.days_overdue ?? row.dpd ?? 0)) === 'vencida');
-  return {
-    count: rows.length || analysis?.summary?.loan_count || 0,
-    total: total || analysis?.summary?.total_balance || 0,
-    overdue: overdue.length,
-    severe: severe.length,
-  };
-}
-
 function covenantSeverity(status: string): TimelineEvent['severity'] {
   if (status === 'incumple') return 'bad';
   if (status === 'alerta') return 'warning';
@@ -191,36 +150,6 @@ function covenantSeverity(status: string): TimelineEvent['severity'] {
   return 'info';
 }
 
-type CovenantMatrix = {
-  facilityName: string;
-  life: FacilityLife;
-  periods: string[];
-  rows: Array<{ id: string; name: string; requirement: string; cells: Array<{ value: number | null; status: string }> }>;
-  generalOnly: boolean;
-};
-
-// Covenants de la facility medidos en cada estado financiero con corte dentro de su vigencia (reglas en lib/facilityLife.ts).
-function buildCovenantMatrix(row: LifeRow, tx: Transaction): CovenantMatrix {
-  const life = lifeOf(row, tx);
-  const statements = statementsDuringLife([...row.statements].sort((a, b) => a.periodDate.localeCompare(b.periodDate)), life);
-  const withLimit = (c: Covenant_DB) => c.type === 'financial' && c.operator !== 'none' && String(c.threshold ?? '').trim() !== '';
-  const own = row.covenants.filter(c => c.transactionId === tx.id && withLimit(c));
-  const general = row.covenants.filter(c => !c.transactionId && withLimit(c));
-  const chosen = own.length ? own : general;
-  const op: Record<string, string> = { gt: '>', gte: '≥', lt: '<', lte: '≤' };
-  return {
-    facilityName: tx.name || tx.creditType || 'Facility',
-    life,
-    periods: statements.map(s => s.periodDate),
-    generalOnly: !own.length && general.length > 0,
-    rows: chosen.map(c => {
-      const hist = covenantPerformanceHistory(c, statements);
-      return { id: c.id, name: c.name, requirement: `${op[c.operator] || c.operator} ${c.threshold}`, cells: hist.map(h => ({ value: h.value, status: h.status })) };
-    }),
-  };
-}
-
-const fmtCovValue = (v: number | null) => (v === null ? 'N/D' : Math.abs(v) <= 3 ? `${(v * 100).toFixed(2)}%` : v.toFixed(2));
 const cellClass: Record<string, string> = {
   cumple: 'bg-emerald-50 text-emerald-800',
   alerta: 'bg-amber-50 text-amber-800',
@@ -237,7 +166,7 @@ const CovenantLifeMatrix: React.FC<{ matrix: CovenantMatrix }> = ({ matrix }) =>
           <h2 className="text-sm font-black uppercase tracking-widest text-slate-900">Covenants durante la vigencia · {matrix.facilityName}</h2>
           <p className="mt-1 text-xs font-semibold text-slate-500">
             {life.start ? fmtFullDate(life.start) : '¿?'} → {life.end ? fmtFullDate(life.end) : 'sin fecha'} · {life.status === 'terminada' ? 'terminada' : life.status}
-            {' '}· {matrix.periods.length} periodo{matrix.periods.length !== 1 ? 's' : ''} con estados financieros
+            {' '}· {matrix.periods.length} cortes mensuales · {matrix.statementCount} con EEFF · {matrix.missingStatementMonths.length} sin EEFF
             {matrix.generalOnly ? ' · la facility no tiene covenants propios: se muestran los generales del cliente con límite' : ''}
           </p>
         </div>
@@ -256,7 +185,7 @@ const CovenantLifeMatrix: React.FC<{ matrix: CovenantMatrix }> = ({ matrix }) =>
               <tr className="text-left text-slate-500">
                 <th className="py-1.5 pr-3">Covenant</th>
                 <th className="pr-3">Límite</th>
-                {matrix.periods.map(p => <th key={p} className="px-2 text-right whitespace-nowrap">{p.slice(0, 7)}</th>)}
+                {matrix.periods.map(p => <th key={p} className="px-2 text-right whitespace-nowrap">{p.slice(0, 7)}{matrix.missingStatementMonths.includes(p) && <span className="block text-xs font-normal">Sin EEFF</span>}</th>)}
               </tr>
             </thead>
             <tbody>
@@ -264,7 +193,7 @@ const CovenantLifeMatrix: React.FC<{ matrix: CovenantMatrix }> = ({ matrix }) =>
                 <tr key={r.id} className="border-t border-slate-100">
                   <td className="py-1.5 pr-3 font-bold text-slate-800">{r.name}</td>
                   <td className="pr-3 font-mono text-slate-500 whitespace-nowrap">{r.requirement}</td>
-                  {r.cells.map((c, i) => <td key={i} className={`px-2 py-1 text-right font-mono whitespace-nowrap ${cellClass[c.status] || 'text-slate-400'}`}>{fmtCovValue(c.value)}</td>)}
+                  {r.cells.map((c, i) => <td key={i} className={`px-2 py-1 text-right font-mono whitespace-nowrap ${cellClass[c.status] || 'text-slate-400'}`}>{c.display}<span className="block text-[10px]">{c.status === 'incumple' ? `Incumple${c.level ? ` · nivel ${c.level}` : ''}` : c.status === 'no_aplica' ? 'No aplica' : c.status === 'sin_dato' ? 'Sin dato' : c.status === 'alerta' ? 'Alerta' : 'Cumple'}</span><span className="block text-[9px] opacity-70">{c.requirement}</span></td>)}
                 </tr>
               ))}
             </tbody>
@@ -275,164 +204,6 @@ const CovenantLifeMatrix: React.FC<{ matrix: CovenantMatrix }> = ({ matrix }) =>
   );
 };
 
-function buildEvents(row: LifeRow, selectedTransactionId: string): TimelineEvent[] {
-  const { client, transactions, statements, covenants, loanTapes, dispositions } = row;
-  const currency = client.currency || 'MXN';
-  const selectedTransaction = selectedTransactionId === ALL_FACILITIES
-    ? undefined
-    : transactions.find(tx => tx.id === selectedTransactionId);
-  const txs = selectedTransaction ? [selectedTransaction] : transactions;
-
-  const events: TimelineEvent[] = [];
-
-  txs.forEach(tx => {
-    const startDate = tx.signedAt || tx.date || tx.createdAt;
-    if (startDate) {
-      events.push({
-        id: `contract-${tx.id}`,
-        date: startDate,
-        periodLabel: fmtDate(startDate),
-        title: `Alta de crédito: ${tx.name || tx.creditType || 'Crédito'}`,
-        detail: tx.description || `Monto original ${fmtCurrency(tx.originalAmount, tx.currency || currency) || 'sin monto capturado'}.`,
-        type: 'contract',
-        severity: 'info',
-        amount: tx.originalAmount,
-        currency: tx.currency || currency,
-        meta: tx.creditType || client.creditType?.join(', '),
-      });
-    }
-    if (tx.maturityAt) {
-      const isPastDue = new Date(tx.maturityAt).getTime() < Date.now();
-      events.push({
-        id: `maturity-${tx.id}`,
-        date: tx.maturityAt,
-        periodLabel: fmtDate(tx.maturityAt),
-        title: `Vencimiento de ${tx.name || 'crédito'}`,
-        detail: isPastDue ? 'Fecha de vencimiento ya transcurrida.' : 'Vencimiento programado del crédito.',
-        type: 'maturity',
-        severity: isPastDue ? 'warning' : 'info',
-        meta: tx.creditType,
-      });
-    }
-
-    (dispositions[tx.id] || []).forEach(disposition => {
-      const amount = parseFinancialNumber(disposition.amount);
-      const dispositionCurrency = disposition.currency || tx.currency || currency;
-      const note = disposition.notes?.trim();
-      const dStatus = dispositionStatus(disposition);
-      if (dStatus !== 'vigente' && disposition.closedAt) {
-        events.push({
-          id: `disposition-close-${tx.id}-${disposition.id}`,
-          date: disposition.closedAt,
-          periodLabel: fmtFullDate(disposition.closedAt),
-          title: `Disposición ${DISPOSITION_STATUS_LABEL[dStatus].toLowerCase()}: ${tx.name || tx.creditType || 'facility'}`,
-          detail: `Disposición del ${fmtFullDate(disposition.date)} cerrada.`,
-          type: 'payment',
-          severity: 'good',
-          amount,
-          currency: dispositionCurrency,
-          meta: tx.name || tx.creditType,
-        });
-      }
-      events.push({
-        id: `disposition-${tx.id}-${disposition.id}`,
-        date: disposition.date,
-        periodLabel: fmtFullDate(disposition.date),
-        title: `Desembolso de ${tx.name || tx.creditType || 'facility'}`,
-        detail: `${DISPOSITION_STATUS_LABEL[dStatus]}${disposition.maturityDate ? ` · vence ${fmtFullDate(disposition.maturityDate)}` : ''}${note ? ` · ${note}` : ''}`,
-        type: 'disposition',
-        severity: 'good',
-        amount,
-        currency: dispositionCurrency,
-        meta: tx.name || tx.creditType,
-      });
-    });
-  });
-
-  client.paymentHistory
-    ?.filter(payment => matchesFacilityFilter(payment, selectedTransactionId, transactions.length))
-    .forEach((payment, index) => {
-      const date = parsePeriodDate(payment.month) || client.reportDate || client.createdAt;
-      const hasBreach = payment.principalStatus === 'unpaid' || payment.interestStatus === 'unpaid';
-      events.push({
-        id: `payment-${payment.transactionId || 'general'}-${index}-${payment.month}`,
-        date,
-        periodLabel: payment.month,
-        title: hasBreach ? 'Pago con atraso' : 'Pago registrado',
-        detail: `Capital: ${payment.principalStatus}. Interés: ${payment.interestStatus}.`,
-        type: 'payment',
-        severity: hasBreach ? 'bad' : payment.principalStatus === 'none' && payment.interestStatus === 'none' ? 'warning' : 'good',
-        meta: facilityDisplayName(transactions.find(tx => tx.id === payment.transactionId)?.name || '', payment),
-      });
-    });
-
-  client.aforoHistory
-    ?.filter(aforo => matchesFacilityFilter(aforo, selectedTransactionId, transactions.length))
-    .forEach((aforo, index) => {
-      const date = parsePeriodDate(aforo.month) || client.reportDate || client.createdAt;
-      const facilityName = facilityDisplayName(transactions.find(tx => tx.id === aforo.transactionId)?.name || '', aforo);
-      events.push({
-        id: `aforo-${aforo.transactionId || 'general'}-${index}-${aforo.month}`,
-        date,
-        periodLabel: aforo.month,
-        title: aforo.status === 'good' ? 'Aforo en cumplimiento' : aforo.status === 'warning' ? 'Aforo en alerta' : 'Aforo incumplido',
-        detail: `Aforo observado ${aforo.value}. Requerido ${client.aforoRequerido || 'N/D'}.`,
-        type: 'aforo',
-        severity: aforo.status === 'good' ? 'good' : aforo.status === 'warning' ? 'warning' : 'bad',
-        meta: facilityName,
-      });
-    });
-
-  statements.forEach(statement => {
-    events.push({
-      id: `statement-${statement.id}`,
-      date: statement.periodDate || statement.uploadDate,
-      periodLabel: statement.period || fmtDate(statement.periodDate),
-      title: 'Estado financiero cargado',
-      detail: statement.fileName || statement.documentType || 'Documento financiero',
-      type: 'statement',
-      severity: 'info',
-      meta: statement.documentType,
-    });
-  });
-
-  loanTapes.forEach(tape => {
-    const stats = tapeStats(tape);
-    const periodDate = loanTapePeriodDate(tape);
-    events.push({
-      id: `loantape-${tape.id}`,
-      date: periodDate || tape.uploadDate,
-      periodLabel: periodDate ? fmtDate(periodDate) : fmtDate(tape.uploadDate),
-      title: 'Loan tape actualizado',
-      detail: `${stats.count} créditos, ${fmtCurrency(stats.total, currency) || 'saldo no calculado'}${stats.overdue ? `, ${stats.overdue} con mora` : ''}.`,
-      type: 'loantape',
-      severity: stats.severe ? 'bad' : stats.overdue ? 'warning' : 'good',
-      meta: tape.fileName || tape.name,
-    });
-  });
-
-  covenants
-    .filter(covenant => matchesFacilityFilter(covenant, selectedTransactionId, transactions.length))
-    .forEach(covenant => {
-      const scoped = selectedTransaction ? statementsDuringLife([...statements].sort((x, y) => x.periodDate.localeCompare(y.periodDate)), lifeOf(row, selectedTransaction)) : statements;
-      const status = isClientMonitored(row.client) ? evaluateCovenantAuto(covenant, scoped).status : 'pausado';
-      events.push({
-        id: `covenant-${covenant.id}`,
-        date: covenant.createdAt,
-        periodLabel: fmtDate(covenant.createdAt),
-        title: covenant.type === 'financial' ? `Indicador financiero: ${covenant.name}` : `Covenant ${covenant.type}: ${covenant.name}`,
-        detail: covenant.description || `Umbral ${covenant.operator} ${covenant.threshold || 'N/D'}.`,
-        type: 'covenant',
-        severity: covenantSeverity(status),
-        meta: status,
-      });
-    });
-
-  return events
-    .filter(event => event.date)
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-}
-
 function eventScore(event: TimelineEvent) {
   if (event.severity === 'bad') return -2;
   if (event.severity === 'warning') return -1;
@@ -441,35 +212,56 @@ function eventScore(event: TimelineEvent) {
 }
 
 const LifecyclePage: React.FC = () => {
+  const [clients, setClients] = useState<Client[]>([]);
   const [rows, setRows] = useState<LifeRow[]>([]);
   const [selectedClientId, setSelectedClientId] = useState<string>(ALL_FACILITIES);
   const [selectedTransactionId, setSelectedTransactionId] = useState<string>(ALL_FACILITIES);
-  const [search, setSearch] = useState('');
+  // Buscador de cliente (sustituye al dropdown): texto libre, coincidencias sin acentos, Enter o clic selecciona.
+  const [clientQuery, setClientQuery] = useState('');
+  const [clientSearchOpen, setClientSearchOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
+    db.getClients().then(loaded => {
+      if (!active) return;
+      setClients(loaded);
+      if (loaded.length) setSelectedClientId(loaded[0].id);
+      else setLoading(false);
+    }).catch((err: any) => {
+      if (active) {
+        setError(err.message || 'No se pudieron cargar los clientes.');
+        setLoading(false);
+      }
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const client = clients.find(item => item.id === selectedClientId);
+    if (!client) return;
+    let active = true;
     const load = async () => {
       setLoading(true);
       setError(null);
       try {
-        const clients = await db.getClients();
-        const loaded = await Promise.all(clients.map(async client => {
-          const [transactions, statements, covenants, loanTapes, dispositions, pipelineMeta] = await Promise.all([
-            db.getTransactions(client.id),
-            db.getStatements(client.id),
-            db.getCovenants(client.id),
-            db.getLoanTapes(client.id),
-            db.getClientSetting<DispositionMap>(client.id, dispositionsKey(client.id), {}),
-            db.getClientSetting<PipelineMetaMap>(client.id, pipelineMetaKey(client.id), {}),
-          ]);
-          return { client, transactions, statements, covenants, loanTapes, dispositions, pipelineMeta };
-        }));
-        if (active) {
-          setRows(loaded);
-          if (loaded.length && selectedClientId === 'all') setSelectedClientId(loaded[0].client.id);
-        }
+        // La cronología solo necesita al cliente seleccionado, no todas las carteras de la organización.
+        let loanTapeError = false;
+        let complianceError = false;
+        const [transactions, statements, covenants, loanTapes, dispositions, pipelineMeta, complianceLog] = await Promise.all([
+          db.getTransactions(client.id),
+          db.getStatements(client.id),
+          db.getCovenants(client.id),
+          db.getLoanTapesForLifecycle(client.id).catch(() => { loanTapeError = true; return []; }),
+          db.getClientSetting<DispositionMap>(client.id, dispositionsKey(client.id), {}),
+          db.getClientSetting<PipelineMetaMap>(client.id, pipelineMetaKey(client.id), {}),
+          db.getClientSetting<ComplianceLog>(client.id, COMPLIANCE_LOG_KEY, {}).catch(() => { complianceError = true; return {}; }),
+          loadTapePortfolio(client.id),
+        ]);
+        let annotationError = false;
+        const annotations = await db.getAnnotationsForCovenants(covenants.map(c => c.id)).catch(() => { annotationError = true; return {}; });
+        if (active) setRows([{ client, transactions, statements, covenants, loanTapes, dispositions, pipelineMeta, loanTapeError, annotations, annotationError, complianceLog, complianceError }]);
       } catch (err: any) {
         if (active) setError(err.message || 'No se pudo cargar la línea de vida.');
       } finally {
@@ -478,10 +270,10 @@ const LifecyclePage: React.FC = () => {
     };
     load();
     return () => { active = false; };
-  }, []);
+  }, [clients, selectedClientId]);
 
   const selectedRow = useMemo(() => {
-    return rows.find(row => row.client.id === selectedClientId) || rows[0];
+    return rows.find(row => row.client.id === selectedClientId);
   }, [rows, selectedClientId]);
 
   const transactionOptions = selectedRow?.transactions || [];
@@ -507,27 +299,27 @@ const LifecyclePage: React.FC = () => {
     return buildCovenantMatrix(selectedRow, tx);
   }, [selectedRow, selectedTransactionId]);
 
-  const filteredEvents = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return events;
-    return events.filter(event => (
-      event.title.toLowerCase().includes(q) ||
-      event.detail.toLowerCase().includes(q) ||
-      event.periodLabel.toLowerCase().includes(q) ||
-      event.meta?.toLowerCase().includes(q)
-    ));
-  }, [events, search]);
+  const filteredEvents = events;
+  const foldText = (v: string) => v.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const clientMatches = useMemo(() => {
+    const q = foldText(clientQuery.trim());
+    const list = q ? clients.filter(c => foldText(c.name || '').includes(q)) : clients;
+    return [...list].sort((a, b) => (a.name || '').localeCompare(b.name || '')).slice(0, 12);
+  }, [clients, clientQuery]);
+  const selectedClientName = clients.find(c => c.id === selectedClientId)?.name || '';
+  const pickClient = (id: string) => { setSelectedClientId(id); setClientQuery(''); setClientSearchOpen(false); };
 
   const summary = useMemo(() => {
-    const balance = selectedRow?.loanTapes.at(0) ? tapeStats(selectedRow.loanTapes.at(0)!).total : selectedRow?.client.totalCreditValue || 0;
+    const selected = selectedRow?.transactions.find(tx => tx.id === selectedTransactionId);
+    const balance = selected ? selected.originalAmount || 0 : selectedRow?.loanTapes.at(0) ? selectedRow.loanTapes[0].stats.total : selectedRow?.client.totalCreditValue || 0;
     return {
-      credits: selectedRow?.transactions.length || 0,
+      credits: selected ? 1 : selectedRow?.transactions.length || 0,
       events: events.length,
       riskEvents: events.filter(event => event.severity === 'bad' || event.severity === 'warning').length,
       health: events.reduce((sum, event) => sum + eventScore(event), 0),
       balance,
     };
-  }, [selectedRow, events]);
+  }, [selectedRow, events, selectedTransactionId]);
 
   if (loading) {
     return (
@@ -575,19 +367,40 @@ const LifecyclePage: React.FC = () => {
           </p>
         </div>
 
-        <div className="grid gap-3 md:grid-cols-3 xl:min-w-[740px]">
-          <label className="block">
+        <div className="grid gap-3 md:grid-cols-2 xl:min-w-[560px]">
+          <div className="relative block">
             <span className="mb-1 block text-[10px] font-black uppercase tracking-widest text-slate-400">Cliente</span>
-            <select
-              value={selectedClientId}
-              onChange={event => setSelectedClientId(event.target.value)}
-              className="h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-indigo-300"
-            >
-              {rows.map(row => (
-                <option key={row.client.id} value={row.client.id}>{row.client.name}</option>
-              ))}
-            </select>
-          </label>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                value={clientSearchOpen ? clientQuery : selectedClientName}
+                onFocus={() => { setClientSearchOpen(true); setClientQuery(''); }}
+                onBlur={() => window.setTimeout(() => setClientSearchOpen(false), 150)}
+                onChange={event => { setClientQuery(event.target.value); setClientSearchOpen(true); }}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && clientMatches[0]) { event.preventDefault(); pickClient(clientMatches[0].id); (event.target as HTMLInputElement).blur(); }
+                  if (event.key === 'Escape') { setClientSearchOpen(false); (event.target as HTMLInputElement).blur(); }
+                }}
+                placeholder="Buscar cliente..."
+                className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-indigo-300"
+              />
+            </div>
+            {clientSearchOpen && (
+              <ul className="absolute z-20 mt-1 max-h-72 w-full overflow-auto rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+                {clientMatches.length ? clientMatches.map(client => (
+                  <li key={client.id}>
+                    <button
+                      type="button"
+                      onMouseDown={event => { event.preventDefault(); pickClient(client.id); }}
+                      className={`block w-full px-3 py-2 text-left text-sm font-semibold hover:bg-indigo-50 ${client.id === selectedClientId ? 'text-indigo-700' : 'text-slate-700'}`}
+                    >
+                      {client.name}
+                    </button>
+                  </li>
+                )) : <li className="px-3 py-2 text-sm text-slate-400">Sin coincidencias</li>}
+              </ul>
+            )}
+          </div>
           <label className="block">
             <span className="mb-1 block text-[10px] font-black uppercase tracking-widest text-slate-400">Crédito</span>
             <select
@@ -600,18 +413,6 @@ const LifecyclePage: React.FC = () => {
                 <option key={tx.id} value={tx.id}>{tx.name || tx.creditType || 'Crédito sin nombre'}</option>
               ))}
             </select>
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-[10px] font-black uppercase tracking-widest text-slate-400">Buscar hito</span>
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                value={search}
-                onChange={event => setSearch(event.target.value)}
-                placeholder="Pago, covenant, loan tape..."
-                className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm font-bold text-slate-700 outline-none focus:ring-2 focus:ring-indigo-300"
-              />
-            </div>
           </label>
         </div>
       </div>
@@ -637,7 +438,7 @@ const LifecyclePage: React.FC = () => {
           <p className="mt-1 text-2xl font-black text-amber-700">{summary.riskEvents}</p>
         </div>
         <div className="rounded-2xl border border-indigo-200 bg-white p-4">
-          <p className="text-[10px] font-black uppercase tracking-widest text-indigo-600">Saldo base</p>
+          <p className="text-[10px] font-black uppercase tracking-widest text-indigo-600">{selectedTransactionId === ALL_FACILITIES ? 'Saldo base' : 'Monto autorizado'}</p>
           <p className="mt-1 text-lg font-black text-indigo-800">{fmtCurrency(summary.balance, selectedRow.client.currency)}</p>
         </div>
       </div>
@@ -714,6 +515,9 @@ const LifecyclePage: React.FC = () => {
         )}
       </section>
 
+      {selectedRow?.loanTapeError && <p role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">No se cargaron los loan tapes de este cliente. Sus eventos de cartera están incompletos; puedes reintentar desde su pestaña Loan Tape. Los covenants y transacciones siguen disponibles.</p>}
+      {selectedRow.annotationError && <p role="status" className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">No se pudieron cargar los comentarios de covenants. Los demás eventos están disponibles.</p>}
+      {selectedRow.complianceError && <p role="status" className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">No se pudo cargar la bitácora de obligaciones. Los demás eventos están disponibles.</p>}
       {covenantMatrix && <CovenantLifeMatrix matrix={covenantMatrix} />}
 
       <div className="grid gap-8 xl:grid-cols-[minmax(0,1fr)_320px]">
@@ -739,7 +543,7 @@ const LifecyclePage: React.FC = () => {
                         <div className="min-w-0">
                           <div className="mb-2 flex flex-wrap items-center gap-2">
                             <span className={`rounded-full border px-2.5 py-1 text-[10px] font-black uppercase tracking-widest ${severityClass[event.severity]}`}>
-                              {event.type}
+                              {{ contract: 'Contrato', disposition: 'Desembolso', payment: 'Pago o estado', aforo: 'Aforo', statement: 'Estado financiero', loantape: 'Loan tape', covenant: 'Covenant', maturity: 'Vencimiento', comment: 'Comentario', default: 'Default' }[event.type]}
                             </span>
                             <span className="text-[11px] font-black uppercase tracking-widest text-slate-400">{event.periodLabel}</span>
                             {event.meta && <span className="truncate text-[11px] font-bold text-slate-400">{event.meta}</span>}
@@ -779,11 +583,11 @@ const LifecyclePage: React.FC = () => {
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-sm font-bold text-slate-500">Loan tapes</span>
-                <span className="text-sm font-black text-slate-900">{selectedRow.loanTapes.length}</span>
+                <span className="text-sm font-black text-slate-900">{selectedTransactionId !== ALL_FACILITIES ? 'Solo en vista general' : selectedRow.loanTapeError ? 'N/D' : selectedRow.loanTapes.length}</span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-sm font-bold text-slate-500">Estados financieros</span>
-                <span className="text-sm font-black text-slate-900">{selectedRow.statements.length}</span>
+                <span className="text-sm font-black text-slate-900">{covenantMatrix?.statementCount ?? selectedRow.statements.length}</span>
               </div>
             </div>
           </div>

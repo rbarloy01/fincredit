@@ -15,12 +15,21 @@ function loadDotEnv(path = '.env') {
 
 loadDotEnv();
 
-const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-const serviceKey = process.env.SUPABASE_SERVICE_KEY;
-const anonKey = process.env.VITE_SUPABASE_ANON_KEY;
+// Este ensayo crea y elimina fixtures: requiere un proyecto QA explícito y separado.
+const supabaseUrl = process.env.RLS_QA_SUPABASE_URL;
+const serviceKey = process.env.RLS_QA_SERVICE_KEY;
+const anonKey = process.env.RLS_QA_ANON_KEY;
+const configuredUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
 
-if (!supabaseUrl || !serviceKey || !anonKey) {
-  console.error('Missing SUPABASE_URL/VITE_SUPABASE_URL, SUPABASE_SERVICE_KEY, or VITE_SUPABASE_ANON_KEY.');
+try {
+  if (!supabaseUrl || !serviceKey || !anonKey) throw new Error('Configura RLS_QA_SUPABASE_URL, RLS_QA_SERVICE_KEY y RLS_QA_ANON_KEY para un proyecto de pruebas separado.');
+  const target = new URL(supabaseUrl);
+  if (target.protocol !== 'https:' && !(target.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(target.hostname))) throw new Error('El destino QA debe usar HTTPS o un servidor local.');
+  if (target.username || target.password || target.search || target.hash || target.pathname !== '/') throw new Error('El destino QA debe ser la URL base del proyecto.');
+  if (configuredUrl && target.hostname === new URL(configuredUrl).hostname) throw new Error('El destino QA coincide con la base de datos configurada para la app. Se cancela antes de crear fixtures.');
+  if (process.env.RLS_QA_CONFIRM_HOST !== target.host) throw new Error('Confirma el host QA exacto mediante RLS_QA_CONFIRM_HOST.');
+} catch (error) {
+  console.error(error.message);
   process.exit(1);
 }
 

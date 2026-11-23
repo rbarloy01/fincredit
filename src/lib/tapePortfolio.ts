@@ -8,8 +8,9 @@
 import { db, type LoanTape_DB } from '../db/index';
 import { activeRows, type MappingNote, type StandardLoan } from './loanTapeAnalytics';
 import { rateIsSpreadColumn, rateProfile } from './loanTapeRates';
-import { classifyDpd } from './portfolioRules';
-import { TAPE_PORTFOLIO_KEY, setTapePortfolioCache, tapePortfolioCached, type TapePortfolio, type TapePortfolioPoint } from './tapePortfolioCache';
+import { DPD_BUCKET_DEFS, classifyDpd } from './portfolioRules';
+import { productMixOf } from './benchmarkMath';
+import { TAPE_PORTFOLIO_KEY, setTapePortfolioCache, tapeBucketKey, tapePortfolioCached, type TapePortfolio, type TapePortfolioPoint } from './tapePortfolioCache';
 
 export { TAPE_PORTFOLIO_KEY, tapeMetric, tapePointForPeriod, type TapePortfolio, type TapePortfolioPoint } from './tapePortfolioCache';
 
@@ -32,8 +33,30 @@ export function tapePortfolioPoints(rows: StandardLoan[], fileName: string, mapp
       cutoff, fileName, loans: list.length,
       balance: list.reduce((a, r) => a + bal(r), 0),
       vigente: sum('vigente'), atrasada, vencida, sinDato: sum('sin_dato'), pastDue30: atrasada + vencida,
+      productMix: productMixOf(list),
+      ...tapeDetail(list, cutoff),
     };
   });
+}
+
+// Cobertura mínima de un campo (por saldo) para reportarlo; con menos, el dato queda sin dato en vez de parcial.
+const FIELD_MIN_COVERAGE = 0.8;
+function tapeDetail(list: StandardLoan[], cutoff: string): Pick<TapePortfolioPoint, 'dpdBuckets' | 'top1' | 'top10' | 'originated'> {
+  const total = list.reduce((a, r) => a + bal(r), 0);
+  const covered = (pred: (r: StandardLoan) => boolean) => total > 0 && list.filter(pred).reduce((a, r) => a + bal(r), 0) / total >= FIELD_MIN_COVERAGE;
+  const hasDpd = (r: StandardLoan) => typeof r.days_overdue === 'number' && Number.isFinite(r.days_overdue);
+  const dpdBuckets = covered(hasDpd) ? Object.fromEntries(DPD_BUCKET_DEFS.map(d => [tapeBucketKey(d.min)!, list.filter(r => hasDpd(r) && r.days_overdue! >= d.min && r.days_overdue! <= d.max).reduce((a, r) => a + bal(r), 0)])) : null;
+  const name = (r: StandardLoan) => String(r.client || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  let top1: number | null = null, top10: number | null = null;
+  if (covered(r => !!name(r))) {
+    const byClient = new Map<string, number>();
+    list.filter(r => name(r)).forEach(r => byClient.set(name(r), (byClient.get(name(r)) || 0) + bal(r)));
+    const sorted = [...byClient.values()].sort((a, b) => b - a);
+    top1 = sorted[0] ?? 0; top10 = sorted.slice(0, 10).reduce((a, v) => a + v, 0);
+  }
+  const month = cutoff.slice(0, 7);
+  const originated = covered(r => !!r.start_date) ? list.filter(r => String(r.start_date || '').slice(0, 7) === month).reduce((a, r) => a + (typeof r.amount === 'number' && Number.isFinite(r.amount) ? r.amount : 0), 0) : null;
+  return { dpdBuckets, top1, top10, originated };
 }
 
 export function tapePortfolioFromTapes(tapes: LoanTape_DB[]): TapePortfolio {

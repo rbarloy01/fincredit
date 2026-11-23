@@ -3,8 +3,8 @@
 
 import type { SheetDef } from './export';
 import type { StandardLoan } from './loanTapeAnalytics';
-import { activeRows, parseDate, sum, weightedAverage } from './loanTapeAnalytics';
-import type { CockpitData } from './loanTapeCockpit';
+import { activeRows, canAssessLoanTapeRisk, parseDate, sum, termMonths, weightedAverage } from './loanTapeAnalytics';
+import { cockpitDpdUsable, type CockpitData } from './loanTapeCockpit';
 import { AXC, type ChartKind, type ChartGrouping, type ChartSpec } from './xlsxCharts';
 import { purposeCategory } from './loanPurpose';
 import { buildEconomicGroups, type EconomicGroup, type GroupOverrides } from './economicGroups';
@@ -22,7 +22,7 @@ interface GroupRow {
   name: string; count: number; balance: number; pct: number;
   waRate: number | null; avgRate: number | null; avgTermMonths: number | null; avgDpd: number | null;
   avgAmount: number | null; minAmount: number | null; maxAmount: number | null;
-  vigPct: number; atrPct: number; venPct: number;
+  vigPct: number | null; atrPct: number | null; venPct: number | null;
 }
 interface PeriodRow { period: string; amount: number; count: number; growth: number | null }
 
@@ -30,6 +30,8 @@ export interface PortfolioAnalysis {
   focusPeriod: string;
   focusLabel: string;
   isSummary: boolean;
+  dpdUsable: boolean;
+  previousDpdUsable: boolean;
   rows: StandardLoan[];
   prevRows: StandardLoan[];
   prevLabel: string | null;
@@ -40,7 +42,7 @@ export interface PortfolioAnalysis {
     avgTicket: number; maxLoan: number; maxLoanPct: number; waAgeMonths: number | null;
     zeroRateCount: number; zeroRatePct: number;
   };
-  prevKpi: { saldo: number; creditos: number; clientes: number; waRate: number | null; vencidaPct: number; atrasadaPct: number } | null;
+  prevKpi: { saldo: number; creditos: number; clientes: number; waRate: number | null; vencidaPct: number | null; atrasadaPct: number | null } | null;
   quality: QualityClass[];
   dpd: Array<{ bucket: string; count: number; balance: number; pct: number }>;
   clients: Array<{ rank: number; name: string; count: number; balance: number; pct: number; cumPct: number; venPct: number }>;
@@ -142,7 +144,7 @@ function makeBucket(label: string, lo: number, hi: number, members: StandardLoan
     label, lo, hi, count: members.length, balance, pct: totalBal ? balance / totalBal : 0,
     avgRate: avg(members.map(m => num(m.interest_rate))),
     waRate: wavg(members, m => num(m.interest_rate)),
-    avgTerm: avg(members.map(m => monthsBetween(m.start_date, m.end_date))),
+    avgTerm: avg(members.map(m => termMonths(m))),
     avgDpd: avg(members.map(m => num(m.days_overdue))),
   };
 }
@@ -162,9 +164,9 @@ function groupRows(rows: StandardLoan[], key: (r: StandardLoan) => string, limit
     return {
       name, count: items.length, balance, pct: total ? balance / total : 0,
       waRate: wavg(items, i => num(i.interest_rate)), avgRate: avg(items.map(i => num(i.interest_rate))),
-      avgTermMonths: avg(items.map(i => monthsBetween(i.start_date, i.end_date))), avgDpd: avg(items.map(i => num(i.days_overdue))),
+      avgTermMonths: avg(items.map(i => termMonths(i))), avgDpd: canAssessLoanTapeRisk(items) ? avg(items.map(i => num(i.days_overdue))) : null,
       avgAmount: avg(amounts), minAmount: amounts.length ? Math.min(...amounts) : null, maxAmount: amounts.length ? Math.max(...amounts) : null,
-      vigPct: balance ? q('vigente') / balance : 0, atrPct: balance ? q('atrasada') / balance : 0, venPct: balance ? q('vencida') / balance : 0,
+      vigPct: canAssessLoanTapeRisk(items) ? q('vigente') / balance : null, atrPct: canAssessLoanTapeRisk(items) ? q('atrasada') / balance : null, venPct: canAssessLoanTapeRisk(items) ? q('vencida') / balance : null,
     };
   }).sort((a, b) => b.balance - a.balance).slice(0, limit);
 }
@@ -231,7 +233,7 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
   let cum = 0;
   const clients = clientAll.slice(0, 20).map((c, i) => {
     const pct = total ? c.balance / total : 0; cum += pct;
-    return { rank: i + 1, name: c.name, count: c.items.length, balance: c.balance, pct, cumPct: cum, venPct: c.balance ? sum(c.items.filter(r => classOf(num(r.days_overdue)) === 'vencida')) / c.balance : 0 };
+    return { rank: i + 1, name: c.name, count: c.items.length, balance: c.balance, pct, cumPct: cum, venPct: canAssessLoanTapeRisk(c.items) ? sum(c.items.filter(r => classOf(num(r.days_overdue)) === 'vencida')) / c.balance : null };
   });
   const topN = [1, 3, 5, 10, 15, 20].filter(n => n <= clientAll.length).map(n => {
     const slice = clientAll.slice(0, n);
@@ -251,8 +253,8 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
   const sizeAmount = equalWidth(rows, r => num(r.amount), 5, (a, b) => `${money(a)} – ${money(b)}`);
   const sizeCount = quantileBuckets(rows, r => num(r.outstanding_balance), 5, (a, b) => `${money(a)} – ${money(b)}`);
   const rateBuckets = rates.length ? equalWidth(rows, r => num(r.interest_rate), 5, (a, b) => `${(a * 100).toFixed(2)}% – ${(b * 100).toFixed(2)}%`) : [];
-  const termRows = rows.filter(r => monthsBetween(r.start_date, r.end_date) !== null);
-  const termBuckets = termRows.length ? equalWidth(rows, r => monthsBetween(r.start_date, r.end_date), 5, (a, b) => `${a.toFixed(0)} – ${b.toFixed(0)} meses`) : [];
+  const termRows = rows.filter(r => termMonths(r) !== null);
+  const termBuckets = termRows.length ? equalWidth(rows, r => termMonths(r), 5, (a, b) => `${a.toFixed(0)} – ${b.toFixed(0)} meses`) : [];
 
   const futureEnd = rows.filter(r => r.end_date && r.end_date >= asOf);
   const maturityMap = new Map<string, { count: number; balance: number }>();
@@ -285,25 +287,27 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
 
   const ageMonths = wavg(rows, r => monthsBetween(r.start_date, asOf));
   const prevPoint = prevPeriod ? data.series.find(s => s.period === prevPeriod) : null;
+  const dpdUsable = cockpitDpdUsable(point);
+  const previousDpdUsable = cockpitDpdUsable(prevPoint);
 
   return {
-    focusPeriod: point.period, focusLabel: point.label, isSummary, rows, prevRows, prevLabel: prevPoint?.label || null,
+    focusPeriod: point.period, focusLabel: point.label, isSummary, dpdUsable, previousDpdUsable, rows, prevRows, prevLabel: prevPoint?.label || null,
     kpi: {
       saldo: total, creditos: isSummary ? 0 : rows.length, registros: isSummary ? 0 : data.allRows.filter(r => r.file_date === point.period).length, clientes: isSummary ? 0 : clientMap.size, montoOriginal,
       amortizadoPct: montoOriginal > 0 ? Math.max(0, 1 - total / montoOriginal) : null,
       waRate: weightedAverage(rows, 'interest_rate'), simpleRate: avg(rates),
       minRate: rates.length ? Math.min(...rates) : null, maxRate: rates.length ? Math.max(...rates) : null,
       p25Rate: quantile(positiveRates, 0.25), medianRate: quantile(positiveRates, 0.5), p75Rate: quantile(positiveRates, 0.75),
-      waTermMonths: wavg(rows, r => monthsBetween(r.start_date, r.end_date)),
+      waTermMonths: wavg(rows, r => termMonths(r)),
       waRemainingMonths: wavg(futureEnd, r => monthsBetween(asOf, r.end_date)),
-      waDpd: weightedAverage(rows, 'days_overdue'),
+      waDpd: dpdUsable ? weightedAverage(rows, 'days_overdue') : null,
       avgTicket: rows.length ? total / rows.length : 0, maxLoan, maxLoanPct: total ? maxLoan / total : 0, waAgeMonths: ageMonths,
       zeroRateCount: zeroRate.length, zeroRatePct: rows.length ? zeroRate.length / rows.length : 0,
     },
     prevKpi: prevRows.length ? {
       saldo: sum(prevRows), creditos: prevRows.length, clientes: new Set(prevRows.map(r => r.client || '')).size,
       waRate: weightedAverage(prevRows, 'interest_rate'),
-      vencidaPct: prevQuality.find(q => q.key === 'vencida')!.pct, atrasadaPct: prevQuality.find(q => q.key === 'atrasada')!.pct,
+      vencidaPct: previousDpdUsable ? prevQuality.find(q => q.key === 'vencida')!.pct : null, atrasadaPct: previousDpdUsable ? prevQuality.find(q => q.key === 'atrasada')!.pct : null,
     } : null,
     quality, dpd, clients, topN, hhi, effectiveClients: hhi > 0 ? 1 / hhi : null,
     industries, states, products, purposes, currencies, sizeOutstanding, sizeAmount, sizeCount, rateBuckets, termBuckets, maturity,
@@ -312,7 +316,7 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
     maturing90: { count: m90.length, balance: sum(m90) },
     maturing12: { balance: sum(m12), pct: total ? sum(m12) / total : 0 },
     groups: isSummary ? [] : buildEconomicGroups(rows, groupOverrides),
-    migration: prevRows.length && !isSummary ? buildMigrationMatrix(prevRows, rows, prevPoint?.label || 'previo', point.label) : null,
+    migration: dpdUsable && previousDpdUsable ? buildMigrationMatrix(prevRows, rows, prevPoint?.label || 'previo', point.label) : null,
   };
 }
 
@@ -334,10 +338,12 @@ export function buildLoanTapeInsights(a: PortfolioAnalysis, data: CockpitData, a
 
   // Calidad
   const zeroDpd = a.dpd[0];
-  if (zeroDpd) add('Calidad de cartera', 'info', `Cómo leer “vigente”: ${pctS(vig.pct)} del saldo está vigente (0-${QUALITY_RULES.vigenteMaxDpd} DPD) = ${pctS(zeroDpd.pct)} al corriente (0 días) + ${pctS(Math.max(0, vig.pct - zeroDpd.pct))} con atraso de 1-${QUALITY_RULES.vigenteMaxDpd} días. Es la misma cifra, vista en dos cortes.`);
-  add('Calidad de cartera', ven.pct > RISK_THRESHOLDS.vencidaAlert ? 'alert' : ven.pct >= RISK_THRESHOLDS.vencidaWarn ? 'warn' : 'good', `Cartera vencida (>${QUALITY_RULES.atrasadaMaxDpd} DPD): ${pctS(ven.pct)} del saldo (${moneyM(ven.balance)} en ${ven.count} crédito${ven.count === 1 ? '' : 's'}).`);
-  add('Calidad de cartera', atr.pct > RISK_THRESHOLDS.atrasadaWarn ? 'warn' : 'info', `Cartera atrasada (${QUALITY_RULES.vigenteMaxDpd + 1}-${QUALITY_RULES.atrasadaMaxDpd} DPD): ${pctS(atr.pct)} (${moneyM(atr.balance)}, ${atr.count} créditos). Vigente (0-${QUALITY_RULES.vigenteMaxDpd} DPD): ${pctS(vig.pct)}.`);
-  if (a.prevKpi) {
+  if (a.dpdUsable && zeroDpd) add('Calidad de cartera', 'info', `Cómo leer “vigente”: ${pctS(vig.pct)} del saldo está vigente (0-${QUALITY_RULES.vigenteMaxDpd} DPD) = ${pctS(zeroDpd.pct)} al corriente (0 días) + ${pctS(Math.max(0, vig.pct - zeroDpd.pct))} con atraso de 1-${QUALITY_RULES.vigenteMaxDpd} días. Es la misma cifra, vista en dos cortes.`);
+  if (a.dpdUsable) add('Calidad de cartera', ven.pct > RISK_THRESHOLDS.vencidaAlert ? 'alert' : ven.pct >= RISK_THRESHOLDS.vencidaWarn ? 'warn' : 'good', `Cartera vencida (>${QUALITY_RULES.atrasadaMaxDpd} DPD): ${pctS(ven.pct)} del saldo (${moneyM(ven.balance)} en ${ven.count} crédito${ven.count === 1 ? '' : 's'}).`);
+  if (a.dpdUsable) add('Calidad de cartera', atr.pct > RISK_THRESHOLDS.atrasadaWarn ? 'warn' : 'info', `Cartera atrasada (${QUALITY_RULES.vigenteMaxDpd + 1}-${QUALITY_RULES.atrasadaMaxDpd} DPD): ${pctS(atr.pct)} (${moneyM(atr.balance)}, ${atr.count} créditos). Vigente (0-${QUALITY_RULES.vigenteMaxDpd} DPD): ${pctS(vig.pct)}.`);
+  if (!a.dpdUsable) add('Calidad de cartera', 'warn', 'Mora N/D: falta detalle o cobertura suficiente de DPD.');
+  if (a.prevKpi && (!a.dpdUsable || !a.previousDpdUsable)) add('Calidad de cartera', 'info', 'Comparación de mora N/D: uno de los cortes no tiene cobertura suficiente de DPD.');
+  if (a.dpdUsable && a.previousDpdUsable && a.prevKpi) {
     add('Calidad de cartera', ven.pct > a.prevKpi.vencidaPct + 0.005 ? 'warn' : ven.pct < a.prevKpi.vencidaPct - 0.005 ? 'good' : 'info', `Vs. ${a.prevLabel}: vencida ${ppS(ven.pct, a.prevKpi.vencidaPct)} (de ${pctS(a.prevKpi.vencidaPct)} a ${pctS(ven.pct)}); atrasada ${ppS(atr.pct, a.prevKpi.atrasadaPct)}.`);
   }
   if (k.waDpd !== null) add('Calidad de cartera', k.waDpd > RISK_THRESHOLDS.waDpdAlert ? 'alert' : k.waDpd > RISK_THRESHOLDS.waDpdWarn ? 'warn' : 'info', `DPD ponderado por saldo: ${k.waDpd.toFixed(2)} días.`);
@@ -349,7 +355,7 @@ export function buildLoanTapeInsights(a: PortfolioAnalysis, data: CockpitData, a
 
   // Movimiento
   const mig = data.migration.find(m => m.period === a.focusPeriod);
-  if (mig) {
+  if (mig && a.dpdUsable && a.previousDpdUsable) {
     add('Movimiento vs. corte previo', mig.deteriorated > mig.cured ? 'warn' : 'info', `${mig.deteriorated} crédito(s) entraron en mora y ${mig.cured} se curaron (${mig.worsened} empeoraron más de 5 días).`);
     add('Movimiento vs. corte previo', 'info', `Altas: ${mig.new_n} créditos por ${moneyM(mig.new_bal)}. Bajas: ${mig.gone_n} créditos por ${moneyM(mig.gone_bal)}. Saldo neto: ${moneyM(k.saldo - (a.prevKpi?.saldo || 0))}.`);
     const priorVigente = a.prevRows.filter(r => classOf(num(r.days_overdue)) === 'vigente').length;
@@ -466,6 +472,14 @@ export class SheetBuilder {
   // formulas: sum = columnas cuyo TOTAL es =SUM; pct = [col, colBase] → col = base/total (o /baseRef si se da);
   // cum = [col, colBase] → % acumulado. Cada fórmula lleva su valor calculado como respaldo para visores sin Excel.
   table(title: string, headers: string[], raw: any[][], fmts: ColFmt[], total?: any[], formulas?: { sum?: number[]; pct?: Array<[number, number]>; cum?: Array<[number, number]>; ratio?: Array<[number, number, number]>; baseRef?: string }): TableRef {
+    // Regla (2026-10-23): toda tabla con renglón TOTAL suma con fórmulas. Si quien la arma no dice cuáles, los montos y
+    // conteos del TOTAL son =SUM de su columna y los % (que totalizan 100%) son fórmula contra el monto de su izquierda.
+    if (total && !formulas && raw.length) {
+      const sumCols = fmts.map((f, i) => (i > 0 && (f === 'money' || f === 'int') && typeof total[i] === 'number' ? i : -1)).filter(i => i > 0);
+      const pct = fmts.map((f, i) => (f === 'pct' && typeof total[i] === 'number' && Math.abs((total[i] as number) - 1) < 1e-6 ? [i, sumCols.filter(m => m < i && fmts[m] === 'money').at(-1)] : null))
+        .filter((x): x is [number, number] => !!x && x[1] !== undefined);
+      formulas = { sum: sumCols, pct };
+    }
     const sub = this.next;
     this.sub(title);
     const header = this.next;
@@ -575,10 +589,10 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
       ['Plazo original ponderado (meses)', k.waTermMonths, 'dec1', null],
       ['Plazo remanente ponderado (meses)', k.waRemainingMonths, 'dec1', null],
       ['DPD ponderado (días)', k.waDpd, 'dec1', null],
-      [`${QUALITY_LABELS.vigente} %`, a.quality[0].pct, 'pct', null],
-      ['   de los cuales al corriente (0 días) %', a.dpd[0]?.pct ?? null, 'pct', null],
-      [`${QUALITY_LABELS.atrasada} %`, a.quality[1].pct, 'pct', a.prevKpi?.atrasadaPct ?? null],
-      [`${QUALITY_LABELS.vencida} %`, a.quality[2].pct, 'pct', a.prevKpi?.vencidaPct ?? null],
+      [`${QUALITY_LABELS.vigente} %`, a.dpdUsable ? a.quality[0].pct : null, 'pct', null],
+      ['   de los cuales al corriente (0 días) %', a.dpdUsable ? a.dpd[0]?.pct ?? null : null, 'pct', null],
+      [`${QUALITY_LABELS.atrasada} %`, a.dpdUsable ? a.quality[1].pct : null, 'pct', a.prevKpi?.atrasadaPct ?? null],
+      [`${QUALITY_LABELS.vencida} %`, a.dpdUsable ? a.quality[2].pct : null, 'pct', a.prevKpi?.vencidaPct ?? null],
       ['Top 1 cliente %', a.topN[0]?.pct ?? null, 'pct', null],
       ['Top 10 clientes %', a.topN.find(t => t.label === 'Top 10')?.pct ?? null, 'pct', null],
       ['HHI (clientes)', a.hhi, 'dec2', null],
@@ -587,7 +601,7 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
       kp.map(([n, v, f, p]) => {
         const fmt = FMT[f || 'int'];
         const delta = v !== null && p !== null ? v - p : null;
-        return [n, v === null ? 'N/D' : F(v, fmt), p === null ? '' : F(p, fmt), delta === null ? '' : F(delta, f === 'pct' || f === 'pct2' ? '+0.0%;-0.0%;0.0%' : fmt)];
+        return [n, v === null ? 'N/D' : F(v, fmt), p === null ? a.prevKpi && /DPD|Atrasada|Vencida/.test(n) ? 'N/D' : '' : F(p, fmt), delta === null ? '' : F(delta, f === 'pct' || f === 'pct2' ? '+0.0%;-0.0%;0.0%' : fmt)];
       }), []);
     s.blank();
     // quality + dpd tables feed the two charts next to the KPIs
@@ -702,7 +716,7 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
     s.blank();
     const ib = imorBreakdown(a.rows);
     s.table('IMOR DEL CORTE', ['Segmento', 'Créditos', 'Saldo', 'Saldo >90 días', `Saldo >${QUALITY_RULES.vigenteMaxDpd} días`, 'IMOR >90', 'IMOR 30+'],
-      ib.map(r => [r.label, r.count, r.balance, r.vencida90, r.atrasada30, r.imor90, r.imor30]), [undefined, 'int', 'money', 'money', 'money', 'pct2', 'pct2'],
+      ib.map(r => [r.label, r.count, r.balance, r.vencida90, r.atrasada30, a.dpdUsable ? r.imor90 : null, a.dpdUsable ? r.imor30 : null]), [undefined, 'int', 'money', 'money', 'money', 'pct2', 'pct2'],
       undefined, { ratio: [[5, 3, 2], [6, 4, 2]] });
     s.blank();
     const periodsSel = data.series.filter(p => selSet.has(p.period) && !p.isSummary);
@@ -710,7 +724,7 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
       const live = activeRows(data.allRows);
       const evo = periodsSel.map(p => {
         const b = imorBreakdown(live.filter(r => r.file_date === p.period));
-        const get = (label: string, k: 'imor90' | 'imor30') => b.find(x => x.label === label)?.[k] ?? null;
+        const get = (label: string, k: 'imor90' | 'imor30') => cockpitDpdUsable(p) ? b.find(x => x.label === label)?.[k] ?? null : null;
         return [p.label, get('Total cartera', 'imor90'), get('Total cartera', 'imor30'),
           get('<16 meses', 'imor90'), get('16-35 meses', 'imor90'), get('36+ meses', 'imor90'),
           get('<16 meses', 'imor30'), get('16-35 meses', 'imor30'), get('36+ meses', 'imor30')];
@@ -812,7 +826,7 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
     const s = new SheetBuilder('Evolución', [14, 18, 11, 11, 13, 12, 12, 12, 10, 10, 10, 10, 18, 11]);
     s.title('EVOLUCIÓN MENSUAL DE LA CARTERA');
     s.blank();
-    const raw = sel.map(p => [p.label, p.saldo, p.creditos, p.clientes, p.wa_rate, p.vigPct, p.atrPct, p.venPct, p.hhi, p.top1, p.top3, p.top10, p.over180, p.runoff] as Array<string | number | null>);
+    const raw = sel.map(p => [p.label, p.saldo, p.creditos, p.clientes, p.wa_rate, cockpitDpdUsable(p) ? p.vigPct : null, cockpitDpdUsable(p) ? p.atrPct : null, cockpitDpdUsable(p) ? p.venPct : null, p.hhi, p.top1, p.top3, p.top10, cockpitDpdUsable(p) ? p.over180 : null, p.runoff] as Array<string | number | null>);
     const t = s.table('SERIE MENSUAL', ['Periodo', 'Saldo', 'Créditos', 'Clientes', 'Tasa pond.', 'Vigente %', 'Atrasada %', 'Vencida %', 'HHI', 'Top-1 %', 'Top-3 %', 'Top-10 %', 'Saldo >180 DPD', 'Variación saldo'], raw,
       [undefined, 'money', 'int', 'int', 'pct2', 'pct', 'pct', 'pct', 'dec2', 'pct', 'pct', 'pct', 'money', 'pct']);
     s.chart(t, { title: 'Saldo y % vencida', kind: 'column', series: [{ col: 1, color: AXC.deep, fmt: '$#,##0' }, { col: 7, as: 'line', secondary: true, color: AXC.red, fmt: '0.0%' }], yFmt: '$#,##0', y2Fmt: '0%' });

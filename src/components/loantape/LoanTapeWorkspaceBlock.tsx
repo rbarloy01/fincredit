@@ -22,6 +22,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { formatLoanTapeBlockValue } from '../../lib/loanTapeWorkspace';
 import type {
   LoanTapeBlockColumn,
   LoanTapeBlockType,
@@ -50,12 +51,7 @@ const fmtMoneyAxis = (value: number) => new Intl.NumberFormat('es-MX', {
 const fmtNumber = (value: number) => new Intl.NumberFormat('es-MX', { maximumFractionDigits: 2 }).format(value || 0);
 const tooltipStyle = { borderRadius: 12, borderColor: '#e2e8f0', boxShadow: '0 12px 30px rgba(15, 23, 42, 0.10)' };
 
-function formatBlockValue(value: any, format?: string) {
-  if (format === 'money') return fmtMoney(Number(value) || 0);
-  if (format === 'pct') return `${((Number(value) || 0) * 100).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
-  if (format === 'number') return fmtNumber(Number(value) || 0);
-  return String(value ?? '—');
-}
+const formatBlockValue = formatLoanTapeBlockValue;
 
 function formatAxisValue(value: any, format?: string) {
   const numeric = Number(value) || 0;

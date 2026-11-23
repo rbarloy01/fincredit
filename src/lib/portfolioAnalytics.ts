@@ -2,6 +2,9 @@
 // Pure functions: all "now" is injected so this stays testable and deterministic.
 import { Client, Covenant_DB, CrmActivity, FinancialStatement_DB, Transaction } from '../db/index';
 import { evaluateCovenantAuto, RatioStatus } from './financialMetrics';
+import { evaluateExternalCovenant, externalOf } from './externalCovenants';
+
+const isoDate = (d: Date) => d.toISOString().slice(0, 10);
 import { CreditRiskPrediction, predictCreditRisk } from './creditRiskModel';
 import { isClientMonitored } from './clientStatus';
 
@@ -143,7 +146,7 @@ export function computeClientSignal(
   maturityWindowDays: number,
   grace: { monthly: number; quarterly: number },
 ): ClientSignal {
-  const financialCovenants = covenants.filter(c => c.type === 'financial');
+  const financialCovenants = covenants.filter(c => c.type === 'financial' && !c.monitoringPaused);
   // Dormant / closed clients are not monitored: no breaches, overdue reporting, risk, docs, maturities or severity.
   if (!isClientMonitored(client)) {
     const exposureOnly = transactions.reduce((sum, tx) => sum + (tx.originalAmount || 0), 0) || client.totalCreditValue || 0;
@@ -183,6 +186,15 @@ export function computeClientSignal(
     if (evalResult.status === 'incumple') breaches.push({ name: cov.name, value: evalResult.value, status: 'incumple' });
     else if (evalResult.status === 'alerta') warnings.push({ name: cov.name, value: evalResult.value, status: 'alerta' });
   }
+  // Covenants externos (calificadora, Buró, SAT): incumple → breach; alerta o lectura vencida → advertencia.
+  for (const cov of covenants) {
+    if (cov.type !== 'externo' || cov.monitoringPaused) continue;
+    const data = externalOf(cov);
+    if (!data) continue;
+    const ev = evaluateExternalCovenant(data.rule, data.readings, isoDate(now));
+    if (ev.status === 'incumple') breaches.push({ name: cov.name, value: null, status: 'incumple' });
+    else if (ev.status === 'alerta' || (ev.status === 'sin_dato' && ev.latest)) warnings.push({ name: cov.name, value: null, status: ev.status === 'alerta' ? 'alerta' : 'sin_dato' });
+  }
   const worst = breaches[0] || warnings[0] || null;
 
   let risk: CreditRiskPrediction | null = null;
@@ -198,6 +210,7 @@ export function computeClientSignal(
 
   const upcomingMaturities: UpcomingMaturity[] = [];
   for (const tx of transactions) {
+    if (tx.monitoringPaused) continue;
     const maturity = parseDate(tx.maturityAt);
     if (!maturity) continue;
     const days = daysBetween(maturity, now);

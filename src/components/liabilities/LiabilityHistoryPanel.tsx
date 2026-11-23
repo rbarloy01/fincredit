@@ -36,6 +36,7 @@ export default function LiabilityHistoryPanel({ clientId, clientName, liabilitie
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [sync, setSync] = useState(true);
   const [msg, setMsg] = useState('');
+  const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
     void loadLiabilityHistory(clientId).then(setStore);
@@ -81,8 +82,13 @@ export default function LiabilityHistoryPanel({ clientId, clientName, liabilitie
     await exportToExcel(buildLiabilityHistorySheets(clientName, a), `Historial_fondeo_${clientName}`, target);
   };
 
+  const MES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+  const short = (c: string) => `${MES[Number(c.slice(5, 7)) - 1]}-${c.slice(2, 4)}`;
+  // Con muchos cortes la tabla se vuelve ilegible: por defecto los últimos 6, con opción de ver todos.
+  const VISIBLE = 6;
+  const firstIdx = showAll ? 0 : Math.max(0, a.cutoffs.length - VISIBLE);
   const chartData = a.cutoffs.map((c, i) => {
-    const row: Record<string, number | string> = { corte: c };
+    const row: Record<string, number | string> = { corte: short(c) };
     a.lenders.forEach(l => { row[l.lender] = l.balances[i] ?? 0; });
     return row;
   });
@@ -159,38 +165,58 @@ export default function LiabilityHistoryPanel({ clientId, clientName, liabilitie
             <ul className="space-y-1">{a.insights.map((t, i) => <li key={i} className="text-sm text-slate-700">• {t}</li>)}</ul>
           </div>
 
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-            <div>
-              <p className="text-xs font-black text-slate-700 uppercase tracking-widest mb-2">Fondeo por acreedor y corte</p>
-              <ResponsiveContainer width="100%" height={260}>
-                <BarChart data={chartData}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="corte" fontSize={11} />
-                  <YAxis fontSize={10} tickFormatter={(v: number) => moneyM(v)} width={56} />
-                  <Tooltip formatter={(v: number) => money(v)} />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
-                  {a.lenders.map((l, i) => <Bar key={l.lender} dataKey={l.lender} stackId="f" fill={PALETTE[i % PALETTE.length]} />)}
-                </BarChart>
-              </ResponsiveContainer>
+          <div>
+            <p className="text-xs font-black text-slate-700 uppercase tracking-widest mb-2">Fondeo por acreedor y corte</p>
+            <ResponsiveContainer width="100%" height={320}>
+              <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 4 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                <XAxis dataKey="corte" fontSize={11} interval="preserveStartEnd" minTickGap={12} />
+                <YAxis fontSize={10} tickFormatter={(v: number) => moneyM(v)} width={64} />
+                <Tooltip formatter={(v: number) => money(v)} />
+                <Legend wrapperStyle={{ fontSize: 11, paddingTop: 8 }} />
+                {a.lenders.map((l, i) => <Bar key={l.lender} dataKey={l.lender} stackId="f" fill={PALETTE[i % PALETTE.length]} />)}
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-3 mb-2">
+              <p className="text-xs font-black text-slate-700 uppercase tracking-widest">Mes a mes</p>
+              {a.cutoffs.length > VISIBLE && (
+                <button onClick={() => setShowAll(v => !v)} className="text-xs font-black text-indigo-600 hover:text-indigo-800">
+                  {showAll ? `Ver últimos ${VISIBLE} cortes` : `Ver los ${a.cutoffs.length} cortes`}
+                </button>
+              )}
             </div>
-            <div className="overflow-x-auto">
-              <p className="text-xs font-black text-slate-700 uppercase tracking-widest mb-2">Mes a mes</p>
-              <table className="w-full text-xs">
-                <thead><tr className="text-left text-slate-500"><th className="py-1">Acreedor</th>{a.cutoffs.map(c => <th key={c} className="text-right">{c}<button onClick={() => remove(c)} className="ml-1 text-slate-300 hover:text-rose-500 align-middle"><Trash2 className="w-3 h-3 inline" /></button></th>)}<th className="text-right">Δ</th><th className="text-right">%</th></tr></thead>
+            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <table className="text-xs whitespace-nowrap min-w-full">
+                <thead className="bg-slate-50">
+                  <tr className="text-slate-500">
+                    <th className="sticky left-0 bg-slate-50 text-left font-black uppercase tracking-wider text-[10px] px-3 py-2 min-w-[180px]">Acreedor</th>
+                    {a.cutoffs.slice(firstIdx).map(c => (
+                      <th key={c} className="text-right font-black px-3 py-2 min-w-[96px]" title={c}>
+                        {short(c)}
+                        <button onClick={() => remove(c)} title={`Eliminar corte ${c}`} className="ml-1 text-slate-300 hover:text-rose-500 align-middle"><Trash2 className="w-3 h-3 inline" /></button>
+                      </th>
+                    ))}
+                    <th className="sticky right-[64px] bg-slate-50 text-right font-black px-3 py-2 min-w-[96px] border-l border-slate-200">Δ último</th>
+                    <th className="sticky right-0 bg-slate-50 text-right font-black px-3 py-2 min-w-[64px]">% hoy</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {a.lenders.map(l => (
-                    <tr key={l.lender} className="border-t border-slate-100">
-                      <td className="py-1 font-semibold text-slate-700">{l.lender}{l.term ? <span className="text-[10px] text-slate-400 ml-1">{l.term === 'corto' ? 'CP' : 'LP'}</span> : null}</td>
-                      {l.balances.map((b, i) => <td key={i} className="text-right font-mono">{b === null ? '—' : moneyM(b)}</td>)}
-                      <td className={`text-right font-mono ${l.delta && l.delta < 0 ? 'text-emerald-700' : l.delta ? 'text-amber-700' : ''}`}>{signed(l.delta, moneyM)}</td>
-                      <td className="text-right font-mono">{pct(l.share)}</td>
+                    <tr key={l.lender} className="border-t border-slate-100 hover:bg-slate-50/60">
+                      <td className="sticky left-0 bg-white py-1.5 px-3 font-semibold text-slate-700">{l.lender}{l.term ? <span className="text-[10px] text-slate-400 ml-1">{l.term === 'corto' ? 'CP' : 'LP'}</span> : null}</td>
+                      {l.balances.slice(firstIdx).map((b, i) => <td key={i} className="text-right font-mono px-3">{b === null ? '—' : moneyM(b)}</td>)}
+                      <td className={`sticky right-[64px] bg-white text-right font-mono px-3 border-l border-slate-200 ${l.delta && l.delta < 0 ? 'text-emerald-700' : l.delta ? 'text-amber-700' : ''}`}>{signed(l.delta, moneyM)}</td>
+                      <td className="sticky right-0 bg-white text-right font-mono px-3">{pct(l.share)}</td>
                     </tr>
                   ))}
-                  <tr className="border-t-2 border-slate-300 font-black">
-                    <td className="py-1">Total</td>
-                    {a.totals.map((t, i) => <td key={i} className="text-right font-mono">{moneyM(t)}</td>)}
-                    <td className="text-right font-mono">{signed(lt?.delta ?? null, moneyM)}</td>
-                    <td className="text-right font-mono">100%</td>
+                  <tr className="border-t-2 border-slate-300 font-black bg-slate-50">
+                    <td className="sticky left-0 bg-slate-50 py-1.5 px-3">Total</td>
+                    {a.totals.slice(firstIdx).map((t, i) => <td key={i} className="text-right font-mono px-3">{moneyM(t)}</td>)}
+                    <td className="sticky right-[64px] bg-slate-50 text-right font-mono px-3 border-l border-slate-200">{signed(lt?.delta ?? null, moneyM)}</td>
+                    <td className="sticky right-0 bg-slate-50 text-right font-mono px-3">100%</td>
                   </tr>
                 </tbody>
               </table>

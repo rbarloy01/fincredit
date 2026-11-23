@@ -1,27 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { Plus, Save, Trash2, Percent, ShieldCheck } from 'lucide-react';
 import { db } from '../../db/index';
 import {
   type FacilityTerms, emptyFacilityTerms, effectiveRate, effectiveDefaultRate, RATE_REFERENCES,
 } from '../../lib/facilityTerms';
-import { KNOWN_INDICATORS, knownIndicatorFormula, knownIndicatorDirection, type LimitUnit } from '../../lib/covenantBuilder';
+import { KNOWN_INDICATORS, knownIndicatorFormula, knownIndicatorDirection, thresholdToStore } from '../../lib/covenantBuilder';
 import type { Covenant_DB } from '../../db/index';
+import { facilityAforoDraft } from '../../lib/aforoFacilities';
 
-// Interpreta el límite como lo escriba el analista: "30%", "30", "0.30" (=30%), "1.25x", "1,25".
-// Devuelve el valor a guardar (fracción si es %) y el texto de cómo quedó, o un error legible.
-export function parseLimit(input: string, unit: LimitUnit): { store: string | null; display: string; error: string } {
-  const raw = input.trim();
-  if (!raw) return { store: null, display: '', error: '' };
-  const cleaned = raw.replace(/\s/g, '').replace(/x$/i, '').replace(/,(?=\d{1,2}$)/, '.').replace(/,/g, '');
-  const hasPct = cleaned.endsWith('%');
-  const n = Number(cleaned.replace('%', ''));
-  if (!Number.isFinite(n)) return { store: null, display: '', error: 'No entiendo ese límite: escribe un número, p. ej. 30% o 1.25' };
-  if (unit === 'percent') {
-    const fraction = hasPct ? n / 100 : n <= 1.5 ? n : n / 100;   // 0.30 → 30%; 30 → 30%
-    return { store: String(Math.round(fraction * 1e8) / 1e8), display: `${(fraction * 100).toLocaleString('es-MX', { maximumFractionDigits: 2 })}%`, error: '' };
-  }
-  return { store: String(n), display: `${n.toLocaleString('es-MX', { maximumFractionDigits: 4 })}x`, error: '' };
-}
+import { parseCovenantLimit as parseLimit, formatCovenantRequirement, withCovenantUnit, type CovenantFormatConfig } from '../../lib/covenantFormat';
+export { parseCovenantLimit as parseLimit } from '../../lib/covenantFormat';
 
 const OP_TEXT: Record<string, string> = { gte: '≥', gt: '>', lte: '≤', lt: '<' };
 
@@ -34,10 +22,12 @@ interface Props {
   terms: FacilityTerms | undefined;
   onSave: (terms: FacilityTerms) => Promise<void>;
   onCovenantCreated: () => void;
+  onOpenIndicators?: () => void;
+  aforoFocusKey?: number;
 }
 
 // Términos económicos de la facility + alta directa de covenants calculables (alimentan Indicadores Financieros).
-export default function FacilityTermsEditor({ clientId, transactionId, terms, onSave, onCovenantCreated }: Props) {
+export default function FacilityTermsEditor({ clientId, transactionId, terms, onSave, onCovenantCreated, onOpenIndicators, aforoFocusKey }: Props) {
   const [draft, setDraft] = useState<FacilityTerms>(terms || emptyFacilityTerms());
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -51,6 +41,36 @@ export default function FacilityTermsEditor({ clientId, transactionId, terms, on
   const [savingCovs, setSavingCovs] = useState(false);
   const [covMsg, setCovMsg] = useState('');
   const [facilityCovenants, setFacilityCovenants] = useState<Covenant_DB[]>([]);
+  const [formatConfig, setFormatConfig] = useState<Record<string, CovenantFormatConfig>>({});
+  const [aforoLimit, setAforoLimit] = useState('');
+  const [aforoMsg, setAforoMsg] = useState('');
+  const [savingAforo, setSavingAforo] = useState(false);
+  const aforoInput = useRef<HTMLInputElement>(null);
+  const aforoSection = useRef<HTMLDivElement>(null);
+  const existingAforo = facilityCovenants.find(c => /\baforo\b/i.test(c.name));
+  useEffect(() => { setAforoLimit(existingAforo?.threshold || ''); }, [existingAforo?.id, existingAforo?.threshold]);
+  useEffect(() => {
+    if (!aforoFocusKey) return;
+    aforoSection.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    aforoInput.current?.focus({ preventScroll: true });
+  }, [aforoFocusKey]);
+
+  const saveAforoLimit = async () => {
+    setSavingAforo(true); setAforoMsg('');
+    try {
+      const draft = facilityAforoDraft(clientId, transactionId, aforoLimit);
+      const all = await db.getCovenants(clientId);
+      const existing = all.filter(c => c.type === 'financial' && c.clientId === clientId && c.transactionId === transactionId && /\baforo\b/i.test(c.name));
+      if (existing.length > 1) throw new Error('Esta facility tiene varios covenants de aforo. Edita el límite del correspondiente en Indicadores Financieros.');
+      if (existing[0]) await db.updateCovenant(existing[0].id, { threshold: draft.threshold, operator: existing[0].operator === 'none' ? 'gte' : existing[0].operator });
+      else await db.createCovenant(draft);
+      await loadFacilityCovenants();
+      setAforoMsg('✓ Aforo guardado como covenant financiero de esta facility. Ya puedes seleccionarla en Aforo.');
+      onCovenantCreated();
+    } catch (error: any) { setAforoMsg(error?.message || 'No se pudo guardar el aforo.'); }
+    finally { setSavingAforo(false); }
+  };
+  useEffect(() => { void db.getClientSetting<Record<string, CovenantFormatConfig>>(clientId, `finmonitor_covenant_measurement_${clientId}`, {}).then(setFormatConfig); }, [clientId]);
   const loadFacilityCovenants = () => db.getCovenants(clientId).then(all => setFacilityCovenants(all.filter(c => c.type === 'financial' && c.transactionId === transactionId))).catch(() => undefined);
   useEffect(() => { void loadFacilityCovenants(); }, [clientId, transactionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -85,12 +105,12 @@ export default function FacilityTermsEditor({ clientId, transactionId, terms, on
       let created = 0, updated = 0;
       for (const { r, ind, parsed, existing } of ready) {
         if (existing) {
-          await db.updateCovenant(existing.id, { threshold: parsed.store as string, operator: r.operator as any });
+          await db.updateCovenant(existing.id, { threshold: thresholdToStore(r.limit, ind.unit), operator: r.operator as any, description: withCovenantUnit(existing.description, ind.unit) });
           updated += 1;
         } else {
           await db.createCovenant({
             clientId, transactionId, name: ind.label, type: 'financial', formula: knownIndicatorFormula(ind),
-            threshold: parsed.store as string, operator: r.operator as any, description: `${ind.hint} · límite del contrato`, isCustom: true,
+            threshold: thresholdToStore(r.limit, ind.unit), operator: r.operator as any, description: withCovenantUnit(`${ind.hint} · límite del contrato`, ind.unit), isCustom: true,
           });
           created += 1;
         }
@@ -112,18 +132,20 @@ export default function FacilityTermsEditor({ clientId, transactionId, terms, on
     catch (e: any) { setCovMsg(`No se pudo eliminar: ${e?.message || e}`); }
   };
 
-  const limitLabel = (c: Covenant_DB) => {
-    const ind = KNOWN_INDICATORS.find(i => knownIndicatorFormula(i) === c.formula);
-    const n = Number(c.threshold);
-    if (!c.threshold || !Number.isFinite(n)) return c.threshold || 'sin límite';
-    const percent = ind ? ind.unit === 'percent' : Math.abs(n) <= 1.5;
-    return `${OP_TEXT[c.operator] || ''} ${percent ? `${(n * 100).toLocaleString('es-MX', { maximumFractionDigits: 2 })}%` : `${n.toLocaleString('es-MX', { maximumFractionDigits: 4 })}x`}`;
-  };
+  const limitLabel = (c: Covenant_DB) => formatCovenantRequirement(c, formatConfig[c.id]);
   const duplicates = new Set(facilityCovenants.map(c => c.formula).filter((f, i, arr) => f && arr.indexOf(f) !== i));
 
 
   return (
     <div className="space-y-4">
+      <div ref={aforoSection} className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 space-y-3">
+        <h3 className="text-sm font-black text-slate-900">Aforo de esta facility</h3>
+        <p className="text-xs text-slate-600">Registra el límite contractual para habilitar esta transacción en Aforo. Después selecciona su cartera y captura el saldo de la deuda en esa sección.</p>
+        <label className="block"><span className={label}>Límite de aforo (veces o porcentaje)</span><input ref={aforoInput} aria-label="Límite de aforo de esta facility" className={inputClass} value={aforoLimit} onChange={e => { setAforoLimit(e.target.value); setAforoMsg(''); }} placeholder="Ej. 1.3x o 130%" /></label>
+        <p className="text-xs text-slate-500">{existingAforo && existingAforo.operator !== 'none' ? `Condición contractual: ${OP_TEXT[existingAforo.operator] || ''}` : 'Aforo mínimo: ≥'} límite capturado. El cumplimiento requiere un corte de colateral y deuda; registrar el límite no supone cumplimiento.</p>
+        <div className="flex flex-wrap gap-3 items-center"><button type="button" onClick={() => void saveAforoLimit()} disabled={savingAforo || !aforoLimit.trim()} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">{savingAforo ? 'Guardando…' : 'Guardar aforo de esta facility'}</button>{existingAforo && onOpenIndicators && <button type="button" onClick={onOpenIndicators} className="text-xs font-bold text-indigo-700 hover:underline">Ver covenant de aforo</button>}</div>
+        {aforoMsg && <p role="status" className={`text-xs font-semibold ${aforoMsg.startsWith('✓') ? 'text-emerald-700' : 'text-rose-700'}`}>{aforoMsg}</p>}
+      </div>
       <div className="bg-white border border-slate-200 rounded-xl p-4">
         <div className="flex items-center justify-between mb-3">
           <div>
@@ -238,7 +260,10 @@ export default function FacilityTermsEditor({ clientId, transactionId, terms, on
         {covMsg && <p className={`text-xs mt-2 font-semibold ${covMsg.startsWith('✓') ? 'text-emerald-700' : 'text-rose-600'}`}>{covMsg}</p>}
         {facilityCovenants.length > 0 && (
           <div className="mt-3 border-t border-slate-100 pt-2">
-            <p className={label}>Ya guardados</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className={label}>Ya guardados en esta facility</p>
+              {onOpenIndicators && <button type="button" onClick={onOpenIndicators} className="text-xs font-bold text-indigo-600 hover:underline">Ver en Indicadores financieros</button>}
+            </div>
             <ul className="space-y-1">
               {facilityCovenants.map(c => (
                 <li key={c.id} className="flex items-center justify-between gap-2 text-xs">
