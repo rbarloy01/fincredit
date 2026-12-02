@@ -17,7 +17,8 @@ export type InsightLevel = 'good' | 'info' | 'warn' | 'alert';
 export interface Insight { category: string; level: InsightLevel; text: string }
 
 export interface Bucket { label: string; lo: number; hi: number; count: number; balance: number; pct: number; avgRate: number | null; waRate: number | null; avgTerm: number | null; avgDpd: number | null }
-interface QualityClass { key: 'vigente' | 'atrasada' | 'vencida' | 'sin_dato'; label: string; count: number; balance: number; pct: number }
+// overdue = monto exigible no pagado del grupo (columna del tape, topado al saldo de cada crédito); null si el tape no lo trae.
+interface QualityClass { key: 'vigente' | 'atrasada' | 'vencida' | 'sin_dato'; label: string; count: number; balance: number; pct: number; overdue?: number | null }
 interface GroupRow {
   name: string; count: number; balance: number; pct: number;
   waRate: number | null; avgRate: number | null; avgTermMonths: number | null; avgDpd: number | null;
@@ -52,6 +53,7 @@ export interface PortfolioAnalysis {
   industries: GroupRow[];
   states: GroupRow[];
   products: GroupRow[];
+  entities: GroupRow[];   // sociedad del grupo que registra el crédito (SCX / RDF…)
   purposes: GroupRow[];   // destino del crédito agrupado (vacío si el archivo no trae la columna)
   currencies: GroupRow[];
   sizeOutstanding: Bucket[];
@@ -212,7 +214,10 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
     const mk = (key: QualityClass['key'], label: string): QualityClass => {
       const m = list.filter(r => classOf(num(r.days_overdue)) === key);
       const b = sum(m);
-      return { key, label, count: m.length, balance: b, pct: t ? b / t : 0 };
+      const withDue = list.filter(r => typeof r.overdue_amount === 'number' && Number.isFinite(r.overdue_amount));
+      const dueCovered = t > 0 && sum(withDue) / t >= 0.8;
+      const overdue = dueCovered ? m.reduce((acc, r) => acc + Math.min(bal(r), Math.max(0, r.overdue_amount ?? 0)), 0) : null;
+      return { key, label, count: m.length, balance: b, pct: t ? b / t : 0, overdue };
     };
     return (['vigente', 'atrasada', 'vencida', 'sin_dato'] as const).map(k => mk(k, QUALITY_LABELS[k]));
   };
@@ -245,6 +250,7 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
   const states = groupRows(rows, r => r.state || '', 11);
   const industries = groupRows(rows, r => r.industry || '', 10);
   const products = groupRows(rows, r => r.loan_type || '', 20);
+  const entities = rows.some(r => r.entity) ? groupRows(rows, r => r.entity || '', 20) : [];
   const purposes = rows.some(r => r.purpose) ? groupRows(rows, r => purposeCategory(r.purpose), 20) : [];
   const currencies = groupRows(rows, r => r.currency || '', 6);
 
@@ -310,7 +316,7 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
       vencidaPct: previousDpdUsable ? prevQuality.find(q => q.key === 'vencida')!.pct : null, atrasadaPct: previousDpdUsable ? prevQuality.find(q => q.key === 'atrasada')!.pct : null,
     } : null,
     quality, dpd, clients, topN, hhi, effectiveClients: hhi > 0 ? 1 / hhi : null,
-    industries, states, products, purposes, currencies, sizeOutstanding, sizeAmount, sizeCount, rateBuckets, termBuckets, maturity,
+    industries, states, products, entities, purposes, currencies, sizeOutstanding, sizeAmount, sizeCount, rateBuckets, termBuckets, maturity,
     originationMonthly, originationQuarterly, originationYearly, rateByDpd, coverage,
     endedWithBalance: { count: ended.length, balance: sum(ended) },
     maturing90: { count: m90.length, balance: sum(m90) },
@@ -371,6 +377,7 @@ export function buildLoanTapeInsights(a: PortfolioAnalysis, data: CockpitData, a
   const big = a.clients.filter(c => c.pct > 0.05);
   if (a.clients.length) add('Concentración', 'info', `${big.length} cliente(s) superan 5% del saldo${big.length ? `: ${big.slice(0, 4).map(c => `${c.name} (${pctS(c.pct)})`).join(', ')}` : ''}.`);
   add('Concentración', k.maxLoanPct > RISK_THRESHOLDS.largestLoanWarn ? 'warn' : 'info', `Crédito más grande: ${moneyM(k.maxLoan)} (${pctS(k.maxLoanPct)} del saldo). Ticket promedio ${money0(k.avgTicket)}.`);
+  if (a.entities[0] && a.entities.length > 1) add('Concentración', 'info', `Por sociedad: ${a.entities.slice(0, 4).map(e => `${e.name} ${pctS(e.pct)}`).join(' · ')} del saldo.`);
   if (a.products[0]) add('Concentración', 'info', `Producto principal: ${a.products[0].name} con ${pctS(a.products[0].pct)} del saldo${a.products.length > 1 ? ` (${a.products.length} productos)` : ''}.`);
   if (a.industries[0]) add('Concentración', a.industries[0].pct > 0.4 ? 'warn' : 'info', `Giro principal: ${a.industries[0].name} con ${pctS(a.industries[0].pct)} del saldo.`);
   if (a.states[0]) add('Concentración', a.states[0].pct > 0.4 ? 'warn' : 'info', `Estado principal: ${a.states[0].name} con ${pctS(a.states[0].pct)} del saldo.`);
@@ -662,6 +669,7 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
       s.blank();
     };
     grp('POR PRODUCTO', a.products, 'Saldo por producto', AXC.deep);
+    grp('POR SOCIEDAD / ENTIDAD', a.entities, 'Saldo por sociedad', AXC.blue);
     grp('POR DESTINO DEL CRÉDITO (texto del acreditado agrupado por palabras clave; "Sin dato" = no lo capturó)', a.purposes, 'Saldo por destino del crédito', AXC.blue);
     grp('POR GIRO / INDUSTRIA (Top 10)', a.industries, 'Saldo por giro', AXC.cyan);
     grp('POR ESTADO (Top 10)', a.states, 'Saldo por estado', AXC.blue);
@@ -939,12 +947,12 @@ export function buildLoanTapeReportSheets(clientName: string, selectedPeriods: s
   // 11 — LT estandarizada -------------------------------------------------------
   {
     const rows = data.allRows.filter(r => !r.file_date || selSet.has(r.file_date));
-    const heads = ['Fecha corte', 'Crédito', 'Cliente', 'Monto original', 'Saldo', 'Tasa', 'Estatus', 'Inicio', 'Vencimiento', 'Producto', 'DPD', 'Moneda', 'Giro', 'Estado'];
-    const s = new SheetBuilder('LT Estandarizada', [12, 16, 34, 16, 16, 10, 14, 12, 12, 22, 8, 9, 18, 16], AXC.muted);
+    const heads = ['Fecha corte', 'Crédito', 'Cliente', 'Monto original', 'Saldo', 'Tasa', 'Estatus', 'Inicio', 'Vencimiento', 'Producto', 'DPD', 'Moneda', 'Giro', 'Estado', 'Sociedad'];
+    const s = new SheetBuilder('LT Estandarizada', [12, 16, 34, 16, 16, 10, 14, 12, 12, 22, 8, 9, 18, 16, 14], AXC.muted);
     s.title('LOAN TAPE ESTANDARIZADA (cortes seleccionados)');
     s.blank();
-    s.table('DETALLE', heads, rows.map(r => [r.file_date, r.loan_id, r.client, r.amount, r.outstanding_balance, r.interest_rate, r.loan_status, r.start_date, r.end_date, r.loan_type, r.days_overdue, r.currency, r.industry, r.state]),
-      [undefined, undefined, undefined, 'money', 'money', 'pct2', undefined, undefined, undefined, undefined, 'int', undefined, undefined, undefined]);
+    s.table('DETALLE', heads, rows.map(r => [r.file_date, r.loan_id, r.client, r.amount, r.outstanding_balance, r.interest_rate, r.loan_status, r.start_date, r.end_date, r.loan_type, r.days_overdue, r.currency, r.industry, r.state, r.entity ?? null]),
+      [undefined, undefined, undefined, 'money', 'money', 'pct2', undefined, undefined, undefined, undefined, 'int', undefined, undefined, undefined, undefined]);
     sheets.push(s.done({ freezeRows: 4 }));
   }
 

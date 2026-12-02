@@ -10,7 +10,7 @@ import { Session } from '../../services/auth';
 import { Plus, ChevronDown, ChevronRight, MessageCircle, Send, TrendingUp, CheckCircle, AlertTriangle, XCircle, X, Trash2, Download, FileText, Star, BarChart3, ArrowDownRight, ArrowUpRight, RefreshCw, Pin } from 'lucide-react';
 import type { DefinedConcept } from '../../lib/export';
 import { loadExportModule } from '../../lib/exportLoader';
-import { accountOptions, buildCovenantAnalystInsight, evaluateCovenantAuto, evaluateCovenantForStatement, evaluateFormula, formulaLabel, getMetric, isPercentCovenant, isSelectedContractCovenant, rawAccountKey, resolveCovenantThreshold, standardRatioFormula, standardRatios, suggestedCovenants, MONTH_FLOW_PREFIX } from '../../lib/financialMetrics';
+import { accountOptions, buildCovenantAnalystInsight, evaluateCovenantAuto, evaluateCovenantForStatement, evaluateFormula, formulaLabel, getMetric, isPercentCovenant, isSelectedContractCovenant, rawAccountKey, resolveCovenantThreshold, standardRatioFormula, standardRatios, suggestedCovenants, MONTH_FLOW_PREFIX, NM_CAPITAL_NEGATIVO_DETAIL } from '../../lib/financialMetrics';
 import { GlobalCovenantTemplate, loadOrgConsolidationRules, loadOrgGlobalCovenantTemplates } from '../../lib/accountConsolidation';
 import { mergeFinancialCovenants, financialCovenantsForFacility, covenantCreationFacility, financialCovenantLabel, financialCovenantCopies } from '../../lib/financialCovenantScope';
 import { covenantPerformanceReport, historicalCovenantResult } from '../../lib/covenantPerformanceReport';
@@ -1277,10 +1277,10 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                       return (
                         <td key={stmt.id} className="px-4 py-2 text-center">
                           <div className={`inline-flex min-w-20 flex-col items-center rounded-lg border px-2.5 py-1.5 ${
-                            result.value === null || effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? 'bg-slate-50 text-slate-400 border-slate-200' : periodStatusClass(result.status)
-                          }`}>
-                            <span className="font-mono font-black">{fmtCov(result.value, cov)}</span>
-                            <span className="text-[9px] font-black uppercase opacity-80">{cov.monitoringPaused || !monitored ? 'Histórico · ' : ''}{result.status === 'no_aplica' ? 'No aplica' : result.value === null ? 'Sin dato' : effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? 'Seguimiento sin límite' : result.status === 'incumple' && result.breachLevel ? `Incumple · nivel ${result.breachLevel}` : result.status}</span>
+                            result.notMeaningful ? (result.status === 'incumple' ? periodStatusClass('incumple') : 'bg-rose-50 text-rose-700 border-rose-200') : result.value === null || effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? 'bg-slate-50 text-slate-400 border-slate-200' : periodStatusClass(result.status)
+                          }`} title={result.notMeaningful ? NM_CAPITAL_NEGATIVO_DETAIL : undefined}>
+                            <span className="font-mono font-black">{result.notMeaningful ? 'NM' : fmtCov(result.value, cov)}</span>
+                            <span className="text-[9px] font-black uppercase opacity-80">{cov.monitoringPaused || !monitored ? 'Histórico · ' : ''}{result.notMeaningful ? (result.status === 'incumple' ? 'Incumple · capital negativo' : 'Capital negativo') : result.status === 'no_aplica' ? 'No aplica' : result.value === null ? 'Sin dato' : effective.operator === 'none' || resolveCovenantThreshold(effective) === null ? 'Seguimiento sin límite' : result.status === 'incumple' && result.breachLevel ? `Incumple · nivel ${result.breachLevel}` : result.status}</span>
                             {result.rule && <span className="text-[9px]">{result.rule.name} · {requirementLabel(effective, formatConfigFor(cov))}</span>}
                           </div>
                         </td>

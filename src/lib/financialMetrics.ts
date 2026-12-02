@@ -1,5 +1,5 @@
 import type { Covenant_DB, FinancialStatement_DB } from '../db/index';
-import { feedbackValue } from './accountFeedback';
+import { accountFeedbackFor, feedbackValue } from './accountFeedback';
 import { financialCalculationValue } from './financialCalculation';
 import { reportedEquity } from './reportedEquity';
 import { readClientConcepts } from './clientConcepts';
@@ -43,6 +43,8 @@ export interface RatioResult {
   value: number | null;
   formula: string;
   missing: string[];
+  // El dato existe pero el cociente no se puede leer (capital contable ≤ 0): se muestra "NM · capital negativo", no "sin dato".
+  notMeaningful?: 'capital_negativo';
 }
 
 export interface CovenantPeriodPerformance {
@@ -731,6 +733,16 @@ export function standardRatios(stmt: FinancialStatement_DB, siblings: FinancialS
     ? ` · cartera del loan tape (corte ${tape.cutoff}, ${tape.loans.toLocaleString('es-MX')} créditos vivos; vencida = más de 90 días)`
     : tape ? ` · cartera del estado financiero: el loan tape del corte ${tape.cutoff} trae días de atraso solo para ${Math.round(tapeDpdCoverage(tape) * 100)}% del saldo` : '';
   const pastDue30Portfolio = getMetric(stmt, 'pastDue30Portfolio');
+  // Deuda elegida por el analista para este cliente (Conceptos clave → Deuda total): se dice en cada fórmula que la usa.
+  const debtAccounts = accountFeedbackFor(stmt.clientId)?.totalDebt || [];
+  const debtNote = debtAccounts.length ? ` · deuda = cuentas elegidas por el analista: ${debtAccounts.join(' + ')}` : '';
+  // Con capital contable negativo (o cero) los cocientes sobre capital no se pueden leer: una pérdida entre capital
+  // negativo da un ROE positivo. Se reportan sin dato y se dice por qué.
+  const negativeEquity = equity !== null && equity <= 0;
+  const overEquity = (value: number | null) => (negativeEquity ? null : div(value, equity));
+  const equityNote = negativeEquity ? ` · ${NM_CAPITAL_NEGATIVO}: ${NM_CAPITAL_NEGATIVO_DETAIL}` : '';
+  const missEquity = (items: Array<[string, number | null]>) => miss(items);
+  const nm = negativeEquity ? { notMeaningful: 'capital_negativo' as const } : {};
   return [
     { key: 'revenue', label: 'Ingresos', value: revenue, formula: 'Cuenta extraída: ingresos/ventas', missing: miss([['Ingresos', revenue]]) },
     { key: 'ebitda', label: 'EBITDA', value: ebitda, formula: 'EBITDA o utilidad de operación', missing: miss([['EBITDA', ebitda]]) },
@@ -738,25 +750,25 @@ export function standardRatios(stmt: FinancialStatement_DB, siblings: FinancialS
     { key: 'ifnb_operating_profitability', label: 'Rentabilidad Operativa', value: div(adjustedOperatingIncome, coreBusinessIncome), formula: 'Utilidad operativa ajustada / ingresos core del negocio', missing: miss([['Utilidad operativa ajustada', adjustedOperatingIncome], ['Ingresos core', coreBusinessIncome]]) },
     { key: 'ifnb_net_margin', label: 'Margen Neto', value: div(netIncome, coreBusinessIncome), formula: 'Utilidad neta / ingresos core del negocio', missing: miss([['Utilidad neta', netIncome], ['Ingresos core', coreBusinessIncome]]) },
     { key: 'ifnb_operating_efficiency', label: 'Eficiencia Operativa', value: div(adminSellingOperatingExpenses, coreBusinessIncome), formula: 'Gastos de administración, venta y operación / ingresos core del negocio', missing: miss([['Gastos adm., venta y operación', adminSellingOperatingExpenses], ['Ingresos core', coreBusinessIncome]]) },
-    { key: 'debt_ebitda', label: 'Deuda / EBITDA', value: div(totalDebt, scale(ebitda)), formula: `Deuda total / EBITDA${annualNote}`, missing: miss([['Deuda total', totalDebt], ['EBITDA', ebitda]]) },
+    { key: 'debt_ebitda', label: 'Deuda / EBITDA', value: div(totalDebt, scale(ebitda)), formula: `Deuda total / EBITDA${annualNote}${debtNote}`, missing: miss([['Deuda total', totalDebt], ['EBITDA', ebitda]]) },
     { key: 'dscr', label: 'DSCR', value: div(ebitda, interest), formula: 'EBITDA / gasto financiero', missing: miss([['EBITDA', ebitda], ['Gasto financiero', interest]]) },
     { key: 'current_ratio', label: 'Razón Corriente', value: div(currentAssets, currentLiabilities), formula: 'Activo corriente / Pasivo corriente', missing: miss([['Activo corriente', currentAssets], ['Pasivo corriente', currentLiabilities]]) },
-    { key: 'leverage', label: 'Apalancamiento', value: div(fundingDebt, totalAssets), formula: 'Deuda con costo (bancos, fondos e inversionistas) / total activo', missing: miss([['Deuda con costo', fundingDebt], ['Activos totales', totalAssets]]) },
-    { key: 'debt_equity', label: 'Deuda / Capital', value: div(totalDebt, equity), formula: 'Deuda total / capital contable', missing: miss([['Deuda total', totalDebt], ['Capital contable', equity]]) },
+    { key: 'leverage', label: 'Apalancamiento', value: div(fundingDebt, totalAssets), formula: `Deuda con costo (bancos, fondos e inversionistas) / total activo${debtNote}`, missing: miss([['Deuda con costo', fundingDebt], ['Activos totales', totalAssets]]) },
+    { key: 'debt_equity', label: 'Deuda / Capital', value: overEquity(totalDebt), formula: `Deuda total / capital contable${equityNote}${debtNote}`, missing: missEquity([['Deuda total', totalDebt], ['Capital contable', equity]]), ...nm },
     { key: 'capitalization', label: 'ICAP', value: div(equity, totalAssets), formula: 'Capital contable / activos totales', missing: miss([['Capital contable', equity], ['Activos totales', totalAssets]]) },
     { key: 'adjusted_capitalization', label: 'ICAP Ajustado', value: div(equity, netPortfolio), formula: 'Capital contable / cartera neta', missing: miss([['Capital contable', equity], ['Cartera neta', netPortfolio]]) },
     { key: 'roa', label: 'ROA', value: div(scale(netIncome), totalAssets), formula: `Utilidad neta / activos totales${annualNote}`, missing: miss([['Utilidad neta', netIncome], ['Activos totales', totalAssets]]) },
-    { key: 'roe', label: 'ROE', value: div(scale(netIncome), equity), formula: `Utilidad neta / capital contable${annualNote}`, missing: miss([['Utilidad neta', netIncome], ['Capital contable', equity]]) },
+    { key: 'roe', label: 'ROE', value: overEquity(scale(netIncome)), formula: `Utilidad neta / capital contable${annualNote}${equityNote}`, missing: missEquity([['Utilidad neta', netIncome], ['Capital contable', equity]]), ...nm },
     { key: 'past_due_portfolio', label: 'Cartera Vencida', value: div(pastDuePortfolio, managedPortfolio), formula: `Cartera vencida / cartera administrada${tapeNote}`, missing: miss([['Cartera vencida', pastDuePortfolio], ['Cartera administrada', managedPortfolio]]) },
     { key: 'past_due_30_portfolio', label: 'Cartera con Atraso 30+ (IMOR 30)', value: div(pastDue30Portfolio, managedPortfolio), formula: `Cartera atrasada + vencida (31+ días) / cartera administrada${isTapePointUsable(tape) ? tapeNote : ' · requiere loan tape del corte con días de atraso'}`, missing: miss([['Cartera con atraso 30+ (loan tape)', pastDue30Portfolio], ['Cartera administrada', managedPortfolio]]) },
     { key: 'net_past_due_portfolio', label: 'Cartera Vencida Neta', value: div(subtractValues(pastDuePortfolio, loanLossReserves), managedPortfolio), formula: `(Cartera vencida - estimación preventiva) / cartera administrada${tapeNote}`, missing: miss([['Cartera vencida', pastDuePortfolio], ['Estimación preventiva', loanLossReserves], ['Cartera administrada', managedPortfolio]]) },
     { key: 'past_due_coverage', label: 'Índice de Cobertura de Cartera Vencida', value: div(loanLossReserves, pastDuePortfolio), formula: `Estimación preventiva / cartera vencida${tapeNote}`, missing: miss([['Estimación preventiva', loanLossReserves], ['Cartera vencida', pastDuePortfolio]]) },
     { key: 'debt_coverage_productive_assets', label: 'Cobertura de Deuda', value: div(productiveAssets, totalLiabilities), formula: 'Activos productivos / total pasivo', missing: miss([['Activos productivos', productiveAssets], ['Total pasivo', totalLiabilities]]) },
-    { key: 'funding_cost', label: 'Costo de Fondeo Aproximado', value: costOfFunding, formula: `Gasto financiero / deuda con costo (bancos, fondos e inversionistas)${annualNote}`, missing: miss([['Gasto financiero', interest], ['Deuda con costo', fundingDebt]]) },
+    { key: 'funding_cost', label: 'Costo de Fondeo Aproximado', value: costOfFunding, formula: `Gasto financiero / deuda con costo (bancos, fondos e inversionistas)${annualNote}${debtNote}`, missing: miss([['Gasto financiero', interest], ['Deuda con costo', fundingDebt]]) },
     { key: 'portfolio_yield', label: 'Rendimiento de Cartera (Yield)', value: portfolioYield, formula: `Ingresos por intereses / cartera administrada${annualNote}${tapeNote}`, missing: miss([['Ingresos por intereses', interestIncome], ['Cartera administrada', managedPortfolio]]) },
     { key: 'financial_spread', label: 'Spread Financiero Aproximado', value: portfolioYield !== null && costOfFunding !== null ? portfolioYield - costOfFunding : null, formula: `Rendimiento de cartera - costo de fondeo aproximado${annualNote}`, missing: miss([['Rendimiento de cartera', portfolioYield], ['Costo de fondeo', costOfFunding]]) },
     { key: 'immediate_liquidity', label: 'Liquidez Inmediata', value: div(addValues(getMetric(stmt, 'cash'), getMetric(stmt, 'availableInvestments')), currentLiabilities), formula: '(Bancos + inversiones disponibles no comprometidas) / pasivo corriente', missing: miss([['Bancos + inversiones disponibles', addValues(getMetric(stmt, 'cash'), getMetric(stmt, 'availableInvestments'))], ['Pasivo corriente', currentLiabilities]]) },
-    { key: 'past_due_to_equity', label: 'Cartera Vencida / Capital Contable', value: div(pastDuePortfolio, equity), formula: `Cartera vencida / capital contable${tapeNote}`, missing: miss([['Cartera vencida', pastDuePortfolio], ['Capital contable', equity]]) },
+    { key: 'past_due_to_equity', label: 'Cartera Vencida / Capital Contable', value: overEquity(pastDuePortfolio), formula: `Cartera vencida / capital contable${tapeNote}${equityNote}`, missing: missEquity([['Cartera vencida', pastDuePortfolio], ['Capital contable', equity]]), ...nm },
   ];
 }
 
@@ -820,6 +832,30 @@ export function monthlyFlowValue(stmt: FinancialStatement_DB, siblings: Financia
   if (!previous) return null;
   const prior = getMetric(previous, key);
   return prior === null ? null : current - prior;
+}
+
+// Regla del usuario (2026-11-23): con capital contable ≤ 0 un cociente que DIVIDE entre el capital no es interpretable
+// (Deuda/Capital de −30x se leería "mejor" que 3x; pérdida ÷ capital negativo da ROE positivo). Se reporta "NM · capital
+// negativo" —no "sin dato": el dato existe y es grave— y un covenant con umbral sobre ese cociente INCUMPLE.
+// Los indicadores con el capital en el numerador (capital/activo, ICAP) sí muestran su valor negativo.
+export const NM_CAPITAL_NEGATIVO = 'NM · capital negativo';
+export const NM_CAPITAL_NEGATIVO_DETAIL = 'capital contable ≤ 0 (más pasivo que activo); el cociente sobre capital no es interpretable';
+export function formulaDividesByNegativeEquity(formula: string, stmt: FinancialStatement_DB): boolean {
+  const f = (formula || '').trim();
+  let dividesByEquity = false;
+  if (f.startsWith('ratio:')) dividesByEquity = f.slice('ratio:'.length).split('/')[1]?.trim() === 'equity';
+  else if (f.startsWith('expr:')) {
+    try {
+      const tokens = JSON.parse(f.slice('expr:'.length)) as string[];
+      dividesByEquity = tokens.some((t, i) => t === '/' && tokens[i + 1] === 'ref:equity');
+    } catch { dividesByEquity = false; }
+  } else {
+    const plain = f.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    dividesByEquity = /perdida/.test(plain) && /capital/.test(plain);
+  }
+  if (!dividesByEquity) return false;
+  const equity = getMetric(stmt, 'equity');
+  return equity !== null && equity <= 0;
 }
 
 export function evaluateFormula(formula: string, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): number | null {
@@ -969,7 +1005,7 @@ export function annualizedStandardKey(formula: string): string | null {
 
 // Rule: an indicator WITH a contractual limit is measured literally (the contract defines how it is tested); an indicator
 // WITHOUT a limit is pure monitoring and is compared on an annualized basis so periods of different length are comparable.
-export interface CovenantEvaluation { value: number | null; status: RatioStatus; formula: string; annualized?: boolean; breachLevel?: 1 | 2; rule?: CovenantPeriodRule }
+export interface CovenantEvaluation { value: number | null; status: RatioStatus; formula: string; annualized?: boolean; breachLevel?: 1 | 2; rule?: CovenantPeriodRule; notMeaningful?: 'capital_negativo' }
 
 export function evaluateCovenantForStatement(cov: Covenant_DB, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): CovenantEvaluation {
   const resolved = resolveCovenantPeriod(cov, stmt.periodDate, stmt.period);
@@ -986,6 +1022,10 @@ export function evaluateCovenantForStatement(cov: Covenant_DB, stmt: FinancialSt
 function evaluateCovenantBase(cov: Covenant_DB, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[]): CovenantEvaluation {
   const formula = cov.formula;
   const hasLimit = cov.operator !== 'none' && resolveCovenantThreshold(cov) !== null;
+  // Capital contable ≤ 0 en el divisor: NM. Con umbral es incumplimiento (quiebra técnica), sin umbral solo se señala.
+  if (formulaDividesByNegativeEquity(formula, stmt)) {
+    return { value: null, status: cov.monitoringPaused ? 'pausado' : hasLimit ? 'incumple' : 'sin_dato', formula, notMeaningful: 'capital_negativo' };
+  }
   const standardKey = hasLimit ? null : annualizedStandardKey(formula);
   if (standardKey) {
     const annual = standardRatios(stmt, siblings).find(r => r.key === standardKey)?.value ?? null;

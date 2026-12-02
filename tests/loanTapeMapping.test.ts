@@ -65,3 +65,31 @@ test('fechas de pago genéricas tampoco se usan como inicio ni vencimiento', () 
     assert.equal(result.standardized[0].end_date, null, header);
   }
 });
+
+test('posiciones Capital X: saldo en "Capital MXN", días en "Atraso máx.", producto en "Libro" y sociedad en "Razón social"', () => {
+  const H = ['Libro', 'Razón social', 'On / off balance', 'Línea', 'Cliente', 'Moneda', 'Capital MXN', 'En gracia MXN', 'En mora MXN (ya fuera de gracia)', 'Vencido MXN', 'Atraso máx. (días)'];
+  const data: unknown[][] = [
+    ['Factoraje', 'SCX', 'OFF', 'S-250', 'TEQUILERA TAP', 'MXN', 26882658.44, 0, 0, 0, 0],
+    ['Crédito', 'RDF', 'ON', '(crédito)', 'HM CEDIS', 'MXN', 24000000, 0, 0, 0, 0],
+    ['Factoraje', 'SCX', 'ON', 'S-11', 'GELATO', 'MXN', 16612045.55, 1067336.08, 0, 0, 11],
+    ['Factoraje', 'CX F USA', 'ON', 'USDSCX-1', 'PUENTE INTERNACIONAL', 'USD', 2193929.68, 116317.42, 1410702.35, 0, 53],
+    ['Crédito', 'SCX', 'ON', '(crédito)', 'RICARDO ELIAS', 'MXN', 120000, 0, 0, 120000, 304],
+  ];
+  const rows = data.map(r => Object.fromEntries(H.map((h, i) => [h, r[i]])));
+  const { standardized, mappingReport } = standardizeLoanTape(rows, 'Tape oct26.xlsx');
+  const src = (t: string) => mappingReport.find(m => m.target_term === t)?.source_header;
+  assert.equal(src('outstanding_balance'), 'Capital MXN');
+  assert.equal(src('days_overdue'), 'Atraso máx. (días)');
+  assert.equal(src('loan_type'), 'Libro');
+  assert.equal(src('entity'), 'Razón social');
+  assert.equal(src('client'), 'Cliente');
+  assert.deepEqual(standardized.map(r => r.entity), ['SCX', 'RDF', 'SCX', 'CX F USA', 'SCX']);
+  assert.equal(standardized[4].days_overdue, 304);
+  assert.equal(standardized[0].outstanding_balance, 26882658.44);
+});
+
+test('"Tipo de sociedad" del acreditado no es la sociedad originadora', () => {
+  const rows = ['SA de CV', 'SAPI de CV', 'SA de CV', 'S de RL'].map((t, i) => ({ Contrato: `C${i}`, Cliente: `Cliente ${i}`, 'Tipo de sociedad': t, 'Saldo insoluto': 1000 + i }));
+  const { mappingReport } = standardizeLoanTape(rows, 'cartera_2026-08-31.xlsx');
+  assert.equal(mappingReport.find(m => m.target_term === 'entity'), undefined);
+});

@@ -1,6 +1,6 @@
 import { covenantStatusClass, covenantStatusTextClass, covenantStatusBarClass } from '../common/covenantStatusStyles';
 import { decodeLoanTapeCsv } from '../../lib/loanTapeCsv';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts';
 import { Scale, Upload, Save, Trash2, Download, AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
 import { db, type Client, type LoanTape_DB, type Transaction, type Covenant_DB, type FinancialStatement_DB } from '../../db/index';
@@ -21,12 +21,13 @@ import AforoPledgedProfile from './AforoPledgedProfile';
 import AforoCriteriaEditor from './AforoCriteriaEditor';
 import { aforoMonths, monthLabel } from '../../lib/aforoTimeline';
 import type { EligibilityCriteria } from '../../lib/aforoEligibility';
-import { activePledges, matchPledgeBook, pledgeBookFromLegacyCut, pledgeStart, touchPledgeBook, type PledgeEntry } from '../../lib/aforoPledgeBook';
+import { aforoConditionText } from '../../lib/aforoPeriodRules';
+import { activePledges, matchPledgeBook, pledgeBookFromLegacyCut, pledgedForCut, pledgedTapeSnapshot, pledgeStart, touchPledgeBook, type PledgeEntry } from '../../lib/aforoPledgeBook';
 import { covenantGateForCut, GATE_LABEL, validateStrictRatio, type CovenantGate } from '../../lib/aforoTiers';
-import { facilityDebtAt } from '../../lib/aforoDebt';
+import { facilityDebtAt, withLiveDebt } from '../../lib/aforoDebt';
 import type { FacilityDisposition } from '../../lib/facilityLife';
 import { loadComplianceLog, type ComplianceLog } from '../../lib/covenantCompliance';
-import { STATUS_LABEL } from '../../lib/aforo';
+import { STATUS_LABEL, type AforoResult } from '../../lib/aforo';
 import AforoPeriodRulesEditor from './AforoPeriodRulesEditor';
 import { computeAforoForPeriod } from '../../lib/aforoPeriodRules';
 import { isClientMonitored } from '../../lib/clientStatus';
@@ -131,7 +132,8 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
   const facilityCuts = useMemo(() => store.cuts.filter(c => c.transactionId === facility).sort((a, b) => a.cutoff.localeCompare(b.cutoff)), [store.cuts, facility]);
   const savedBook = store.books?.[facility];
   // Los cortes con cartera prendada se recalculan con la lista vigente (fechas de prenda y bajas por corte).
-  const withLiveBook = useCallback((cut: AforoCut): AforoCut => cut.pledged && savedBook ? { ...cut, pledged: savedBook } : cut, [savedBook]);
+  // …y con la deuda vigente de las disposiciones y pagos capturados (aforoDebt D4).
+  const withLiveBook = useCallback((cut: AforoCut): AforoCut => withLiveDebt(cut.pledged && savedBook ? { ...cut, pledged: savedBook } : cut, dispositions), [savedBook, dispositions]);
   const evaluateCuts = useCallback((cuts: AforoCut[], covenant: Covenant_DB | undefined) => cuts.map(original => {
     const cut = withLiveBook(original);
     if (cut.tapeSnapshot) return { cut: original, result: aforoForMonitoring(computeAforoForPeriod(cut, terms, [], covenant, gateFor(cut.cutoff)), facilityPaused) };
@@ -141,6 +143,28 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
   }), [withLiveBook, terms, gateFor, facilityPaused, availableSources]);
   const history = useMemo(() => evaluateCuts(facilityCuts, aforoCovenant), [evaluateCuts, facilityCuts, aforoCovenant]);
   const current = history.find(h => h.cut.id === selectedCut) || history.at(-1) || null;
+  // Si cambió la deuda de las disposiciones (pagos capturados después del corte), se guardan los cortes con la deuda
+  // vigente y se actualiza el historial del reporte de monitoreo. Solo escribe cuando hay diferencia.
+  const debtSyncKey = useRef('');
+  useEffect(() => {
+    if (!dispositions?.length || busy || !history.length) return;
+    const stale = facilityCuts.filter(c => withLiveDebt(c, dispositions) !== c);
+    const key = `${facility}|${stale.map(c => `${c.id}:${c.debtBalance}`).join(',')}`;
+    if (!stale.length || debtSyncKey.current === key) return;
+    debtSyncKey.current = key;
+    const byId = new Map<string, AforoResult>(history.map(h => [h.cut.id, h.result] as [string, AforoResult]));
+    const next = store.cuts.map(c => {
+      if (c.transactionId !== facility) return c;
+      const live = withLiveDebt(c, dispositions);
+      if (live === c) return c;
+      const res = byId.get(c.id);
+      return { ...live, snapshot: res ? { ratio: res.ratio, eligible: res.totals.eligible, required: res.required, status: res.status } : c.snapshot };
+    });
+    void persist({ ...store, cuts: next })
+      .then(() => onClientUpdate({ aforoHistory: mergeAforoMonthlyHistory(client.aforoHistory || [], facility, history) }))
+      .then(() => setMsg(`✓ Deuda actualizada con los pagos capturados en ${stale.length} corte(s).`))
+      .catch((e: any) => setMsg(`No se pudo actualizar la deuda de los cortes: ${e?.message || e}`));
+  }, [dispositions, history, facilityCuts, facility, busy]); // eslint-disable-line react-hooks/exhaustive-deps
   const facilityName = selectedFacility?.name || '';
   const sources = useMemo(() => availableSources.map(t => ({ ...t, rows: t.rows.filter(r => r.file_date === form.cutoff) })).filter(t => t.rows.length), [availableSources, form.cutoff]);
   const selectedSource = form.tapeId ? sources.find(t => t.id === form.tapeId) : sources.length === 1 ? sources[0] : undefined;
@@ -282,13 +306,13 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
     if (!form.cutoff) { setMsg('Elige la fecha de corte.'); return; }
     if (!Number.isFinite(debt) || debt <= 0) { setMsg(autoDebt === null ? 'Captura el saldo de la deuda de la facility a esa fecha.' : 'El saldo de la deuda al corte, según disposiciones y pagos, es cero.'); return; }
     const cut: AforoCut = {
-      pledged: usesBook ? activeBook : undefined,
+      pledged: usesBook ? pledgedForCut(activeBook) : undefined,
       covenantGateOverride: gateOverride || undefined, covenantGate: draftGate || undefined,
       debtSource: autoDebt !== null ? 'disposiciones' : 'manual', debtLines: autoDebt !== null ? debtInfo?.lines : undefined,
       id: `a${Date.now()}`, transactionId: facility, cutoff: form.cutoff, debtBalance: debt, notes: form.notes.trim() || undefined,
       ceded: ceded ? { fileName: ceded.fileName, fileNames: ceded.fileNames, rows: compactLoans(ceded.rows) } : undefined,
       createdAt: new Date().toISOString(), createdBy: session.userName,
-      termsSnapshot: { ...terms }, loanTapeId: selectedSource?.id, loanTapeName: selectedSource?.name, tapeSnapshot: selectedSource?.rows || [],
+      termsSnapshot: { ...terms }, loanTapeId: selectedSource?.id, loanTapeName: selectedSource?.name, tapeSnapshot: usesBook ? pledgedTapeSnapshot(activePledges(activeBook, form.cutoff), (selectedSource?.rows || []).filter(r => r.file_date === form.cutoff)) : selectedSource?.rows || [],
     };
     const result = computeAforoForPeriod(cut, terms, selectedSource?.rows || [], aforoCovenant, draftGate);
     cut.snapshot = { ratio: result.ratio, eligible: result.totals.eligible, required: result.required, status: result.status };
@@ -332,8 +356,8 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
       const gate = gateFor(cutoff);
       const cut: AforoCut = {
         id: `a${Date.now()}${created.length}`, transactionId: facility, cutoff, debtBalance: debtAt.debt, debtSource: 'disposiciones', debtLines: debtAt.lines,
-        pledged: pledgedAt.length ? pledgedAt : undefined, covenantGate: gate, createdAt: new Date().toISOString(), createdBy: session.userName,
-        termsSnapshot: { ...terms }, loanTapeId: source.id, loanTapeName: source.name, tapeSnapshot: rows, notes: 'Calculado automáticamente desde la línea de tiempo.',
+        pledged: pledgedAt.length ? pledgedForCut(pledgedAt) : undefined, covenantGate: gate, createdAt: new Date().toISOString(), createdBy: session.userName,
+        termsSnapshot: { ...terms }, loanTapeId: source.id, loanTapeName: source.name, tapeSnapshot: pledgedAt.length ? pledgedTapeSnapshot(pledgedAt, rows) : rows, notes: 'Calculado automáticamente desde la línea de tiempo.',
       };
       const result = computeAforoForPeriod(cut, terms, rows, aforoCovenant, gate);
       cut.snapshot = { ratio: result.ratio, eligible: result.totals.eligible, required: result.required, status: result.status };
@@ -496,7 +520,7 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
             const h = m.cutId ? history.find(x => x.cut.id === m.cutId) : undefined;
             const selected = !!h && current?.cut.id === h.cut.id;
             const tone = !h ? '' : h.result.status === 'cumple' ? 'border-emerald-200 bg-emerald-50' : h.result.status === 'incumple' ? 'border-rose-200 bg-rose-50' : 'border-slate-200 bg-slate-50';
-            return <button key={m.month} type="button" title={m.status === 'sin_tape' ? 'No hay loan tape de este mes: carga la cartera en Loan Tape para medirlo.' : m.status === 'pendiente' ? `Hay loan tape (${m.tapeCutoff}) pero no se ha calculado.` : `Corte ${m.cutoff}`}
+            return <button key={m.month} type="button" title={m.status === 'sin_tape' ? 'No hay loan tape de este mes: carga la cartera en Loan Tape para medirlo.' : m.status === 'pendiente' ? `Hay loan tape (${m.tapeCutoff}) pero no se ha calculado.` : `Corte ${m.cutoff}${h?.result.condition ? ` · ${aforoConditionText(h.result.condition)}` : ''}`}
               onClick={() => { if (h) setSelectedCut(h.cut.id); else if (m.tapeCutoff) setForm(f => ({ ...f, cutoff: m.tapeCutoff!, tapeId: '' })); }}
               className={`min-w-[92px] shrink-0 rounded-xl border px-3 py-2 text-left ${h ? tone : m.status === 'pendiente' ? 'border-dashed border-indigo-300 bg-white' : 'border-dashed border-slate-200 bg-white'} ${selected ? 'ring-2 ring-indigo-500' : ''}`}>
               <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">{monthLabel(m.month)}</p>
@@ -515,6 +539,18 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
             <p className="text-xs text-slate-500">Corte guardado · {current.cut.cutoff} · {facilityName}</p>
             <p className="mt-1 text-3xl font-black">{xS(r.ratio)} <span className="text-sm font-medium text-slate-500">/ {aforoRequirementLabel(r)} exigido</span></p>
             <p className="mt-2 text-xs text-slate-500">Fuente: {current.cut.ceded?.fileName || current.cut.loanTapeName || 'Loan tape del corte'} · {current.cut.pledged ? `cartera prendada (${current.cut.pledged.length} créditos)` : current.cut.selectedLoanIndexes ? 'selección del loan tape' : current.cut.ceded ? 'cartera cedida' : 'loan tape completo'} · deuda {current.cut.debtSource === 'disposiciones' ? 'de disposiciones y pagos' : 'capturada'} · {current.cut.termsSnapshot ? 'cartera y elegibilidad conservadas; límite según vigencia' : 'corte anterior: evaluación con términos disponibles'}</p>
+            {r.reported && <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-slate-700">
+              <p className="font-bold text-indigo-800">Aforo oficial: {r.reported.source} · {r.reported.fileName} ({r.reported.reportDate})</p>
+              {r.reported.components?.length ? <table className="mt-1 w-full"><tbody>
+                {r.reported.components.map(c => <tr key={c.label}><td className="py-0.5">{c.sign < 0 ? '− ' : '+ '}{c.label}</td><td className="text-right font-mono">{money(c.value)}</td></tr>)}
+                <tr className="border-t border-indigo-200 font-bold"><td className="py-0.5">= Colateral del aforo</td><td className="text-right font-mono">{money(r.reported.collateral)}</td></tr>
+                <tr className="font-bold"><td className="py-0.5">÷ Saldo de la deuda {r.debtUsed !== undefined && Math.abs(r.debtUsed - r.reported.principal) >= 0.5 ? '(FinMonitor: disposiciones y pagos)' : '(reporte)'}</td><td className="text-right font-mono">{money(r.debtUsed ?? r.reported.principal)}</td></tr>
+              </tbody></table> : null}
+              {r.trusteeRatio != null && r.debtUsed !== undefined && Math.abs(r.debtUsed - r.reported.principal) >= 0.5 && <p className="mt-1 text-slate-600">Razón del fiduciario con su saldo de principal ({money(r.reported.principal)}): {xS(r.trusteeRatio)}</p>}
+              {r.computedRatio != null && <p className="mt-1 text-slate-500">Cálculo de FinMonitor con la cartera prendada y el loan tape (referencia): {xS(r.computedRatio)}{r.computedEligible != null ? ` · colateral ${money(r.computedEligible)}` : ''}</p>}
+              {r.reported.notes && <p className="mt-1 text-amber-700">{r.reported.notes}</p>}
+            </div>}
+            {r.condition && <p className="mt-1 text-xs font-semibold text-slate-700">{aforoConditionText(r.condition)}</p>}
             {r.tier?.strict != null && <p className="mt-1 text-xs font-semibold text-slate-700">Nivel exigido: <span className={r.tier.applied === 'estricto' ? 'text-rose-700' : 'text-emerald-700'}>{r.tier.applied === 'estricto' ? 'estricto' : 'laxo'} {xS(r.required)}</span> · laxo {xS(r.tier.lax)} / estricto {xS(r.tier.strict)} · {gateText(r.tier.gate)}{r.tier.gate?.failing.length ? ` (incumplen: ${r.tier.gate.failing.join(', ')})` : ''}</p>}
             {!headroom?.upper && r.requiredCollateral !== null && r.requiredCollateral > 0 && r.ratio !== null && <><div className="mt-3 h-2 rounded-full bg-slate-100 overflow-hidden"><div className={`h-full ${covenantStatusBarClass(r.status)}`} style={{ width: `${Math.min(100, r.totals.eligible / r.requiredCollateral * 100)}%` }} /></div><p className="mt-1 text-xs text-slate-500">{(r.totals.eligible / r.requiredCollateral * 100).toFixed(2)}% del colateral requerido cubierto</p></>}
             {current.cut.notes && <p className="mt-2 text-xs">{current.cut.notes}</p>}

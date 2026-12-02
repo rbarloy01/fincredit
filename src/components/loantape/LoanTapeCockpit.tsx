@@ -569,6 +569,7 @@ function SnapshotColumn({ label, snap, quality }: { label: string; snap: any; qu
   const q = quality || snap.portfolioQuality || {};
   const byClient = (snap.concentrations?.by_client || []).slice(0, 8);
   const byType = (snap.concentrations?.by_loan_type || []).slice(0, 6);
+  const byEntity = (snap.concentrations?.by_entity || []).slice(0, 6);
   const det = (snap.anomalies?.dpd_deterioration || []).slice(0, 8);
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
@@ -584,6 +585,7 @@ function SnapshotColumn({ label, snap, quality }: { label: string; snap: any; qu
       </div>
       <MiniTable title="Concentración por cliente (Top 8)" rows={byClient} cols={[['name', 'Cliente'], ['count', 'Créd.'], ['balance', 'Saldo', money], ['pct', '%', pctS]]} />
       <MiniTable title="Por producto" rows={byType} cols={[['name', 'Producto'], ['count', 'Créd.'], ['balance', 'Saldo', money], ['pct', '%', pctS]]} />
+      {byEntity.length > 0 && <MiniTable title="Por sociedad" rows={byEntity} cols={[['name', 'Sociedad'], ['count', 'Créd.'], ['balance', 'Saldo', money], ['pct', '%', pctS]]} />}
       <MiniTable title="Deterioro DPD (mes vs. mes previo)" rows={det} cols={[['loan_id', 'Crédito'], ['days_overdue_prev', 'DPD ant.'], ['days_overdue_latest', 'DPD act.']]} />
     </div>
   );

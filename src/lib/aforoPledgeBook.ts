@@ -125,6 +125,17 @@ export function matchPledgeBook(entries: PledgeEntry[], cutRows: StandardLoan[])
   });
 }
 
+// Copia de la prenda que se guarda en cada corte: sin la nota (vive en el libro), que no interviene en el cálculo.
+export const pledgedForCut = (entries: PledgeEntry[]): PledgeEntry[] => entries.map(({ note: _note, ...e }) => e);
+
+// Copia del loan tape que se guarda en un corte con cartera prendada: solo las filas que cruzan con la prenda.
+// computeAforo con `pledged` no usa el resto, y guardar el tape completo en cada corte (Red Girasol: 20 meses = 8.7 MB)
+// hacía que el guardado tardara más que el límite del navegador y cayera, sin aviso, al respaldo legado.
+export function pledgedTapeSnapshot(pledged: PledgeEntry[] | undefined, cutRows: StandardLoan[]): StandardLoan[] {
+  if (!pledged?.length) return cutRows;
+  return matchPledgeBook(pledged, cutRows).map(m => m.row).filter((r): r is StandardLoan => !!r);
+}
+
 // Registra el corte en que se volvió a encontrar cada crédito (no cambia la prenda ni da de baja nada).
 export function touchPledgeBook(book: PledgeEntry[], matches: PledgeMatch[], cutoff: string): PledgeEntry[] {
   const seen = new Set(matches.filter(m => m.status === 'encontrado').map(m => m.entry.key));

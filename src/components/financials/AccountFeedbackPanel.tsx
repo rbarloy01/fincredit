@@ -55,7 +55,7 @@ export default function AccountFeedbackPanel({ clientId, statements, onChanged }
       <button onClick={() => setOpen(o => !o)} className="w-full flex items-center justify-between px-5 py-4 text-left">
         <span>
           <span className="text-xs font-black text-slate-700 uppercase tracking-widest flex items-center gap-1.5"><Wrench className="w-3.5 h-3.5 text-indigo-600" />Conceptos clave — corregir cuentas</span>
-          <span className="block text-xs text-slate-400 mt-0.5">Qué cuenta usa la app para activo, capital, cartera, deuda, ingresos… Si no es la correcta, elige la cuenta y se aplica a todos los periodos del cliente.{corrected ? ` · ${corrected} concepto(s) corregido(s)` : ''}</span>
+          <span className="block text-xs text-slate-400 mt-0.5">Qué cuenta usa la app para activo, capital, cartera, deuda, ingresos… Si no es la correcta, elige la cuenta y se aplica a todos los periodos del cliente. En Deuda total elige TODAS las cuentas con costo (préstamos bancarios + acreedores o fondeo de terceros): la selección reemplaza la detección automática.{corrected ? ` · ${corrected} concepto(s) corregido(s)` : ''}</span>
         </span>
         {open ? <ChevronDown className="w-4 h-4 text-slate-400" /> : <ChevronRight className="w-4 h-4 text-slate-400" />}
       </button>

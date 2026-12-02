@@ -124,6 +124,21 @@ export default function LoanTapePortfolioCharts({ portfolio: a, clientName, onSe
               </PieChart>
             </ResponsiveContainer>
           </div>
+          {a.quality.some(q => q.overdue != null) && (
+            <table className="mt-2 w-full text-xs">
+              <thead><tr className="text-left text-slate-500"><th className="py-1 font-bold">Calidad</th><th className="py-1 text-right font-bold">Saldo insoluto</th><th className="py-1 text-right font-bold">No pagado (exigible)</th><th className="py-1 text-right font-bold">% del saldo del grupo</th></tr></thead>
+              <tbody>
+                {a.quality.filter(q => q.balance > 0).map(q => (
+                  <tr key={q.key} className="border-t border-slate-100">
+                    <td className="py-1 font-semibold text-slate-700">{q.label}</td>
+                    <td className="py-1 text-right font-mono">{money(q.balance)}</td>
+                    <td className="py-1 text-right font-mono font-bold">{q.overdue == null ? '—' : money(q.overdue)}</td>
+                    <td className="py-1 text-right font-mono">{q.overdue == null || !q.balance ? '—' : pct1(q.overdue / q.balance)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </ChartCard>
 
         <ChartCard title="Saldo por bucket DPD" subtitle="0 (al corriente) / 1-30 / 31-60 / 61-90 / 91-180 / >180 días" fileName={`DPD_buckets_${name}`}>

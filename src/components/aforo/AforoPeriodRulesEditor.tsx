@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import type { Covenant_DB } from '../../db';
 import { covenantPeriodRules, covenantRuleBoundary, type CovenantPeriodRule } from '../../lib/covenantPeriodRules';
 import { withAforoPeriodRules } from '../../lib/aforoPeriodRules';
+import { TAPE_REFS } from '../../lib/tapePortfolioCache';
 
 interface Props { covenant: Covenant_DB; disabled?: boolean; saveDisabled?: boolean; onDirtyChange?: (dirty: boolean) => void; onSave: (formulaByPeriod: Record<string, string>) => Promise<void> }
 const input = 'w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm';
@@ -38,6 +39,18 @@ const AforoPeriodRulesEditor: React.FC<Props> = ({ covenant, disabled, saveDisab
       <label className="block text-xs font-bold">Límite de aforo<input aria-label={`Aforo requerido vigencia ${i + 1}`} className={input} value={rule.threshold} placeholder="1.3x o 130%" onChange={e => patch(rule.id, { threshold: e.target.value })} /></label>
       <label className="block text-xs font-bold">Límite nivel 2 (opcional)<input aria-label={`Segundo nivel de aforo vigencia ${i + 1}`} className={input} value={rule.level2} placeholder="Solo si el contrato define otro nivel" onChange={e => patch(rule.id, { level2: e.target.value })} /></label>
       <p className="text-xs text-slate-500">Sin segundo límite se muestra «Incumple». Con dos límites, el nivel 2 debe ser más severo: menor para mínimos y mayor para máximos.</p>
+      <div className="space-y-2 rounded-lg bg-slate-50 p-2">
+        <label className="flex items-center gap-2 text-xs font-bold"><input type="checkbox" aria-label={`Límite condicionado vigencia ${i + 1}`} checked={!!rule.condition} onChange={e => patch(rule.id, { condition: e.target.checked ? { ref: 'tape:imor16', operator: 'gt', value: '7.5%', threshold: '' } : undefined })} />Límite condicionado a un indicador del loan tape del corte</label>
+        {rule.condition && <>
+          <div className="grid grid-cols-3 gap-2">
+            <label className="col-span-3 text-xs font-bold">Si el indicador<select aria-label={`Indicador de la condición ${i + 1}`} className={input} value={rule.condition.ref} onChange={e => patch(rule.id, { condition: { ...rule.condition!, ref: e.target.value } })}>{TAPE_REFS.map(r => <option key={r.key} value={r.key}>{r.label}</option>)}</select></label>
+            <label className="text-xs font-bold">es<select aria-label={`Operador de la condición ${i + 1}`} className={input} value={rule.condition.operator} onChange={e => patch(rule.id, { condition: { ...rule.condition!, operator: e.target.value as 'gt' } })}><option value="gt">mayor que</option><option value="gte">mayor o igual a</option><option value="lt">menor que</option><option value="lte">menor o igual a</option></select></label>
+            <label className="text-xs font-bold">valor<input aria-label={`Valor de la condición ${i + 1}`} className={input} value={rule.condition.value} placeholder="7.5%" onChange={e => patch(rule.id, { condition: { ...rule.condition!, value: e.target.value } })} /></label>
+            <label className="text-xs font-bold">se exige<input aria-label={`Aforo condicionado ${i + 1}`} className={input} value={rule.condition.threshold} placeholder="1.5x" onChange={e => patch(rule.id, { condition: { ...rule.condition!, threshold: e.target.value } })} /></label>
+          </div>
+          <p className="text-xs text-slate-500">Se evalúa con el loan tape del mismo corte. Si no hay dato del indicador, se exige el límite condicionado.</p>
+        </>}
+      </div>
       {(!rule.applies || rule.months.length !== 12 || rule.formula) && <p className="text-xs text-amber-700">Esta regla tiene condiciones adicionales configuradas en Indicadores Financieros. Se conservan al guardar.</p>}
       <button type="button" className="text-xs font-bold text-rose-700" onClick={() => { setRules(old => old.filter(item => item.id !== rule.id)); setMessage(''); }}>Quitar vigencia</button>
     </div>)}

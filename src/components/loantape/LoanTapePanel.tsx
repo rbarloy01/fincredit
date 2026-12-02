@@ -1192,6 +1192,18 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
                         { key: 'avg_days_overdue', label: 'DPD Prom.', format: fmtNum },
                       ]}
                     />
+                    {(analysis.concentrations?.by_entity?.length || 0) > 0 && (
+                      <SmallDataTable
+                        title="Concentración por Sociedad"
+                        rows={analysis.concentrations?.by_entity}
+                        columns={[
+                          { key: 'name', label: 'Sociedad' },
+                          { key: 'count', label: 'Créditos' },
+                          { key: 'balance', label: 'Saldo', format: fmtMoney },
+                          { key: 'pct', label: '%', format: fmtPct },
+                        ]}
+                      />
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">

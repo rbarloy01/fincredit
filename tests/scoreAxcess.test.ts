@@ -67,3 +67,28 @@ test('línea de vida: un corte por mes con EEFF o loan tape, perspectiva contra 
   assert.equal(life[1].indicators.find(i => i.def.id === 'imor')!.value, 0.01);       // IMOR del loan tape
   assert.equal(life[2].perspective, 'Positiva');                                          // capitalización 20% → 40%
 });
+
+test('simulación usa el mismo cálculo y no altera el corte real; factores de alza llegan al siguiente escalón', async () => {
+  const { simulateCut, upgradeFactors, scoreCut, emptyManualStore: empty } = await import('../src/lib/scoreAxcess');
+  const st = { id: 'x', clientId: 'c', period: 'x', periodDate: '2026-06-30', uploadDate: '', fileName: '', mappedData: {}, extraAccounts: [], rawLineItems: [
+    { name: 'Cartera vigente', value: 97, statementType: 'balance_general', parent: 'Total cartera de crédito' },
+    { name: 'Cartera vencida', value: 3, statementType: 'balance_general', parent: 'Total cartera de crédito' },
+    { name: 'Total cartera de crédito', value: 100, statementType: 'balance_general', parent: 'Total activo', role: 'subtotal' },
+    { name: 'Total activo', value: 100, statementType: 'balance_general', role: 'total' },
+    { name: 'Total pasivo', value: 75, statementType: 'balance_general', role: 'total' },
+    { name: 'Total capital contable', value: 25, statementType: 'balance_general', role: 'total' },
+  ] } as any;
+  const manual = empty();
+  for (const [id, v] of [['roa', 0.02], ['roe', 0.1], ['eficiencia', 0.6], ['cobertura', 1.1]] as const) manual.values[id] = [{ month: '2026-01', value: v }];
+  const inp = { statements: [st], manual };
+  const real = scoreCut('2026-06-30', inp);
+  const better = simulateCut('2026-06-30', inp, { roe: 0.2 });
+  assert.ok(better.total! > real.total!);
+  assert.equal(scoreCut('2026-06-30', inp).total, real.total);               // nada se guardó
+  const ups = upgradeFactors(real);
+  assert.ok(ups.length > 0);
+  const u = ups[0];
+  const after = simulateCut('2026-06-30', inp, { [u.id]: u.to });
+  assert.ok(after.total! >= real.total! + 0.0001);
+  assert.equal(after.rating, u.nextRating);
+});

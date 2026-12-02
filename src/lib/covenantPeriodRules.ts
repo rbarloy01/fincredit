@@ -14,6 +14,9 @@ export interface CovenantPeriodRule {
   operator: Covenant_DB['operator'];
   threshold: string;
   level2: string;
+  // Límite condicionado (aforo Red Girasol: 1.35x, pero 1.5x si el IMOR 16 > 7.5%): si la referencia del loan tape del
+  // corte cumple la condición, el límite de la regla pasa a `threshold` de la condición.
+  condition?: { ref: string; operator: 'gt' | 'gte' | 'lt' | 'lte'; value: string; threshold: string };
 }
 export function covenantPeriodRules(cov: Pick<Covenant_DB, 'formulaByPeriod'>): CovenantPeriodRule[] {
   const stored = cov.formulaByPeriod?.[COVENANT_RULES_KEY];
@@ -46,6 +49,14 @@ export function validateCovenantRuleFormula(formula: string): void {
   }
   if (operand || depth) throw new Error('Completa los operadores y paréntesis del cálculo.');
 }
+// "7.5%" → 0.075; "0.075" → 0.075 (valor de la condición, en la unidad del indicador del loan tape).
+export const conditionValue = (value: string): number | null => {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  const n = Number(raw.replace(/[%,\s]/g, ''));
+  if (!Number.isFinite(n)) return null;
+  return raw.endsWith('%') ? n / 100 : n;
+};
 const ruleNumber = (value: string) => {
   const number = parseNullableFinancialNumber(value);
   return number === null ? null : /%/.test(value) ? number / 100 : number;
@@ -60,6 +71,10 @@ export function validateCovenantPeriodRules(rules: CovenantPeriodRule[]): void {
     if (typeof rule.applies !== 'boolean' || !['none', 'gt', 'gte', 'lt', 'lte'].includes(rule.operator)) throw new Error('La condición de la regla no es válida.');
     if (typeof rule.threshold !== 'string' || typeof rule.level2 !== 'string' || (rule.formula !== undefined && typeof rule.formula !== 'string')) throw new Error('La fórmula o los límites de la regla no son válidos.');
     if (rule.formula) validateCovenantRuleFormula(rule.formula);
+    if (rule.condition) {
+      const c = rule.condition;
+      if (!c.ref?.startsWith('tape:') || !['gt', 'gte', 'lt', 'lte'].includes(c.operator) || conditionValue(c.value) === null || ruleNumber(c.threshold) === null) throw new Error('Completa la condición del límite: indicador, valor y límite que aplica.');
+    }
     const first = ruleNumber(rule.threshold);
     const second = ruleNumber(rule.level2);
     if (rule.applies && rule.operator !== 'none') {

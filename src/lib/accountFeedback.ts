@@ -33,6 +33,13 @@ export async function loadAccountFeedback(clientId: string): Promise<AccountFeed
   return fb;
 }
 
+// Dashboard, benchmarking y demás vistas de varios clientes: sin esto la deuda corregida solo se veía en la ficha del cliente.
+export async function loadAccountFeedbackForClients(clientIds: string[]): Promise<void> {
+  if (!clientIds.length) return;
+  const all = await db.getPerClientSettings<AccountFeedback>(clientIds, accountFeedbackKey).catch(() => ({} as Record<string, AccountFeedback>));
+  clientIds.forEach(id => setAccountFeedbackCache(id, all[id] || {}));
+}
+
 export async function saveAccountFeedback(clientId: string, concept: string, accountNames: string[]): Promise<AccountFeedback> {
   const current = await db.getClientSetting<AccountFeedback>(clientId, accountFeedbackKey(clientId), {}).catch(() => ({} as AccountFeedback));
   const next = { ...current };

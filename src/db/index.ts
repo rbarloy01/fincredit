@@ -1108,6 +1108,18 @@ export const db = {
     return data.value as T;
   },
 
+  // Un ajuste cuya clave incluye el id del cliente (p. ej. finmonitor_account_feedback_<id>) para muchos clientes a la vez.
+  async getPerClientSettings<T>(clientIds: string[], keyFor: (clientId: string) => string): Promise<Record<string, T>> {
+    if (!clientIds.length) return {};
+    const byKey = new Map(clientIds.map(id => [keyFor(id), id]));
+    const rows = await fetchAllRows((from, to) => supabase.from('client_settings').select('client_id,key,value')
+      .in('client_id', clientIds).in('key', [...byKey.keys()]).order('client_id').range(from, to), 'getPerClientSettings');
+    return rows.reduce((acc, row) => {
+      if (byKey.get(row.key) === row.client_id) acc[row.client_id] = row.value as T;
+      return acc;
+    }, {} as Record<string, T>);
+  },
+
   async getClientSettingsForClients<T>(clientIds: string[], key: string): Promise<Record<string, T>> {
     if (!clientIds.length) return {};
     const { data, error } = await supabase

@@ -21,6 +21,10 @@ export interface TapePortfolioPoint {
   top1?: number | null;    // saldo del acreditado más grande
   top10?: number | null;   // saldo de los 10 acreditados más grandes
   originated?: number | null; // monto original de los créditos otorgados en el mes del corte
+  originated16Balance?: number | null; // saldo vivo de lo originado en los últimos 16 meses (IMOR 16)
+  vencidaOriginated16?: number | null; // de ese saldo, lo que está vencido (más de 90 días, portfolioRules)
+  // Monto exigible no pagado (columna del tape) por calidad de cartera; el saldo por calidad está en vigente/atrasada/vencida.
+  overdueByQuality?: { vigente: number; atrasada: number; vencida: number; sinDato: number; total: number } | null;
 }
 
 export type TapePortfolio = Record<string, TapePortfolioPoint>;
@@ -89,6 +93,13 @@ export const TAPE_REFS: Array<{ key: string; label: string; needsDpd: boolean }>
   { key: 'tape:top10', label: 'Saldo de los 10 acreditados más grandes', needsDpd: false },
   { key: 'tape:originated', label: 'Monto originado en el mes', needsDpd: false },
   { key: 'tape:waRate', label: 'Tasa ponderada de la cartera vigente', needsDpd: true },
+  { key: 'tape:originated16', label: 'Saldo originado en los últimos 16 meses', needsDpd: true },
+  { key: 'tape:vencida_originated16', label: 'Vencida de lo originado en los últimos 16 meses', needsDpd: true },
+  { key: 'tape:imor16', label: 'IMOR 16 (vencida ÷ saldo, originado en los últimos 16 meses)', needsDpd: true },
+  { key: 'tape:exigible', label: 'Monto exigible no pagado (toda la cartera)', needsDpd: false },
+  { key: 'tape:atrasada_exigible', label: 'Monto no pagado de la cartera atrasada (31-90 días)', needsDpd: true },
+  { key: 'tape:vencida_exigible', label: 'Monto no pagado de la cartera vencida (más de 90 días)', needsDpd: true },
+  { key: 'tape:pastDue30_exigible', label: 'Monto no pagado de la cartera con atraso de 31+ días', needsDpd: true },
 ];
 export const TAPE_REF_LABELS: Record<string, string> = Object.fromEntries(TAPE_REFS.map(r => [r.key, `${r.label} (loan tape)`]));
 
@@ -101,6 +112,10 @@ export function tapeRefValue(clientId: string | undefined, periodDate: string | 
   const raw = name.startsWith('dpd_') ? p.dpdBuckets?.[name]
     : name === 'balance' ? p.balance : name === 'vigente' ? p.vigente : name === 'atrasada' ? p.atrasada : name === 'vencida' ? p.vencida
     : name === 'pastDue30' ? p.pastDue30 : name === 'loans' ? p.loans : name === 'top1' ? p.top1 : name === 'top10' ? p.top10
-    : name === 'originated' ? p.originated : name === 'waRate' ? p.waRate : null;
+    : name === 'originated' ? p.originated : name === 'waRate' ? p.waRate
+    : name === 'originated16' ? p.originated16Balance : name === 'vencida_originated16' ? p.vencidaOriginated16
+    : name === 'exigible' ? p.overdueByQuality?.total : name === 'atrasada_exigible' ? p.overdueByQuality?.atrasada : name === 'vencida_exigible' ? p.overdueByQuality?.vencida
+    : name === 'pastDue30_exigible' ? (p.overdueByQuality ? p.overdueByQuality.atrasada + p.overdueByQuality.vencida : null)
+    : name === 'imor16' ? (p.originated16Balance && p.vencidaOriginated16 !== null && p.vencidaOriginated16 !== undefined ? p.vencidaOriginated16 / p.originated16Balance : null) : null;
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }

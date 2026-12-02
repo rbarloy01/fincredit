@@ -52,6 +52,22 @@ export interface AforoCut {
   createdAt: string;
   createdBy?: string;
   snapshot?: { ratio: number | null; eligible: number; required: number | null; status: AforoStatus };
+  reported?: ReportedAforo;         // aforo oficial del reporte del fiduciario / administrador (manda sobre el cálculo)
+}
+
+// Aforo calculado por el fiduciario o administrador con la fórmula completa del contrato (VPN, IMOR 16, reservas,
+// excesos de concentración). Cuando existe, es el aforo del corte; el cálculo de FinMonitor queda como referencia.
+export interface ReportedAforo {
+  source: string;                   // "Reporte CxC fideicomiso F/1403 (CXC)"
+  fileName: string;
+  reportDate: string;               // fecha del reporte
+  ratio: number;
+  principal: number;                // saldo del principal que usa el reporte
+  collateral: number;               // numerador del aforo
+  imor16?: number | null;           // IMOR 16 que usa el reporte (define el aforo aplicable)
+  imor16Label?: string;             // mes del IMOR 16 (el reporte lo trae con desfase)
+  components?: Array<{ label: string; value: number; sign: 1 | -1 }>;
+  notes?: string;
 }
 
 export interface AforoStore { terms: Record<string, AforoTerms>; cuts: AforoCut[]; books?: Record<string, PledgeEntry[]> }
@@ -89,6 +105,12 @@ export interface AforoResult {
   status: AforoStatus;
   breachLevel?: 1 | 2;
   tier?: AforoTier;
+  condition?: import('./aforoPeriodRules').AforoRuleCondition;
+  reported?: ReportedAforo;         // presente si el aforo es el del reporte oficial
+  computedRatio?: number | null;    // aforo que calcula FinMonitor (referencia cuando hay reporte oficial)
+  computedEligible?: number;        // colateral elegible que calcula FinMonitor (referencia)
+  trusteeRatio?: number;            // razón que reporta el fiduciario con su propio saldo de principal
+  debtUsed?: number;                // saldo de la deuda con el que se calculó la razón oficial
   eligibilityChecks?: EligibilityCheck[];
   tapeAvailable: boolean;
 }

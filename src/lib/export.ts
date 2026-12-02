@@ -3214,6 +3214,8 @@ export function buildLoanTapeSheets(tapes: LoanTape_DB[]): SheetDef[] {
         ...rowsFromObjects('CONCENTRACION POR ESTADO', concentrations.by_state, ['name', 'count', 'balance', 'pct']),
         [],
         ...rowsFromObjects('CONCENTRACION POR INDUSTRIA', concentrations.by_industry, ['name', 'count', 'balance', 'pct']),
+        [],
+        ...rowsFromObjects('CONCENTRACION POR SOCIEDAD', concentrations.by_entity || [], ['name', 'count', 'balance', 'pct']),
       ],
       colWidths: [28, 14, 18, 12, 14, 14, 14, 16, 16, 16],
     },

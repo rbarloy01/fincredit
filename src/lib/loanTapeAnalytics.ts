@@ -20,6 +20,7 @@ export interface StandardLoan {
   installment?: number | null;
   currency: string | null;
   industry: string | null;
+  entity?: string | null;    // sociedad / entidad legal que origina o registra el crédito (Capital X: SCX, RDF, CX F USA)
   purpose?: string | null;   // destino del crédito, texto libre del acreditado (se agrupa con loanPurpose.ts)
   state: string | null;
   file_date: string | null;
@@ -27,6 +28,9 @@ export interface StandardLoan {
   source_share?: number | null;
   rate_base?: string | null;   // base de la tasa del crédito tal como la reporta el archivo ("TIIE", "Fija"…); ver loanTapeRates.ts
   term_months?: number | null; // plazo original en meses
+  // Monto exigible no pagado del crédito al corte (pagos vencidos / saldo exigible / capital vencido). El saldo insoluto
+  // es todo lo que debe; esto es solo lo que ya debió pagar y no pagó. null = el archivo no lo trae.
+  overdue_amount?: number | null;
 }
 export type StandardLoanField = Exclude<keyof StandardLoan, 'source_granularity' | 'source_share' | 'dpd_source' | 'id_source' | 'installment' | 'rate_base'>;
 
@@ -39,6 +43,7 @@ export const STANDARD_FIELD_LABELS: Record<StandardLoanField, string> = {
   interest_rate: 'Tasa', loan_status: 'Estatus del crédito', start_date: 'Fecha de inicio', end_date: 'Fecha de vencimiento',
   loan_type: 'Producto', days_overdue: 'Días de atraso', currency: 'Moneda', industry: 'Giro / industria',
   state: 'Estado (geográfico)', file_date: 'Fecha de corte', purpose: 'Destino del crédito', term_months: 'Plazo (meses)',
+  entity: 'Sociedad / entidad', overdue_amount: 'Monto vencido no pagado (exigible)',
 };
 export function mappingHeaderKey(header: string): string { return normalize(header); }
 
@@ -48,9 +53,16 @@ export function compatibleLoanTapeColumn(target: StandardLoanField, header: stri
   if (target === 'amount') return !/(pagad|cobrad|amortizad|vencid|interes|moratori|comision|saldo|insoluto|pago|paid|collected|payment|past due|overdue)/.test(h);
   if (target === 'days_overdue') {
     if (/(fecha|date|saldo|monto|importe|capital|principal|balance|tasa|rate|interes)/.test(h)) return false;
+    // "Vencido MXN", "En mora USD", "Atraso $": la unidad es dinero, no días.
+    if (/(^| )(mxn|mxp|usd|eur|pesos|dolares|udis?)( |$)|\$/.test(h) || /[$]/.test(header)) return false;
+    // "0-30 días", "31 a 60", "90+": columna de un bucket (montos por rango), no los días de cada crédito.
+    if (/^(de )?\d+ (a |al )?\d+( dias| days)?$|^(mas de )?\d+( dias| days)?$/.test(h) || /^\s*\d+\s*\+\s*(d[ií]as|days)?\s*$/i.test(header)) return false;
     if (/(plazo|term|duracion|vigencia)/.test(h) && !/(atras|mora|vencid|dpd|overdue|past due)/.test(h)) return false;
     if (/(pagos|cuotas|mensualidades|amortizaciones|exhibiciones|rentas|payments|installments)/.test(h) && !/(dias|days|dpd)/.test(h)) return false;
   }
+  // "Tipo de sociedad" (SA de CV, SAPI) describe al acreditado, no a la sociedad del grupo que origina.
+  // Solo encabezados que digan sociedad / razón social / originador: "Empresa" (empleadora), "Legal" o "Grupo" no.
+  if (target === 'entity') return /(sociedad|razon social|entidad legal|entidad originadora|originador|vehiculo)/.test(h) && !/(tipo|regimen|giro|persona|rfc)/.test(h);
   // Plazo: meses (o días/semanas/quincenas, que se convierten). Pagos vencidos/pagados, montos, tasas y fechas no son plazo.
   if (target === 'term_months') return /(plazo|term|tenor|^meses$|numero de meses|no meses)/.test(h) && !/(fecha|date|saldo|monto|importe|tasa|rate|atras|mora|vencid|pagad|transcurr|remanente|restante|gracia)/.test(h);
   if (target === 'start_date' || target === 'end_date') {
@@ -112,9 +124,11 @@ const FIELD_IMPACT: Record<StandardLoanField, string> = {
   currency: 'Se asume MXN si falta.',
   industry: 'Limita concentración por industria.',
   purpose: 'Limita el desglose por destino del crédito.',
+  entity: 'Limita la concentración por sociedad del grupo (p. ej. SCX vs RDF).',
   term_months: 'Si falta se calcula con fecha de inicio y vencimiento; sin ninguno no hay análisis por plazo.',
   state: 'Limita concentración por estado.',
   file_date: 'Limita comparativos temporales si tampoco viene fecha en el nombre del archivo.',
+  overdue_amount: 'Sin monto exigible, la cartera vencida se mide por saldo insoluto completo (no por lo que realmente no se ha pagado).',
 };
 
 const ANALYSIS_REQUIREMENTS = [
@@ -139,13 +153,17 @@ const SYNONYMS: Record<StandardLoanField, string[]> = {
   loan_status: ['status', 'estado credito', 'estado del credito', 'estado del activo', 'estatus del activo', 'estado activo', 'loan status', 'estatus', 'estatus credito', 'situacion', 'condicion', 'clasificacion'],
   start_date: ['start date', 'origination date', 'fecha inicio', 'fecha otorgamiento', 'fecha apertura', 'fecha disposicion', 'fecha alta', 'disbursement date'],
   end_date: ['end date', 'maturity date', 'fecha vencimiento', 'fecha de vencimiento', 'fecha fin', 'fecha pago final', 'fecha terminacion', 'fecha de terminacion', 'terminacion', 'fecha de termino', 'due date'],
+  // Sociedad del grupo que registra el crédito. "Razón social" solo llega aquí cuando otra columna ya es el cliente
+  // (Capital X: "Razón social" = SCX/RDF/CX F USA y "Cliente" = acreditado); los valores deben repetirse (pocas sociedades).
+  entity: ['sociedad', 'razon social', 'entidad legal', 'entidad originadora', 'originador', 'originadora', 'empresa originadora', 'empresa del grupo', 'vehiculo', 'sociedad originadora'],
   purpose: ['loan use reason', 'loan use', 'use of proceeds', 'purpose', 'loan purpose', 'destino', 'destino del credito', 'destino de los recursos', 'uso del credito', 'uso de los recursos', 'finalidad', 'proposito'],
-  loan_type: ['loan type', 'producto', 'product', 'product type', 'tipo contrato', 'tipo credito', 'tipo prestamo', 'tipo producto', 'linea', 'modalidad', 'subproducto', 'segmento', 'programa', 'plan', 'esquema'],
+  loan_type: ['loan type', 'producto', 'product', 'product type', 'tipo contrato', 'tipo credito', 'tipo prestamo', 'tipo producto', 'linea', 'libro', 'modalidad', 'subproducto', 'segmento', 'programa', 'plan', 'esquema'],
   days_overdue: ['days overdue', 'days past due', 'dpd', 'mora dias', 'dias mora', 'dias de mora', 'dias en mora', 'dias de retraso', 'dias atraso', 'dias de atraso', 'dias vencidos', 'dias de vencidos', 'dias vencido', 'dias vencida', 'delinquent days'],
   currency: ['currency', 'moneda', 'divisa'],
   industry: ['industry', 'giro', 'sector', 'industria', 'actividad economica', 'ramo', 'sub grupo', 'subgrupo', 'sector economico'],
   state: ['state', 'provincia', 'entidad', 'estado residencia', 'estado de residencia', 'region', 'plaza', 'localidad'],
   file_date: ['file date', 'fecha archivo', 'fecha corte', 'fecha reporte', 'corte', 'periodo'],
+  overdue_amount: ['saldo exigible', 'monto exigible', 'importe exigible', 'capital exigible', 'monto vencido', 'saldo vencido', 'importe vencido', 'adeudo vencido', 'monto en mora', 'saldo en mora', 'monto atrasado', 'past due amount', 'overdue amount', 'amount past due', 'amount overdue'],
   term_months: ['plazo', 'plazo meses', 'plazo en meses', 'plazo original', 'plazo del credito', 'plazo contratado', 'plazo dias', 'plazo en dias', 'term', 'term months', 'loan term', 'tenor', 'meses', 'numero de meses', 'no meses'],
 };
 
@@ -383,7 +401,7 @@ function valueSampleScore(target: StandardLoanField, values: any[]): number {
 
 function headerHeuristicScore(target: StandardLoanField, norm: string): number {
   if (!norm) return 0;
-  const looksMonetary = /(capital|interes|saldo|monto|importe|pesos|balance|principal|cartera|condonacion|moratori|cobrad|generad|pagad|devengad|ordinari)/.test(norm);
+  const looksMonetary = /(capital|interes|saldo|monto|importe|pesos|balance|principal|cartera|condonacion|moratori|cobrad|generad|pagad|devengad|ordinari)|(^| )(mxn|mxp|usd|eur|dolares)( |$)/.test(norm);
   // "Condonación de Intereses", "Intereses Moratorios Cobrados" are amounts, not a rate; "Saldo vencido" is the overdue part, not the balance.
   const interestAmount = /(condonacion|cobrad|generad|moratori|vigente|vencid|devengad|pagad|por cobrar|acumulad)/.test(norm);
   const overdueAmount = /(vencid|mora|moros|condonacion|cobrad|pagad|historic|interes)/.test(norm) && !/capital/.test(norm);
@@ -457,13 +475,15 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
   const capitalVigente = forced.outstanding_balance ? undefined : normalized.find(h => !used.has(h.header) && /capital.*vigente/.test(h.norm) && !/interes/.test(h.norm))?.header;
   const capitalVencido = forced.outstanding_balance ? undefined : normalized.find(h => !used.has(h.header) && /capital.*(vencid|moros|mosor)/.test(h.norm) && !/interes/.test(h.norm))?.header;
   const installmentHeader = normalized.find(h => !used.has(h.header) && /^(renta|pago|mensualidad|cuota|amortizacion)( mensual| periodic[oa])?( con iva| sin iva)?$|^renta mensual|^pago mensual|^mensualidad/.test(h.norm))?.header;
-  const overdueAmountHeader = normalized.find(h => !used.has(h.header) && /^(monto|saldo|importe) (en )?(mora|vencid[oa])$/.test(h.norm))?.header;
+  // Monto exigible no pagado: corrección del analista primero; si no, encabezados inequívocos.
+  const overdueAmountHeader = forced.overdue_amount
+    || normalized.find(h => !used.has(h.header) && (/^(monto|saldo|importe|adeudo) (en )?(mora|vencid[oa]|exigible|atrasad[oa])( total)?$|^capital exigible$/.test(h.norm) || /^(past due|overdue) amount$|^amount (past due|overdue)$/.test(h.norm)))?.header;
 
   const hasCompleteBalance = normalized.some(h => !used.has(h.header) && /^(saldo (total|insoluto|actual|capital)|outstanding( balance)?|principal balance)( |$)/.test(h.norm) && !/(vencid|moros|vigente|interes)/.test(h.norm));
 
   const targetOrder: StandardLoanField[] = [
     'days_overdue', 'outstanding_balance', 'amount', 'interest_rate', 'start_date', 'end_date', 'term_months',
-    'loan_id', 'client', 'loan_status', 'loan_type', 'purpose', 'currency', 'industry', 'state', 'file_date',
+    'loan_id', 'client', 'entity', 'loan_status', 'loan_type', 'purpose', 'currency', 'industry', 'state', 'file_date',
   ];
 
   for (const target of targetOrder) {
@@ -521,6 +541,9 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
           const sample = values.filter(v => v !== null && v !== undefined && String(v).trim() !== '').slice(0, 50);
           const mostlyNumeric = sample.length > 0 && sample.filter(v => /^[\d.,\s-]+$/.test(String(v))).length / sample.length >= 0.9;
           if (idLike) clientAdjust -= 60;
+          // Pocos valores que se repiten (SCX/RDF) son la sociedad del grupo, no el acreditado: otra columna con nombres gana.
+          const names = new Set(sample.map(v => normalize(v)));
+          if (/(razon social|sociedad)/.test(h.norm) && sample.length >= 5 && names.size <= 12 && names.size / sample.length <= 0.6) clientAdjust -= 30;
           if (mostlyNumeric) clientAdjust -= 40;
           if (idLike || mostlyNumeric) idFallbackScore = headerScore.score + valueScore;
         }
@@ -536,7 +559,14 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
         const amountAsDate = (target === 'start_date' || target === 'end_date') && /(comision|monto|importe|saldo|tasa|tir|interes|iva|capital|pago mensual|renta)/.test(h.norm) && !/fecha/.test(h.norm) ? -1000 : 0;
         // "Plazo (días)" es la duración del crédito, no los días de atraso.
         const termAsDpd = target === 'days_overdue' && /(plazo|term|duracion|vigencia)/.test(h.norm) && !/(atras|mora|vencid|dpd)/.test(h.norm) ? -1000 : 0;
-        return { ...h, score: headerScore.score + valueScore + clientAdjust + cutoffAsLoanDate + paidAsAmount + paymentAsLoanDate + unnamedDate + amountAsDate + termAsDpd, headerScore, valueScore, idFallbackScore };
+        // Un campo numérico (saldo, monto, días) nunca es una columna de texto: "On / off balance" (ON/OFF) no es el saldo.
+        const filled = values.filter(v => v !== null && v !== undefined && String(v).trim() !== '').slice(0, 200);
+        const textAsNumber = (target === 'outstanding_balance' || target === 'amount' || target === 'days_overdue') && filled.length > 0
+          && filled.map(parseNumber).filter(v => v !== null).length / filled.length < 0.1 ? -1000 : 0;
+        // Sociedad: pocas sociedades que se repiten (SCX/RDF), no un nombre distinto por renglón.
+        const distinct = new Set(filled.map(v => normalize(v))).size;
+        const entityNotGroup = target === 'entity' && (!filled.length || distinct > 12 || distinct >= filled.length || distinct / filled.length > 0.6) ? -1000 : 0;
+        return { ...h, score: headerScore.score + valueScore + clientAdjust + cutoffAsLoanDate + paidAsAmount + paymentAsLoanDate + unnamedDate + amountAsDate + termAsDpd + textAsNumber + entityNotGroup, headerScore, valueScore, idFallbackScore };
       })
       .filter(h => h.score >= 30)
       .sort((a, b) => b.score - a.score);
@@ -728,10 +758,13 @@ export function standardizeLoanTape(rows: any[], fileName?: string, overrides: M
       currency: get('currency') ? String(get('currency')).trim() : 'MXN',
       industry: get('industry') ? String(get('industry')).trim() : null,
       purpose: get('purpose') ? String(get('purpose')).trim() : null,
+      entity: get('entity') ? String(get('entity')).trim() : null,
       term_months: termFromValue(get('term_months'), mapping.term_months || ''),
       state: get('state') ? String(get('state')).trim() : null,
       rate_base: rateBaseValue(row, headers),
       file_date: rowFileDate,
+      // Exigible no pagado: columna explícita; si el archivo separa capital vigente / vencido, el capital vencido.
+      overdue_amount: overdueAmount !== null ? Math.max(0, overdueAmount) : capitalVigente && capitalVencido && capitalB !== null ? Math.max(0, capitalB) : null,
     };
   // Un renglón es crédito solo si trae algo que lo identifique (ID, cliente) o un saldo. Fórmulas copiadas hacia abajo
   // ("Meses", "Segmentación") dejaban filas fantasma; un renglón con SOLO un monto (sin ID, cliente ni saldo) es un
@@ -1323,10 +1356,12 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
   const dpd = latestIsSummary ? [] : dpdDistribution(latest);
   const total = sum(latest);
   const previousTotal = previousRows.length ? sum(previousRows) : null;
-  const loanCount = latestIsSummary ? null : new Set(latest.map(r => r.loan_id).filter(Boolean)).size;
+  // Sin columna de ID (Capital X oct-26) cada renglón es un crédito: contar renglones, no IDs (si no, "0 créditos").
+  const idCount = (rs: StandardLoan[]) => new Set(rs.map(r => r.loan_id).filter(Boolean)).size || rs.length;
+  const loanCount = latestIsSummary ? null : idCount(latest);
   const latestPeriod = latest[0]?.file_date || null;
-  const registrosLatest = new Set(analysisRows.filter(r => r.file_date === latestPeriod).map(r => r.loan_id).filter(Boolean)).size;
-  const previousLoanCount = previousRows.length ? new Set(previousRows.map(r => r.loan_id).filter(Boolean)).size : null;
+  const registrosLatest = idCount(analysisRows.filter(r => r.file_date === latestPeriod));
+  const previousLoanCount = previousRows.length ? idCount(previousRows) : null;
   const clientCount = latestIsSummary ? null : new Set(latest.map(r => r.client).filter(Boolean)).size;
   const previousClientCount = previousRows.length ? new Set(previousRows.map(r => r.client).filter(Boolean)).size : null;
   const validation = validate(selectedRows);
@@ -1335,6 +1370,7 @@ export function analyzeLoanTapesLocally(tapes: LoanTape_DB[], selectedTapeId?: s
     by_loan_type: loanTypeProfile(latest),
     by_state: summaryBuckets(selectedSummary?.by_state, total).length ? summaryBuckets(selectedSummary?.by_state, total) : groupBy(latest, 'state', 20),
     by_industry: groupBy(latest, 'industry', 20),
+    by_entity: groupBy(latest, 'entity', 20),
     buckets_outstanding: buckets(latest, 'outstanding_balance'),
     buckets_amount: buckets(latest, 'amount'),
   };

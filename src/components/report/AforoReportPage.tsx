@@ -3,6 +3,9 @@ import { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Cell, LabelList 
 import type { Client, Covenant_DB } from '../../db/index';
 import { aforoHeadroom, aforoRequirementLabel, aforoRowTape, defaultAforoTerms, loadAforo, parseRequiredRatio, type AforoCut, type AforoResult, type AforoStore } from '../../lib/aforo';
 import { computeAforoForPeriod } from '../../lib/aforoPeriodRules';
+import { withLiveDebt } from '../../lib/aforoDebt';
+import type { FacilityDisposition } from '../../lib/facilityLife';
+import { db } from '../../db/index';
 import { aforoCovenantForFacility } from '../../lib/aforoFacilities';
 import { aforoObservedRatio, hasEvaluatedAforo } from '../../lib/aforoMonitoring';
 import { monthLabel } from '../../lib/aforoTimeline';
@@ -47,6 +50,15 @@ function Tile({ label, value, note, tone }: { label: string; value: string; note
 
 export default function AforoReportPage({ client, covenants, transactionId, facilityName, monitoringPeriod, history, includeDetails, mode, onReady }: Props) {
   const [store, setStore] = useState<AforoStore | null>(null);
+  // La deuda de cada corte se toma de las disposiciones y pagos vigentes (aforoDebt D4), igual que en la pestaña Aforo.
+  const [dispositions, setDispositions] = useState<FacilityDisposition[] | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (!transactionId) return;
+    void db.getClientSetting<Record<string, FacilityDisposition[]>>(client.id, `finmonitor_transaction_dispositions_${client.id}`, {})
+      .then(map => { if (active) setDispositions(map?.[transactionId] || []); }).catch(() => { if (active) setDispositions([]); });
+    return () => { active = false; };
+  }, [client.id, transactionId]);
   useEffect(() => {
     let active = true;
     onReady?.(false);
@@ -63,8 +75,8 @@ export default function AforoReportPage({ client, covenants, transactionId, faci
       .filter(c => c.transactionId === transactionId && c.cutoff.slice(0, 7) <= monitoringPeriod && c.tapeSnapshot)
       .sort((a, b) => a.cutoff.localeCompare(b.cutoff))
       .slice(-12)
-      .map(cut => ({ cut, result: computeAforoForPeriod(cut.pledged && book ? { ...cut, pledged: book } : cut, terms, [], covenant, cut.covenantGate) }));
-  }, [store, transactionId, covenant, monitoringPeriod]);
+      .map(saved => { const cut = withLiveDebt(saved, dispositions); return { cut, result: computeAforoForPeriod(cut.pledged && book ? { ...cut, pledged: book } : cut, terms, [], covenant, cut.covenantGate) }; });
+  }, [store, transactionId, covenant, monitoringPeriod, dispositions]);
 
   const last = evaluated.at(-1);
   const fallback = useMemo(() => history.filter(h => hasEvaluatedAforo(h) && h.month.slice(0, 7) <= monitoringPeriod).sort((a, b) => a.month.localeCompare(b.month)).slice(-12), [history, monitoringPeriod]);

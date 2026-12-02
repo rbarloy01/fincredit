@@ -42,3 +42,15 @@ export function facilityDebtAt(dispositions: FacilityDisposition[] | undefined, 
   if (!lines.length) return { debt: null, lines, warnings: [...warnings, `No hay disposiciones con fecha al ${cutoff} o antes.`] };
   return { debt: lines.reduce((s, l) => s + l.balance, 0), lines: lines.sort((a, b) => a.date.localeCompare(b.date)), warnings };
 }
+
+// D4. La deuda de un corte calculada desde disposiciones se mantiene viva: si después se capturan pagos o se corrige una
+//     disposición, el corte toma el saldo actual a su fecha (antes quedaba congelado con la deuda del día en que se
+//     calculó: Red Girasol mostraba $52M en todos los meses aunque ya había pagos de capital registrados).
+export function withLiveDebt<T extends { cutoff: string; debtBalance: number; debtSource?: 'disposiciones' | 'manual'; debtLines?: AforoDebtLine[] }>(cut: T, dispositions: FacilityDisposition[] | null | undefined): T {
+  // También en cortes con reporte del fiduciario: el saldo de la deuda es el de las disposiciones y pagos capturados
+  // (regla del usuario 2026-11-25: el saldo del fiduciario no siempre trae el pago del mes).
+  if (cut.debtSource !== 'disposiciones' || !dispositions?.length) return cut;
+  const live = facilityDebtAt(dispositions, cut.cutoff);
+  if (live.debt === null || live.debt <= 0 || Math.abs(live.debt - cut.debtBalance) < 0.5) return cut;
+  return { ...cut, debtBalance: live.debt, debtLines: live.lines };
+}

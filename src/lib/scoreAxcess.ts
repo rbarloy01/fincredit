@@ -318,3 +318,33 @@ export function formatIndicator(fmt: IndicatorFmt, v: number | null): string {
   if (fmt === 'bin') return v >= 1 ? 'Sí' : 'No';
   return String(Math.round(v));
 }
+
+// ── Simulación y factores de alza (pantalla interactiva) ─────────────────────────────────────────────────────────────────
+// Simular = recalcular el corte con valores hipotéticos usando EXACTAMENTE el mismo cálculo (se inyectan como capturas
+// vigentes desde el mes del corte; nada se guarda).
+export function simulateCut(cutoff: string, inp: ScoreInputs, overrides: Record<string, number>): Omit<CutScore, 'perspective'> {
+  if (!Object.keys(overrides).length) return scoreCut(cutoff, inp);
+  const base = inp.manual || emptyManualStore();
+  const month = cutoff.slice(0, 7);
+  const values = { ...base.values };
+  Object.entries(overrides).forEach(([id, value]) => { values[id] = [...(values[id] || []).filter(e => e.month !== month), { month, value, note: 'Simulación' }]; });
+  return scoreCut(cutoff, { ...inp, manual: { ...base, values } });
+}
+
+// Metodología §4: para el siguiente escalón, el cambio mínimo de UN indicador (el resto constante). Los 4 más alcanzables.
+export function upgradeFactors(cut: Pick<CutScore, 'total' | 'indicators'>, limit = 4): Array<{ id: string; name: string; fmt: IndicatorFmt; from: number; to: number; nextRating: string; scoreChange: number }> {
+  if (cut.total === null) return [];
+  const next = [...RATING_SCALE].reverse().find(([min]) => min > (cut.total as number) + 1e-9);
+  if (!next) return [];
+  const need = next[0] - (cut.total as number);
+  return cut.indicators
+    .filter(i => i.value !== null && Number.isFinite(i.value) && i.score !== null && i.effectiveWeight > 0 && i.def.fmt !== 'bin')
+    .map(i => {
+      const ds = need / i.effectiveWeight;
+      if ((i.score as number) + ds > 10) return null;
+      return { id: i.def.id, name: i.def.name, fmt: i.def.fmt, from: i.value as number, to: (i.value as number) - ds * (i.def.a1 - i.def.a10) / 9, nextRating: next[1], scoreChange: ds };
+    })
+    .filter((x): x is NonNullable<typeof x> => !!x)
+    .sort((a, b) => a.scoreChange - b.scoreChange)
+    .slice(0, limit);
+}

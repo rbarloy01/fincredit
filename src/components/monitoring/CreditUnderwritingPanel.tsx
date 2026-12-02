@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { isClientMonitored } from '../../lib/clientStatus';
 import { Client, Covenant_DB, FinancialStatement_DB, LoanTape_DB, Transaction } from '../../db/index';
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, Brain, CheckCircle, Circle, FileClock, Gauge, Landmark, Lock, Minus, ShieldCheck, FileSpreadsheet, Scale, TrendingUp } from 'lucide-react';
-import { evaluateCovenantAuto, isPercentCovenant, resolveCovenantThreshold, standardRatios } from '../../lib/financialMetrics';
+import { evaluateCovenantAuto, isPercentCovenant, NM_CAPITAL_NEGATIVO, resolveCovenantThreshold, standardRatios } from '../../lib/financialMetrics';
 import { predictCreditRisk, CREDIT_RISK_DISCLAIMER } from '../../lib/creditRiskModel';
 import { forecastCovenants } from '../../lib/covenantForecastModel';
 import { loanTapePeriodDate, sortLoanTapesByPeriod, storedAnalysisFor } from '../../lib/loanTapeAnalytics';
@@ -459,7 +459,7 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
                       <p className="font-black text-slate-800">{row.label}</p>
                       <p className="text-[10px] text-slate-400 font-mono">{row.formula}</p>
                     </td>
-                    <td className="px-4 py-3 text-right font-mono font-black text-slate-900">{compactNumber(row.value)}</td>
+                    <td className={`px-4 py-3 text-right font-mono font-black ${row.notMeaningful ? 'text-rose-700' : 'text-slate-900'}`}>{row.notMeaningful ? NM_CAPITAL_NEGATIVO : compactNumber(row.value)}</td>
                     <td className="px-4 py-3 text-right font-mono text-slate-500">{compactNumber(row.previous)}</td>
                     <td className="px-4 py-3 text-right">
                       <span className="inline-flex items-center justify-end gap-1 font-mono font-black text-slate-700">
@@ -717,7 +717,7 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
             {latestRatios.slice(0, 6).map(r => (
               <div key={r.key} className="flex justify-between text-sm border-b border-slate-100 py-2">
                 <span className="text-slate-500 font-bold">{r.label}</span>
-                <span className="font-mono font-black text-slate-900">{r.value === null ? 'N/A' : r.value.toLocaleString('es-MX', { maximumFractionDigits: 4 })}</span>
+                <span className={`font-mono font-black ${r.notMeaningful ? 'text-rose-700' : 'text-slate-900'}`}>{r.notMeaningful ? NM_CAPITAL_NEGATIVO : r.value === null ? 'N/A' : r.value.toLocaleString('es-MX', { maximumFractionDigits: 4 })}</span>
               </div>
             ))}
             {latestRatios.length === 0 && <p className="text-sm text-slate-400">Sin EFF aprobado/cargado.</p>}
