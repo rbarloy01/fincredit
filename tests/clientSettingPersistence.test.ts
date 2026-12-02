@@ -16,7 +16,7 @@ test('un ajuste sólo actualiza la caché tras persistir; un fallo no borra el r
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) } });
     globalThis.fetch = (async (input, init) => {
       const url = String(input), method = init?.method || 'GET';
-      methods.push(method);
+      methods.push(`${method} ${url.split('?')[0]}`);
       assert.ok(url.startsWith('http://localhost/rest/v1/'));
       if (url.includes('/client_settings')) {
         if (method === 'GET') return Response.json([]);
@@ -34,7 +34,9 @@ test('un ajuste sólo actualiza la caché tras persistir; un fallo no borra el r
       if (scenario.succeeds) await save; else await assert.rejects(save, /Guardado rechazado/);
       assert.deepEqual(JSON.parse(values.get('clave::cliente')!), scenario.succeeds ? { actual: true } : { anterior: true });
       if (scenario.succeeds && !scenario.primaryOk) assert.deepEqual(await db.getClientSetting('cliente', 'clave', {}), { actual: true });
-      assert.ok(!methods.includes('DELETE'));
+      // El respaldo nunca se borra; la fila vieja de client_settings sí, para que la lectura no devuelva el valor anterior.
+      assert.ok(!methods.some(m => m.startsWith('DELETE') && m.includes('/custom_fields')));
+      if (!scenario.primaryOk && scenario.backupOk) assert.ok(methods.some(m => m.startsWith('DELETE') && m.includes('/client_settings')));
     } finally {
       globalThis.fetch = originalFetch;
       if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor); else Reflect.deleteProperty(globalThis, 'localStorage');

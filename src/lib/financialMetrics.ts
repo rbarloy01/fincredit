@@ -284,7 +284,7 @@ function trigramSimilarity(a: string, b: string): number {
 
 // Normalized views of a statement's line items, computed once per rawLineItems array
 // (WeakMap: released with the statement). Alias lists are likewise prepared once.
-interface PreparedItem { value: number; n: string; words: Set<string>; section: string; type: string; misc: boolean; digits: string }
+interface PreparedItem { value: number; n: string; words: Set<string>; section: string; parent: string; type: string; misc: boolean; digits: string }
 const preparedItemsCache = new WeakMap<object, PreparedItem[]>();
 function preparedItems(stmt: FinancialStatement_DB): PreparedItem[] {
   const items = rawLineItems(stmt);
@@ -292,7 +292,7 @@ function preparedItems(stmt: FinancialStatement_DB): PreparedItem[] {
   if (cached) return cached;
   const prepared = items.map(item => {
     const n = norm(item.name);
-    return { value: item.value, n, words: wordSet(item.name), section: norm(item.sectionPath || ''), type: item.statementType || 'otro', misc: hasMiscellaneousPrefix(n), digits: n.replace(/\D/g, '') };
+    return { value: item.value, n, words: wordSet(item.name), section: norm(item.sectionPath || ''), parent: norm((item as any).parent || ''), type: item.statementType || 'otro', misc: hasMiscellaneousPrefix(n), digits: n.replace(/\D/g, '') };
   });
   preparedItemsCache.set(items, prepared);
   return prepared;
@@ -330,18 +330,20 @@ function hasMiscellaneousPrefix(value: string): boolean {
 // findRaw depends only on the line items + alias list + types, so its result is cached
 // per rawLineItems array (getMetric re-asks the same lookups via recursive metrics).
 const findRawCache = new WeakMap<object, Map<string, number | null>>();
-function findRaw(stmt: FinancialStatement_DB, names: string[], types?: string[], exclude?: RegExp): number | null {
+// `parentExclude` descarta renglones cuyo padre (o ruta de sección) coincide: "Préstamos bancarios" bajo "Pasivo a largo
+// plazo" no es fondeo de corto plazo aunque su nombre no diga el plazo (6K Leasing).
+function findRaw(stmt: FinancialStatement_DB, names: string[], types?: string[], exclude?: RegExp, parentExclude?: RegExp): number | null {
   const items = rawLineItems(stmt);
   let perStmt = findRawCache.get(items);
   if (!perStmt) { perStmt = new Map(); findRawCache.set(items, perStmt); }
-  const key = `${names.join('\u0001')}\u0002${types ? types.join(',') : '*'}\u0002${exclude ? exclude.source : ''}`;
+  const key = `${names.join('\u0001')}\u0002${types ? types.join(',') : '*'}\u0002${exclude ? exclude.source : ''}\u0002${parentExclude ? parentExclude.source : ''}`;
   if (perStmt.has(key)) return perStmt.get(key) as number | null;
-  const result = findRawUncached(stmt, names, types, exclude);
+  const result = findRawUncached(stmt, names, types, exclude, parentExclude);
   perStmt.set(key, result);
   return result;
 }
 
-function findRawUncached(stmt: FinancialStatement_DB, names: string[], types?: string[], exclude?: RegExp): number | null {
+function findRawUncached(stmt: FinancialStatement_DB, names: string[], types?: string[], exclude?: RegExp, parentExclude?: RegExp): number | null {
   const aliases = preparedAliases(names);
   let best: { value: number; score: number } | null = null;
   preparedItems(stmt).forEach((item, itemIndex) => {
@@ -349,6 +351,8 @@ function findRawUncached(stmt: FinancialStatement_DB, names: string[], types?: s
     const typeOk = !types || types.includes(item.type);
     if (!typeOk) return;
     if (exclude && exclude.test(item.n)) return;
+    // Si el nombre dice el plazo, manda el nombre (Liquidez Corporativa: "De largo plazo" extraído bajo "A corto plazo").
+    if (parentExclude && !/plazo|circulante|corriente/.test(item.n) && parentExclude.test(`${item.parent}|${item.section}`)) return;
     const itemIsMiscellaneous = item.misc;
     const itemDigits = item.digits;
     aliases.forEach(alias => {
@@ -495,6 +499,15 @@ const LONG_TERM_RE = /largoplazo|nocirculante|nocorriente/;
 const NOT_FUNDING = '^(?!.*(prestamo|banc|fondeo|fondos|deuda|financiamiento|certificado|obligacion|pasivoconcosto|credito|pagare|emision|bursatil))';
 const ST_EXCLUDE_RE = new RegExp(`${NOT_FUNDING}|largoplazo|nocirculante|nocorriente|activo`);
 const LT_EXCLUDE_RE = new RegExp(`${NOT_FUNDING}|cortoplazo|circulante|corriente|activo`);
+// El plazo también lo da el padre: un préstamo bajo "Pasivo a largo plazo" no es de corto plazo y viceversa.
+const LT_PARENT_RE = /largoplazo|nocirculante|nocorriente/;
+const ST_PARENT_RE = /cortoplazo|(?<!no)circulante|(?<!no)corriente/;
+// "Préstamos bancarios" sin plazo en el nombre: el plazo lo da el padre (se exige que lo diga).
+const GENERIC_BANK_LOANS = ['prestamos bancarios', 'creditos bancarios', 'prestamos de instituciones financieras', 'prestamos bancarios y de otros organismos'];
+const GENERIC_BANK_LOANS_EXCLUDE_RE = /^(?!.*(prestamo|credito))|intereses|activo|cartera|total|plazo|circulante|corriente|porcion/;
+// Resultado de operación: el renglón debe hablar de operación (o EBIT/EBITDA) y no ser un gasto ni la utilidad neta. El
+// match aproximado tomaba "Gastos de operación" o "Utilidad o (pérdida) neta" cuando faltaba el renglón (Fisurja).
+const OPERATING_RESULT_EXCLUDE_RE = /^(?!.*(operac|operc|operativ|ebit))|gasto|costo|ingreso|egreso|otros|comision|perdidaneta|utilidadneta|resultadoneto/;
 const PARTIAL_TOTAL_RE = /cortoplazo|largoplazo|circulante|corriente|fijo|diferido|nomonetario|menos/;
 const INCOME_LINE_RE = /ingreso|ganad|cobrad|productosfinancieros/;
 const OTHER_FUNDING_RE = /inversionista|mutuo|pagare|certificadosbursatiles|pasivosbursatiles|obligacionesemitidas|obligacionessubordinadas|emisiondedeuda|prestamosdesocios|prestamosdeaccionistas|prestamosderelacionadas|fondeoprivado|deudaprivada/;
@@ -532,6 +545,15 @@ function tapeReconcilesWithStatement(stmt: FinancialStatement_DB): boolean {
   return gap === null || Math.abs(gap) <= TAPE_MAX_BALANCE_GAP || tapeIsOffBalanceManaged(gap);
 }
 
+// Sin renglón de resultado de operación, el resultado antes de impuestos es el de operación solo si el estado no trae
+// partidas fuera de la operación entre ambos (otros productos/gastos no operativos, participación en subsidiarias).
+function pretaxAsOperatingResult(stmt: FinancialStatement_DB): number | null {
+  const er = rawLineItems(stmt).filter(i => (i.statementType || 'otro') === 'estado_resultados');
+  if (!er.length) return null;
+  if (er.some(i => { const n = norm(i.name); return /participacion|otros(productos|gastos|ingresos|egresos|resultados)|nooperativ/.test(n) && !/operac/.test(n) && typeof i.value === 'number' && i.value !== 0; })) return null;
+  return findRawRequiringSubstring(stmt, ['resultado antes de impuestos', 'utilidad antes de impuestos', 'resultado antes de isr', 'utilidad antes de isr'], ['estado_resultados']);
+}
+
 export function getMetric(stmt: FinancialStatement_DB, key: string): number | null {
   return financialCalculationValue(stmt, key, () => getMetricUncached(stmt, key));
 }
@@ -565,11 +587,11 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
     // risk-adjusted one. This metric has no legitimate unadjusted fallback
     // (unlike adjustedOperatingIncome below), so require "ajustad" literally.
     case 'adjustedFinancialMargin': return firstValue(findRawRequiringSubstring(stmt, ['margen financiero ajustado', ...metricAliases('adjustedFinancialMargin')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedFinancialMargin'));
-    case 'adjustedOperatingIncome': return firstValue(raw(['utilidad o perdida de operacion', 'utilidad o pérdida de operación', 'utilidad de operacion', 'utilidad operativa ajustada', 'utilidad operacion ajustada', 'utilidad de operacion ajustada', 'resultado de operacion', ...metricAliases('adjustedOperatingIncome')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedOperatingIncome'));
+    case 'adjustedOperatingIncome': return firstValue(findRaw(stmt, ['utilidad o perdida de operacion', 'utilidad o pérdida de operación', 'utilidad de operacion', 'utilidad operativa ajustada', 'utilidad operacion ajustada', 'utilidad de operacion ajustada', 'resultado de operacion', ...metricAliases('adjustedOperatingIncome')], ['estado_resultados'], OPERATING_RESULT_EXCLUDE_RE), findConsolidatedMetricValue(stmt, 'adjustedOperatingIncome'), pretaxAsOperatingResult(stmt));
     case 'adminSellingOperatingExpenses': return absoluteValue(firstValue(raw(['gastos de operacion total', 'gastos de operación total', 'gastos de operacion (total)', 'gastos de administracion venta y operacion', 'gastos adm venta opn', 'gastos administrativos', 'gastos de operacion', ...metricAliases('adminSellingOperatingExpenses')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adminSellingOperatingExpenses'),
       // "Gastos generales" solo si no hay otra cuenta de gasto operativo: en unos estados es el total (Pro Mujer, Besta) y en otros una parte (Fondo Monei).
       findRawRequiringSubstring(stmt, ['gastos generales'], ['estado_resultados'])));
-    case 'ebitda': return firstValue(nz(m.ebitda), findConsolidatedMetricValue(stmt, 'ebitda'), raw(['ebitda', ...metricAliases('ebitda')], ['estado_resultados']), raw(['utilidad operacion', 'utilidad de operacion', 'resultado de operacion', 'utilidad antes de intereses'], ['estado_resultados']));
+    case 'ebitda': return firstValue(nz(m.ebitda), findConsolidatedMetricValue(stmt, 'ebitda'), findRaw(stmt, ['ebitda', ...metricAliases('ebitda')], ['estado_resultados'], OPERATING_RESULT_EXCLUDE_RE), findRaw(stmt, ['utilidad operacion', 'utilidad de operacion', 'resultado de operacion', 'utilidad antes de intereses'], ['estado_resultados'], OPERATING_RESULT_EXCLUDE_RE), pretaxAsOperatingResult(stmt));
     // Regla: el gasto financiero nunca es un renglón de ingreso ("Ingresos por intereses", "Intereses ganados"): el alias
     // genérico "intereses" lo tomaba (Pro Mujer: gasto financiero = 115.7M de ingresos).
     case 'interestExpense': {
@@ -598,8 +620,8 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
       const fallbackIsLiabilities = fallback !== null && liabilities !== null && Math.abs(Math.abs(fallback) - liabilities) < 1;
       return firstValue(debt, fallbackIsLiabilities ? null : fallback);
     }
-    case 'banksFundsShortTerm': return firstValue(findRaw(stmt, ['prestamos total corto plazo', 'préstamos total corto plazo', 'prestamos (total corto plazo)', 'prestamos corto plazo', 'préstamos corto plazo', 'bancos y fondos corto plazo', 'bancos y fondos cp', 'fondeo corto plazo', 'prestamos bancarios y de otros organismos de corto plazo', 'prestamos interbancarios y de otros organismos de corto plazo', ...metricAliases('banksFundsShortTerm')], ['balance_general'], ST_EXCLUDE_RE), findConsolidatedMetricValue(stmt, 'banksFundsShortTerm'));
-    case 'banksFundsLongTerm': return firstValue(findRaw(stmt, ['prestamos total largo plazo', 'préstamos total largo plazo', 'prestamos (total largo plazo)', 'prestamos largo plazo', 'préstamos largo plazo', 'bancos y fondos largo plazo', 'bancos y fondos lp', 'fondeo largo plazo', 'prestamos bancarios y de otros organismos de largo plazo', 'prestamos interbancarios y de otros organismos de largo plazo', ...metricAliases('banksFundsLongTerm')], ['balance_general'], LT_EXCLUDE_RE), findConsolidatedMetricValue(stmt, 'banksFundsLongTerm'));
+    case 'banksFundsShortTerm': return firstValue(findRaw(stmt, ['prestamos total corto plazo', 'préstamos total corto plazo', 'prestamos (total corto plazo)', 'prestamos corto plazo', 'préstamos corto plazo', 'bancos y fondos corto plazo', 'bancos y fondos cp', 'fondeo corto plazo', 'prestamos bancarios y de otros organismos de corto plazo', 'prestamos interbancarios y de otros organismos de corto plazo', ...metricAliases('banksFundsShortTerm')], ['balance_general'], ST_EXCLUDE_RE, LT_PARENT_RE), findConsolidatedMetricValue(stmt, 'banksFundsShortTerm'), findRaw(stmt, GENERIC_BANK_LOANS, ['balance_general'], GENERIC_BANK_LOANS_EXCLUDE_RE, /^(?!.*(cortoplazo|(?<!no)circulante|(?<!no)corriente))/));
+    case 'banksFundsLongTerm': return firstValue(findRaw(stmt, ['prestamos total largo plazo', 'préstamos total largo plazo', 'prestamos (total largo plazo)', 'prestamos largo plazo', 'préstamos largo plazo', 'bancos y fondos largo plazo', 'bancos y fondos lp', 'fondeo largo plazo', 'prestamos bancarios y de otros organismos de largo plazo', 'prestamos interbancarios y de otros organismos de largo plazo', ...metricAliases('banksFundsLongTerm')], ['balance_general'], LT_EXCLUDE_RE, ST_PARENT_RE), findConsolidatedMetricValue(stmt, 'banksFundsLongTerm'), findRaw(stmt, GENERIC_BANK_LOANS, ['balance_general'], GENERIC_BANK_LOANS_EXCLUDE_RE, /^(?!.*(largoplazo|nocirculante|nocorriente))/));
     case 'totalLiabilities': return firstValue(findRaw(stmt, ['total de pasivo', 'total, de pasivo', 'total pasivo', 'suma del pasivo', 'pasivo total', ...metricAliases('totalLiabilities')], ['balance_general'], PARTIAL_TOTAL_RE), findConsolidatedMetricValue(stmt, 'totalLiabilities'), getMetric(stmt, 'totalDebt'));
     // Un resumen con activo cero no sustituye el renglón del balance.
     case 'totalAssets': return firstValue(nz(m.totalAssets), findRaw(stmt, ['total activo', 'activos totales', 'suma del activo', ...metricAliases('totalAssets')], ['balance_general'], PARTIAL_TOTAL_RE), findConsolidatedMetricValue(stmt, 'totalAssets'));
@@ -620,7 +642,10 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
     case 'cash': return firstValue(findConsolidatedMetricValue(stmt, 'cash'), raw(['efectivo', 'bancos', 'equivalentes de efectivo', ...metricAliases('cash')], ['balance_general']));
     case 'availableInvestments': return firstValue(raw(['inversiones temporales', 'inversiones disponibles', 'inversiones en valores', 'inversiones no comprometidas', ...metricAliases('availableInvestments')], ['balance_general']), findConsolidatedMetricValue(stmt, 'availableInvestments'));
     case 'loanPortfolio': return firstValue(raw(['total cartera de credito', 'cartera de credito subtotal', 'cartera de credito (subtotal)', 'cartera de credito total', 'cartera de credito', 'cartera vigente', 'creditos vigentes', ...metricAliases('loanPortfolio')], ['balance_general']), findConsolidatedMetricValue(stmt, 'loanPortfolio'));
-    case 'netPortfolio': return firstValue(raw(['cartera de credito neto', 'cartera de credito, neto', 'cartera neta', 'cartera de credito neta', ...metricAliases('netPortfolio')], ['balance_general']), findConsolidatedMetricValue(stmt, 'netPortfolio'), subtractValues(getMetric(stmt, 'managedPortfolio'), getMetric(stmt, 'loanLossReserves')));
+    // El renglón debe decir "neta/neto": el match aproximado tomaba "Total cartera de crédito" (bruta) en Ideaconv.
+    case 'netPortfolio': return firstValue(findRaw(stmt, ['cartera de credito neto', 'cartera de credito, neto', 'cartera neta', 'cartera de credito neta', ...metricAliases('netPortfolio')], ['balance_general'], /^(?!.*net[oa])/), findConsolidatedMetricValue(stmt, 'netPortfolio'),
+      // Sin renglón de estimación en el balance, la neta es la cartera total (no hay reserva que restar).
+      subtractValues(getMetric(stmt, 'managedPortfolio'), getMetric(stmt, 'loanLossReserves') ?? 0));
     case 'managedPortfolio': return firstValue(raw(['cartera administrada', 'cartera total administrada', 'portafolio administrado', 'total cartera de credito', 'total, cartera de credito', ...metricAliases('managedPortfolio')], ['balance_general']), getMetric(stmt, 'loanPortfolio'), findConsolidatedMetricValue(stmt, 'managedPortfolio'));
     // "Etapa 3" se busca literal: el match aproximado de findRaw confunde "etapa 3" con "etapa 1" y tomaba la cartera
     // vigente completa como vencida (100%). Si el estado trae etapas pero ninguna 3, la cartera vencida es 0.
@@ -840,14 +865,37 @@ export function monthlyFlowValue(stmt: FinancialStatement_DB, siblings: Financia
 // Los indicadores con el capital en el numerador (capital/activo, ICAP) sí muestran su valor negativo.
 export const NM_CAPITAL_NEGATIVO = 'NM · capital negativo';
 export const NM_CAPITAL_NEGATIVO_DETAIL = 'capital contable ≤ 0 (más pasivo que activo); el cociente sobre capital no es interpretable';
-export function formulaDividesByNegativeEquity(formula: string, stmt: FinancialStatement_DB): boolean {
+const EQUITY_REF_RE = /^ref:(month:)?(equity$|account:balance_general::.*(capital|patrimonio|utilidades|resultado de ejercicios|resultados acumulados))/i;
+// Divisores de una expresión (un token o un paréntesis completo después de "/") que contienen cuentas de capital.
+function equityDenominators(tokens: string[]): string[][] {
+  const out: string[][] = [];
+  tokens.forEach((t, i) => {
+    if (t !== '/') return;
+    let den: string[] = [];
+    if (tokens[i + 1] === '(') {
+      let depth = 0;
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        if (tokens[j] === '(') depth += 1;
+        if (tokens[j] === ')') depth -= 1;
+        if (depth === 0) { den = tokens.slice(i + 2, j); break; }
+      }
+    } else if (tokens[i + 1]) den = [tokens[i + 1]];
+    if (den.some(x => EQUITY_REF_RE.test(x))) out.push(den);
+  });
+  return out;
+}
+
+export function formulaDividesByNegativeEquity(formula: string, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): boolean {
   const f = (formula || '').trim();
   let dividesByEquity = false;
   if (f.startsWith('ratio:')) dividesByEquity = f.slice('ratio:'.length).split('/')[1]?.trim() === 'equity';
   else if (f.startsWith('expr:')) {
     try {
       const tokens = JSON.parse(f.slice('expr:'.length)) as string[];
-      dividesByEquity = tokens.some((t, i) => t === '/' && tokens[i + 1] === 'ref:equity');
+      if (tokens.some((t, i) => t === '/' && tokens[i + 1] === 'ref:equity')) dividesByEquity = true;
+      // Capital armado con cuentas ("Total pasivo ÷ (capital social + utilidades − CxC)", Sotiderc): si el divisor usa
+      // cuentas de capital y da ≤ 0, el índice no se puede interpretar aunque el capital contable total sea positivo.
+      else return equityDenominators(tokens).some(den => { const v = evaluateExpressionTokens(den, stmt, siblings); return v !== null && v <= 0; });
     } catch { dividesByEquity = false; }
   } else {
     const plain = f.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
@@ -1023,7 +1071,7 @@ function evaluateCovenantBase(cov: Covenant_DB, stmt: FinancialStatement_DB, sib
   const formula = cov.formula;
   const hasLimit = cov.operator !== 'none' && resolveCovenantThreshold(cov) !== null;
   // Capital contable ≤ 0 en el divisor: NM. Con umbral es incumplimiento (quiebra técnica), sin umbral solo se señala.
-  if (formulaDividesByNegativeEquity(formula, stmt)) {
+  if (formulaDividesByNegativeEquity(formula, stmt, siblings)) {
     return { value: null, status: cov.monitoringPaused ? 'pausado' : hasLimit ? 'incumple' : 'sin_dato', formula, notMeaningful: 'capital_negativo' };
   }
   const standardKey = hasLimit ? null : annualizedStandardKey(formula);

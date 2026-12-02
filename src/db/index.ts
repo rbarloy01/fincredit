@@ -1158,11 +1158,18 @@ export const db = {
     )]));
   },
 
+  // Regla (2026-12-01): un guardado que falla en client_settings (p. ej. tiempo agotado con un valor de varios MB) no puede
+  // dejar el valor viejo ahí: getClientSetting lo lee primero e ignoraba el respaldo en custom_fields, así que el cambio se
+  // perdía sin aviso (aforo de Red Girasol). Se reintenta una vez; si sigue fallando, se guarda el respaldo, se borra la fila
+  // vieja para que la lectura caiga al respaldo y, si eso tampoco se puede, se avisa y se lanza el error.
   async setClientSetting<T>(clientId: string, key: string, value: T): Promise<void> {
-    const { error } = await supabase
+    const upsert = () => supabase
       .from('client_settings')
       .upsert({ client_id: clientId, key, value, updated_at: new Date().toISOString() }, { onConflict: 'client_id,key' });
+    let { error } = await upsert();
+    if (error) ({ error } = await upsert());
     if (error) {
+      console.warn('setClientSetting: client_settings falló, se usa el respaldo', key, error.message);
       // Actualizar el respaldo existente: borrar antes de insertar podía perder el ajuste anterior.
       const existing = await supabase.from('custom_fields').select('id').eq('client_id', clientId).eq('label', `__setting:${key}`).maybeSingle();
       const row = { client_id: clientId, label: `__setting:${key}`, value: JSON.stringify(value), field_type: 'setting' };
@@ -1172,6 +1179,12 @@ export const db = {
       if (legacy.error) {
         if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('finmonitor-setting-save-failed'));
         err('setClientSetting', legacy.error);
+      }
+      // El respaldo ya quedó guardado; si la fila vieja no se puede borrar (tabla caída), se avisa en pantalla.
+      const stale = await supabase.from('client_settings').delete().eq('client_id', clientId).eq('key', key);
+      if (stale.error) {
+        console.warn('setClientSetting: no se pudo borrar el valor anterior de client_settings', key, stale.error.message);
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('finmonitor-setting-save-failed'));
       }
     }
     try { localStorage.setItem(`${key}::${clientId}`, JSON.stringify(value)); } catch {}
