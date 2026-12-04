@@ -2275,13 +2275,12 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         {financialCovenants.length > 0 && blockVisible('financialCovenants') && (
           <div style={{ marginBottom: 24, width: '100%', ...blockStyle('financialCovenants') }}>
             <h3 style={{ fontSize: 12, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#0066E6', margin: '0 0 6px 0' }}>Indicadores Financieros</h3>
-            <p style={{ fontSize: 9, color: '#64748b', margin: '0 0 10px 0' }}>
-              {!covenantCutPeriod
-                ? 'Sin estados financieros cargados hasta el periodo del reporte; los indicadores aparecen sin dato.'
-                : covenantCutPeriod === monitoringPeriod
-                  ? `Corte evaluado: ${periodLabel(covenantCutPeriod)}. Requerido = límite vigente en ese corte.`
-                  : `Último estado financiero: ${periodLabel(covenantCutPeriod)} (el reporte es de ${periodLabel(monitoringPeriod)}); los indicadores se muestran a partir de ese corte. Requerido = límite vigente en ese corte.`}
-            </p>
+            {/* Sin nota de corte (pedido del usuario 2026-12-04); solo se avisa cuando no hay estados financieros. */}
+            {!covenantCutPeriod && (
+              <p style={{ fontSize: 9, color: '#64748b', margin: '0 0 10px 0' }}>
+                Sin estados financieros cargados hasta el periodo del reporte; los indicadores aparecen sin dato.
+              </p>
+            )}
             {covenantFrequencyGroups.map(group => (
               <div key={group.frequency} style={{ marginBottom: 12 }}>
                 {covenantFrequencyGroups.length > 1 && (
