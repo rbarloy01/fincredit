@@ -554,6 +554,20 @@ function pretaxAsOperatingResult(stmt: FinancialStatement_DB): number | null {
   return findRawRequiringSubstring(stmt, ['resultado antes de impuestos', 'utilidad antes de impuestos', 'resultado antes de isr', 'utilidad antes de isr'], ['estado_resultados']);
 }
 
+// Margen financiero ajustado sin renglón propio: solo si el ER trae la estimación preventiva como renglón (aunque sea 0),
+// para no sustituir el margen sin ajustar por el ajustado. Margen = renglón "Margen financiero" (no "por intermediación"
+// ni "ajustado"); si no existe, ingresos por intereses − gastos por intereses. (Factor Cargo, Flieben, Ideaconv.)
+function derivedAdjustedFinancialMargin(stmt: FinancialStatement_DB): number | null {
+  const er = rawLineItems(stmt).filter(i => (i.statementType || 'otro') === 'estado_resultados' && typeof i.value === 'number');
+  const provision = er.find(i => { const n = norm(i.name); return /estimacionpreventiva|estimacionparariesgo|reservapreventiva|costoderiesgo/.test(n) && !/^(utilidad|resultado|total|margen|perdida)/.test(n); });
+  if (!provision) return null;
+  const marginLine = er.find(i => { const n = norm(i.name); return /^margenfinanciero$|^totalmargenfinanciero$|^margenfinanciero(neto|bruto)?$/.test(n); });
+  const income = getMetric(stmt, 'interestIncome'), expense = getMetric(stmt, 'interestExpense');
+  const margin = marginLine ? (marginLine.value as number) : income !== null && expense !== null ? income - Math.abs(expense) : null;
+  if (margin === null) return null;
+  return margin - Math.abs(provision.value as number);
+}
+
 export function getMetric(stmt: FinancialStatement_DB, key: string): number | null {
   return financialCalculationValue(stmt, key, () => getMetricUncached(stmt, key));
 }
@@ -586,7 +600,7 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
     // threshold) — silently substituting the unadjusted margin for the
     // risk-adjusted one. This metric has no legitimate unadjusted fallback
     // (unlike adjustedOperatingIncome below), so require "ajustad" literally.
-    case 'adjustedFinancialMargin': return firstValue(findRawRequiringSubstring(stmt, ['margen financiero ajustado', ...metricAliases('adjustedFinancialMargin')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedFinancialMargin'));
+    case 'adjustedFinancialMargin': return firstValue(findRawRequiringSubstring(stmt, ['margen financiero ajustado', 'resultado financiero ajustado', 'margen ajustado por riesgo', ...metricAliases('adjustedFinancialMargin')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adjustedFinancialMargin'), derivedAdjustedFinancialMargin(stmt));
     case 'adjustedOperatingIncome': return firstValue(findRaw(stmt, ['utilidad o perdida de operacion', 'utilidad o pérdida de operación', 'utilidad de operacion', 'utilidad operativa ajustada', 'utilidad operacion ajustada', 'utilidad de operacion ajustada', 'resultado de operacion', ...metricAliases('adjustedOperatingIncome')], ['estado_resultados'], OPERATING_RESULT_EXCLUDE_RE), findConsolidatedMetricValue(stmt, 'adjustedOperatingIncome'), pretaxAsOperatingResult(stmt));
     case 'adminSellingOperatingExpenses': return absoluteValue(firstValue(raw(['gastos de operacion total', 'gastos de operación total', 'gastos de operacion (total)', 'gastos de administracion venta y operacion', 'gastos adm venta opn', 'gastos administrativos', 'gastos de operacion', ...metricAliases('adminSellingOperatingExpenses')], ['estado_resultados']), findConsolidatedMetricValue(stmt, 'adminSellingOperatingExpenses'),
       // "Gastos generales" solo si no hay otra cuenta de gasto operativo: en unos estados es el total (Pro Mujer, Besta) y en otros una parte (Fondo Monei).

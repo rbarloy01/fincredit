@@ -68,3 +68,28 @@ test('Sotiderc: capital ajustado con cuentas que da ≤ 0 marca NM · capital ne
   assert.equal(r2.notMeaningful, undefined);
   assert.ok(Math.abs((r2.value as number) - 300 / 70) < 1e-9);
 });
+
+test('margen financiero ajustado: margen − estimación del ER cuando no hay renglón ajustado (Factor Cargo)', () => {
+  const s = stmt([
+    ['Ingresos por intereses', 2_286_815.34, 'estado_resultados', 'Margen financiero'],
+    ['Gastos por intereses', -1_362_805.82, 'estado_resultados', 'Margen financiero'],
+    ['Margen financiero', 924_009.52, 'estado_resultados', 'Resultado de la operación'],
+    ['Utilidad antes de costo de riesgo e impuestos', 447_569.98, 'estado_resultados', 'Resultado neto'],
+    ['Estimación preventiva para riesgos crediticios (costo de riesgo)', -107_480.32, 'estado_resultados', 'Resultado neto'],
+  ]);
+  assert.ok(Math.abs((getMetric(s, 'adjustedFinancialMargin') as number) - 816_529.2) < 0.01);
+});
+
+test('margen financiero ajustado: sin renglón de estimación no se sustituye por el margen sin ajustar', () => {
+  const s = stmt([
+    ['Ingresos por intereses', 100, 'estado_resultados', 'Margen financiero'],
+    ['Gastos por intereses', -40, 'estado_resultados', 'Margen financiero'],
+    ['Margen financiero', 60, 'estado_resultados'],
+  ]);
+  assert.equal(getMetric(s, 'adjustedFinancialMargin'), null);
+});
+
+test('margen financiero ajustado: "Resultado financiero ajustado por riesgos crediticios" (Sotiderc)', () => {
+  const s = stmt([['Resultado financiero ajustado por riesgos crediticios', 3_329_042, 'estado_resultados']]);
+  assert.equal(getMetric(s, 'adjustedFinancialMargin'), 3_329_042);
+});
