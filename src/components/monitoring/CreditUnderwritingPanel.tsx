@@ -137,9 +137,14 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
   const latestRatios = latestStatement ? standardRatios(latestStatement, sortedStatements) : [];
   const previousRatios = previousStatement ? standardRatios(previousStatement, sortedStatements) : [];
   const ratioRows = latestRatios.map(ratio => {
-    const previous = previousRatios.find(item => item.key === ratio.key)?.value ?? null;
+    const prevRatio = previousRatios.find(item => item.key === ratio.key);
+    const previous = prevRatio?.value ?? null;
     const delta = ratio.value !== null && previous !== null ? ratio.value - previous : null;
-    return { ...ratio, previous, delta };
+    // Comparabilidad: si un insumo sale del loan tape en un periodo y del estado financiero en el otro, el cambio no es
+    // directamente comparable y se dice.
+    const origin = (sources?: string[]) => (sources || []).map(src => (src.split(' · ')[1] || '').startsWith('loan tape') ? 'tape' : 'eeff').join('|');
+    const sourceChanged = previous !== null && ratio.value !== null && origin(ratio.sources) !== origin(prevRatio?.sources);
+    return { ...ratio, previous, delta, sourceChanged };
   });
   const covenantResults = covenants.filter(c => c.type === 'financial').map(c => { const r = evaluateCovenantAuto(c, sortedStatements); return { covenant: c, ...r, status: (isClientMonitored(client) ? r.status : 'pausado') as typeof r.status }; });
   const monitored = isClientMonitored(client);
@@ -458,6 +463,14 @@ const CreditUnderwritingPanel: React.FC<Props> = ({ client, transactions, statem
                     <td className="px-4 py-3">
                       <p className="font-black text-slate-800">{row.label}</p>
                       <p className="text-[10px] text-slate-400 font-mono">{row.formula}</p>
+                      {row.warning && <p className="text-[10px] font-bold text-rose-700 mt-0.5">{row.warning}</p>}
+                      {row.sourceChanged && <p className="text-[10px] font-bold text-amber-700 mt-0.5">Fuente distinta al periodo anterior (loan tape vs estado financiero): el cambio no es directamente comparable.</p>}
+                      {!!row.sources?.length && (
+                        <details className="mt-0.5">
+                          <summary className="text-[10px] font-bold text-slate-500 cursor-pointer">De dónde sale</summary>
+                          <ul className="mt-1 space-y-0.5">{row.sources.map(src => <li key={src} className="text-[10px] text-slate-500">{src}</li>)}</ul>
+                        </details>
+                      )}
                     </td>
                     <td className={`px-4 py-3 text-right font-mono font-black ${row.notMeaningful ? 'text-rose-700' : 'text-slate-900'}`}>{row.notMeaningful ? NM_CAPITAL_NEGATIVO : compactNumber(row.value)}</td>
                     <td className="px-4 py-3 text-right font-mono text-slate-500">{compactNumber(row.previous)}</td>

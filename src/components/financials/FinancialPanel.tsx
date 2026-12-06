@@ -1253,6 +1253,15 @@ const FinancialPanel: React.FC<Props> = ({ clientId, clientName, session, aiSett
                 {r.missing.length > 0 && (
                   <p className="text-[10px] font-bold text-amber-700 mt-1">Falta: {r.missing.join(', ')}</p>
                 )}
+                {r.warning && <p className="text-[10px] font-bold text-rose-700 mt-1">{r.warning}</p>}
+                {!!r.sources?.length && (
+                  <details className="mt-1">
+                    <summary className="text-[10px] font-bold text-slate-500 cursor-pointer">De dónde sale</summary>
+                    <ul className="mt-1 space-y-0.5">
+                      {r.sources.map(src => <li key={src} className="text-[10px] text-slate-500">{src}</li>)}
+                    </ul>
+                  </details>
+                )}
               </div>
             ))}
           </div>

@@ -45,6 +45,10 @@ export interface RatioResult {
   missing: string[];
   // El dato existe pero el cociente no se puede leer (capital contable ≤ 0): se muestra "NM · capital negativo", no "sin dato".
   notMeaningful?: 'capital_negativo';
+  // Trazabilidad: de dónde sale cada insumo ("Cartera vencida = 4.70 M · renglón «Cartera vencida» (balance)").
+  sources?: string[];
+  // Regla lógica violada (fuera de rango o inconsistente con el balance): el valor se muestra con "⚠ revisar".
+  warning?: string;
 }
 
 export interface CovenantPeriodPerformance {
@@ -464,6 +468,22 @@ function stagedPortfolioItems(stmt: FinancialStatement_DB, stage: '1' | '2' | '3
   );
 }
 
+function stageValue(stmt: FinancialStatement_DB, stage: '1' | '2' | '3'): number | null {
+  const items = stagedPortfolioItems(stmt, stage).filter(i => !/estimacion|reserva|interes|deterioro/.test(norm(i.name)));
+  if (!items.length) return null;
+  const total = items.find(i => norm(i.name).includes('total'));
+  if (total) return total.value as number;
+  const names = new Set(items.map(i => i.name));
+  return items.filter(i => !names.has((i as any).parent)).reduce((a, i) => a + (i.value as number), 0);
+}
+function stagedStageValues(stmt: FinancialStatement_DB): number[] {
+  return (['1', '2', '3'] as const).map(st => stageValue(stmt, st)).filter((v): v is number => v !== null);
+}
+function stagedPortfolioTotal(stmt: FinancialStatement_DB): number | null {
+  const values = stagedStageValues(stmt);
+  return values.length >= 2 ? values.reduce((a, v) => a + v, 0) : null;
+}
+
 function stage3Portfolio(stmt: FinancialStatement_DB): number | null {
   const items = stagedPortfolioItems(stmt, '3');
   if (!items.length) return null;
@@ -485,6 +505,7 @@ function hasStagedPortfolio(stmt: FinancialStatement_DB): boolean {
   return stagedPortfolioItems(stmt, '1').length > 0 || stagedPortfolioItems(stmt, '2').length > 0;
 }
 
+const FLOW_METRIC_KEYS = new Set(['revenue', 'interestIncome', 'feeIncome', 'coreBusinessIncome', 'interestExpense', 'netIncome', 'ebitda', 'adminSellingOperatingExpenses', 'adjustedFinancialMargin', 'adjustedOperatingIncome', 'financialMargin', 'operatingIncome', 'pretaxIncome', 'provisions', 'loanLossProvisions', 'depreciation', 'taxes', 'cogs', 'operatingExpenses', 'grossProfit']);
 const ABSOLUTE_KEYS = new Set(['interestExpense', 'adminSellingOperatingExpenses', 'loanLossReserves']);
 
 // Reglas de deuda (2026-10-12, carga de acreditadas desde Drive):
@@ -510,6 +531,8 @@ const GENERIC_BANK_LOANS_EXCLUDE_RE = /^(?!.*(prestamo|credito))|intereses|activ
 const OPERATING_RESULT_EXCLUDE_RE = /^(?!.*(operac|operc|operativ|ebit))|gasto|costo|ingreso|egreso|otros|comision|perdidaneta|utilidadneta|resultadoneto/;
 const PARTIAL_TOTAL_RE = /cortoplazo|largoplazo|circulante|corriente|fijo|diferido|nomonetario|menos/;
 const INCOME_LINE_RE = /ingreso|ganad|cobrad|productosfinancieros/;
+// Gasto financiero: nunca un renglón de ingreso (intereses moratorios, a favor, de inversión). (Astro Capital jun-26.)
+const INTEREST_EXPENSE_EXCLUDE_RE = /ingreso|ganad|cobrad|productosfinancieros|moratori|afavor|inversion(?!ista)/;
 const OTHER_FUNDING_RE = /inversionista|mutuo|pagare|certificadosbursatiles|pasivosbursatiles|obligacionesemitidas|obligacionessubordinadas|emisiondedeuda|prestamosdesocios|prestamosdeaccionistas|prestamosderelacionadas|fondeoprivado|deudaprivada/;
 
 // Fondeo no bancario: suma de las cuentas de detalle del balance que lo identifican (sin subtotales que ya las incluyen).
@@ -545,6 +568,52 @@ function tapeReconcilesWithStatement(stmt: FinancialStatement_DB): boolean {
   return gap === null || Math.abs(gap) <= TAPE_MAX_BALANCE_GAP || tapeIsOffBalanceManaged(gap);
 }
 
+// Arrendadoras: ingresos de arrendamiento (puro y financiero) y comisiones cobradas, como renglones de detalle del ER.
+// Se suman todos los renglones hoja ("Ingresos arrendamiento puro" + "Ingresos arrendamiento financiero"); los que cuelgan
+// de un renglón de intereses ya están en ingresos por intereses y no se vuelven a sumar. (Finerik, 6K Leasing.)
+function erLeaves(stmt: FinancialStatement_DB) {
+  const er = rawLineItems(stmt).filter(i => (i.statementType || 'otro') === 'estado_resultados' && typeof i.value === 'number');
+  const parents = new Set(er.map(i => (i as any).parent).filter(Boolean));
+  return er.filter(i => !parents.has(i.name));
+}
+function leaseIncomeLines(stmt: FinancialStatement_DB): number | null {
+  const hits = erLeaves(stmt).filter(i => {
+    const n = norm(i.name), parent = norm((i as any).parent || '');
+    return /^(ingresos?|rentas?)(por|de|del)?(arrendamiento|rentas?)|^ingresos?(por|de)?(arrendamiento|rentas?)/.test(n)
+      && !/comision|costo|gasto|descuento|activofijo|interes/.test(n) && !/interes|egreso|gasto|costo/.test(parent);
+  });
+  return hits.length ? hits.reduce((a, i) => a + (i.value as number), 0) : findRawRequiringSubstring(stmt, ['ingresos por renta', 'ingresos por arrendamiento'], ['estado_resultados']);
+}
+// Varios renglones hoja "Ingresos por intereses …" (de crédito, de arrendamiento capitalizable, crédito Pyme, FISO):
+// se suman todos; tomar solo el primero subestimaba ingresos y rendimiento de cartera (Peón Leasing dic-25).
+function interestIncomeLeaves(stmt: FinancialStatement_DB): number | null {
+  const hits = erLeaves(stmt).filter(i => /^ingresos?porinteres|^interesescobrad/.test(norm(i.name)) && !/total|suma|bancari|inversion|casadebolsa|valores|report|otros/.test(norm(i.name)));
+  return hits.length > 1 ? hits.reduce((a, i) => a + Math.abs(i.value as number), 0) : null;
+}
+// Intereses cobrados sin el nombre "ingresos por intereses": renglones hoja del ER que empiezan con "intereses" y están
+// en el bloque de ingresos ("Intereses (ingresos)", "Intereses ordinarios" + "moratorios" bajo Total ingresos,
+// "Intereses devengados a favor"). Nunca intereses a cargo, de fondeo, a inversionistas ni rendimientos de inversiones.
+function earnedInterestLines(stmt: FinancialStatement_DB): number | null {
+  const hits = erLeaves(stmt).filter(i => {
+    const n = norm(i.name), parent = norm((i as any).parent || '');
+    if (!/^intereses?/.test(n) || /cargo|pagad|fondeo|inversionista|financiamiento|bancari|casadebolsa|inversion|gasto|costo/.test(n)) return false;
+    return (/ingreso/.test(parent) && !/egreso|gasto|costo/.test(parent)) || /afavor|ingreso|ordinari|moratori|cobrad/.test(n);
+  });
+  if (!hits.length) return null;
+  const total = hits.reduce((a, i) => a + Math.abs(i.value as number), 0);
+  // Solo si los intereses son el ingreso principal (≥ 50% del mayor renglón de ingreso del ER): en una empresa comercial
+  // "Intereses a favor" son rendimientos bancarios, y tomar solo "Intereses moratorios" dejaría fuera los ordinarios.
+  const biggest = Math.max(0, ...erLeaves(stmt).filter(i => (i.value as number) > 0 && !/^(total|suma|utilidad|resultado|margen|perdida|gastos?|costos?)/.test(norm(i.name))).map(i => i.value as number));
+  return total >= 0.5 * biggest ? total : null;
+}
+function earnedCommissionLines(stmt: FinancialStatement_DB): number | null {
+  const hits = erLeaves(stmt).filter(i => {
+    const n = norm(i.name), parent = norm((i as any).parent || '');
+    return /^comision/.test(n) && !/pagad|cargo|bancari/.test(n) && /ingreso/.test(parent) && !/egreso|gasto|costo/.test(parent);
+  });
+  return hits.length ? hits.reduce((a, i) => a + Math.abs(i.value as number), 0) : null;
+}
+
 // Sin renglón de resultado de operación, el resultado antes de impuestos es el de operación solo si el estado no trae
 // partidas fuera de la operación entre ambos (otros productos/gastos no operativos, participación en subsidiarias).
 function pretaxAsOperatingResult(stmt: FinancialStatement_DB): number | null {
@@ -576,7 +645,10 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
   // Referencias de loan tape: solo el tape del mismo corte, sin respaldo del estado financiero ni correcciones de cuentas.
   if (key.startsWith(TAPE_REF_PREFIX)) return tapeRefValue(stmt.clientId, stmt.periodDate, key);
   // Corrección del analista para este cliente ("el capital contable es la cuenta X"): manda sobre todo lo automático.
-  const corrected = feedbackValue(stmt.clientId, rawLineItems(stmt), key);
+  // Solo renglones del estado que corresponde a la métrica: un renglón del balance y otro del ER con el mismo nombre
+  // ("Estimación de pérdidas crediticias esperadas") se sumaban (Pro Mujer dic-25).
+  const wantType = FLOW_METRIC_KEYS.has(key) ? 'estado_resultados' : 'balance_general';
+  const corrected = feedbackValue(stmt.clientId, rawLineItems(stmt).filter(i => { const t = i.statementType || 'otro'; return t === wantType || (t !== 'balance_general' && t !== 'estado_resultados'); }), key);
   if (corrected !== null) return ABSOLUTE_KEYS.has(key) ? Math.abs(corrected) : corrected;
   if (key === 'adjustedFinancialMargin') {
     // Solo el concepto exacto y único definido por este cliente sustituye la detección de cuentas.
@@ -590,10 +662,10 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
   const raw = (names: string[], types?: string[]) => findRaw(stmt, names, types);
   switch (key) {
     case 'revenue': return firstValue(nz(m.revenue), findConsolidatedMetricValue(stmt, 'revenue'), raw(['ingresos', 'ventas', ...metricAliases('revenue')], ['estado_resultados']));
-    case 'interestIncome': return firstValue(findConsolidatedMetricValue(stmt, 'interestIncome'), findRawRequiringSubstring(stmt, ['ingresos por intereses', 'intereses cobrados', 'ingreso por interes', ...metricAliases('interestIncome')], ['estado_resultados']));
+    case 'interestIncome': return firstValue(interestIncomeLeaves(stmt), findConsolidatedMetricValue(stmt, 'interestIncome'), findRawRequiringSubstring(stmt, ['ingresos por intereses', 'intereses cobrados', 'ingreso por interes', ...metricAliases('interestIncome')], ['estado_resultados']), earnedInterestLines(stmt));
     case 'feeIncome': return firstValue(findConsolidatedMetricValue(stmt, 'feeIncome'), findRawRequiringSubstring(stmt, ['ingresos por comisiones', 'comisiones cobradas', 'ingreso por comision', ...metricAliases('feeIncome')], ['estado_resultados']));
     // Arrendadoras: el ingreso principal es la renta, no los intereses; sin sumarla, los márgenes salen en cientos de %.
-    case 'coreBusinessIncome': return firstValue(findConsolidatedMetricValue(stmt, 'coreBusinessIncome'), addValues(getMetric(stmt, 'interestIncome'), getMetric(stmt, 'feeIncome'), findRawRequiringSubstring(stmt, ['ingresos por renta', 'ingresos por arrendamiento'], ['estado_resultados'])), getMetric(stmt, 'revenue'));
+    case 'coreBusinessIncome': return firstValue(findConsolidatedMetricValue(stmt, 'coreBusinessIncome'), (getMetric(stmt, 'interestIncome') !== null ? addValues(getMetric(stmt, 'interestIncome'), firstValue(getMetric(stmt, 'feeIncome'), earnedCommissionLines(stmt)), leaseIncomeLines(stmt)) : addValues(getMetric(stmt, 'feeIncome'), findRawRequiringSubstring(stmt, ['ingresos por renta', 'ingresos por arrendamiento'], ['estado_resultados']))), getMetric(stmt, 'revenue'));
     // Even the full alias "margen financiero ajustado" fuzzy-matches a plain
     // "Margen Financiero" line via findRaw's reverseContains/wordMatch tiers
     // (dropping just the word "ajustado" still clears their ~60% coverage
@@ -610,7 +682,7 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
     // genérico "intereses" lo tomaba (Pro Mujer: gasto financiero = 115.7M de ingresos).
     case 'interestExpense': {
       const notIncome = (v: number | null) => (v !== null && Math.abs(v) > 0 && Math.abs(v) === Math.abs(getMetric(stmt, 'interestIncome') ?? NaN) ? null : v);
-      return absoluteValue(firstValue(nz(m.interestExpense), findRaw(stmt, ['gastos por intereses', 'gasto por intereses', 'gasto por interes neto', 'gasto financiero', 'intereses pagados', 'intereses devengados', 'resultado integral de financiamiento', ...metricAliases('interestExpense')], ['estado_resultados'], INCOME_LINE_RE), notIncome(findConsolidatedMetricValue(stmt, 'interestExpense'))));
+      return absoluteValue(firstValue(nz(m.interestExpense), findRaw(stmt, ['gastos por intereses', 'gasto por intereses', 'gasto por interes neto', 'gasto financiero', 'intereses pagados', 'intereses devengados', 'resultado integral de financiamiento', ...metricAliases('interestExpense')], ['estado_resultados'], INTEREST_EXPENSE_EXCLUDE_RE), notIncome(findConsolidatedMetricValue(stmt, 'interestExpense'))));
     }
     case 'netIncome': return firstValue(nz(m.netIncome), findConsolidatedMetricValue(stmt, 'netIncome'), raw(['utilidad neta', 'resultado neto', 'utilidad o perdida', 'utilidad (o perdida)', 'perdida del ejercicio', ...metricAliases('netIncome')], ['estado_resultados']));
     // Literal: el match aproximado confundía "activo a corto plazo" con "total activo" (razón corriente = 15x en arrendadoras sin clasificación).
@@ -655,7 +727,13 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
     }
     case 'cash': return firstValue(findConsolidatedMetricValue(stmt, 'cash'), raw(['efectivo', 'bancos', 'equivalentes de efectivo', ...metricAliases('cash')], ['balance_general']));
     case 'availableInvestments': return firstValue(raw(['inversiones temporales', 'inversiones disponibles', 'inversiones en valores', 'inversiones no comprometidas', ...metricAliases('availableInvestments')], ['balance_general']), findConsolidatedMetricValue(stmt, 'availableInvestments'));
-    case 'loanPortfolio': return firstValue(raw(['total cartera de credito', 'cartera de credito subtotal', 'cartera de credito (subtotal)', 'cartera de credito total', 'cartera de credito', 'cartera vigente', 'creditos vigentes', ...metricAliases('loanPortfolio')], ['balance_general']), findConsolidatedMetricValue(stmt, 'loanPortfolio'));
+    case 'loanPortfolio': {
+      const found = firstValue(raw(['total cartera de credito', 'cartera de credito subtotal', 'cartera de credito (subtotal)', 'cartera de credito total', 'cartera de credito', 'cartera vigente', 'creditos vigentes', ...metricAliases('loanPortfolio')], ['balance_general']), findConsolidatedMetricValue(stmt, 'loanPortfolio'));
+      // Sin renglón total y con cartera por etapas, el match caía en "Cartera etapa 1" y dejaba fuera etapas 2 y 3
+      // (Astro Capital dic-25): la cartera es la suma de las etapas.
+      const staged = stagedPortfolioTotal(stmt);
+      return staged !== null && (found === null || stagedStageValues(stmt).some(v => Math.abs(v - found) < 1)) ? staged : found;
+    }
     // El renglón debe decir "neta/neto": el match aproximado tomaba "Total cartera de crédito" (bruta) en Ideaconv.
     case 'netPortfolio': return firstValue(findRaw(stmt, ['cartera de credito neto', 'cartera de credito, neto', 'cartera neta', 'cartera de credito neta', ...metricAliases('netPortfolio')], ['balance_general'], /^(?!.*net[oa])/), findConsolidatedMetricValue(stmt, 'netPortfolio'),
       // Sin renglón de estimación en el balance, la neta es la cartera total (no hay reserva que restar).
@@ -664,7 +742,7 @@ function getMetricUncached(stmt: FinancialStatement_DB, key: string): number | n
     // "Etapa 3" se busca literal: el match aproximado de findRaw confunde "etapa 3" con "etapa 1" y tomaba la cartera
     // vigente completa como vencida (100%). Si el estado trae etapas pero ninguna 3, la cartera vencida es 0.
     case 'pastDuePortfolio': return firstValue(stage3Portfolio(stmt), overduePortfolio(stmt), findConsolidatedMetricValue(stmt, 'pastDuePortfolio'), hasStagedPortfolio(stmt) ? 0 : null);
-    case 'loanLossReserves': return absoluteValue(firstValue(raw(['estimacion de cuentas incobrables', 'estimacion preventiva para riesgos crediticios', 'estimacion preventiva', 'reservas crediticias', 'reserva para perdidas crediticias', ...metricAliases('loanLossReserves')], ['balance_general']), findConsolidatedMetricValue(stmt, 'loanLossReserves')));
+    case 'loanLossReserves': return absoluteValue(firstValue(raw(['estimacion de cuentas incobrables', 'estimacion preventiva para riesgos crediticios', 'estimacion preventiva', 'reservas crediticias', 'reserva para perdidas crediticias', 'estimacion de perdidas crediticias esperadas', 'estimacion para perdidas crediticias esperadas', 'perdidas crediticias esperadas', ...metricAliases('loanLossReserves')], ['balance_general']), findConsolidatedMetricValue(stmt, 'loanLossReserves')));
     // Arrendadoras: los bienes en arrendamiento son activo productivo (generan la renta), igual que la cartera.
     case 'productiveAssets': return firstValue(findConsolidatedMetricValue(stmt, 'productiveAssets'), addValues(getMetric(stmt, 'cash'), getMetric(stmt, 'availableInvestments'), getMetric(stmt, 'loanPortfolio'), findRawRequiringSubstring(stmt, ['bienes en arrendamiento', 'activos en arrendamiento', 'equipo en arrendamiento'], ['balance_general'])));
     default: {
@@ -729,6 +807,89 @@ export function incomeSpan(stmt: FinancialStatement_DB, siblings: FinancialState
   return { months: month, basis: 'acumulado ene→mes (supuesto)' };
 }
 
+// ── Trazabilidad de métricas ────────────────────────────────────────────────────────────────────────────────────────
+export const METRIC_LABELS: Record<string, string> = {
+  revenue: 'Ingresos', ebitda: 'EBITDA', adjustedFinancialMargin: 'Margen financiero ajustado', coreBusinessIncome: 'Ingresos core',
+  adjustedOperatingIncome: 'Utilidad operativa ajustada', netIncome: 'Utilidad neta', adminSellingOperatingExpenses: 'Gastos adm., venta y operación',
+  totalDebt: 'Deuda con costo', interestExpense: 'Gasto financiero', interestIncome: 'Ingresos por intereses', currentAssets: 'Activo corriente',
+  currentLiabilities: 'Pasivo corriente', totalAssets: 'Activos totales', totalLiabilities: 'Total pasivo', equity: 'Capital contable',
+  netPortfolio: 'Cartera neta', managedPortfolio: 'Cartera administrada', loanPortfolio: 'Cartera de crédito', pastDuePortfolio: 'Cartera vencida',
+  pastDue30Portfolio: 'Cartera con atraso 30+', loanLossReserves: 'Estimación preventiva', productiveAssets: 'Activos productivos',
+  cash: 'Bancos', availableInvestments: 'Inversiones disponibles',
+};
+const DERIVED_METRIC_NOTES: Record<string, string> = {
+  netPortfolio: 'calculada: cartera − estimación preventiva',
+  adjustedFinancialMargin: 'calculado: margen financiero (o intereses cobrados − pagados) − estimación preventiva del ER',
+  coreBusinessIncome: 'calculado: ingresos por intereses + comisiones cobradas + ingresos por arrendamiento',
+  interestIncome: 'suma de los renglones de ingresos por intereses del ER',
+  totalDebt: 'suma de pasivos con costo: bancos y fondos (corto + largo plazo) y otro fondeo',
+  productiveAssets: 'suma: bancos + inversiones disponibles + cartera + bienes en arrendamiento',
+  loanPortfolio: 'suma de la cartera por etapas (1 + 2 + 3)',
+  managedPortfolio: 'cartera de crédito del balance',
+  pastDuePortfolio: 'cartera etapa 3 / vencida del balance',
+  adjustedOperatingIncome: 'resultado antes de impuestos (el ER no trae partidas fuera de la operación)',
+  equity: 'activo total − pasivo total',
+  ebitda: 'utilidad de operación',
+};
+const STATEMENT_LABEL: Record<string, string> = { balance_general: 'balance', estado_resultados: 'ER', flujo_efectivo: 'flujo' };
+const compactMillions = (v: number) => `${(v / 1e6).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} M`;
+
+// De dónde sale el valor de una métrica en este estado: corrección del analista, loan tape del corte, el renglón del
+// documento con ese valor, o la regla de cálculo. Nunca cambia el valor; solo lo explica.
+export function explainMetric(stmt: FinancialStatement_DB, key: string): string | null {
+  const value = getMetric(stmt, key);
+  if (value === null) return null;
+  if (key.startsWith(TAPE_REF_PREFIX)) return 'loan tape del corte';
+  const chosen = accountFeedbackFor(stmt.clientId)?.[key];
+  if (chosen?.length && feedbackValue(stmt.clientId, rawLineItems(stmt), key) !== null) return `cuentas elegidas por el analista: ${chosen.join(' + ')}`;
+  const fromTape = tapeMetric(stmt.clientId, stmt.periodDate, key);
+  if (fromTape !== null && Math.abs(fromTape - value) < 1) {
+    const tape = tapePointForPeriod(stmt.clientId, stmt.periodDate);
+    return `loan tape (corte ${tape?.cutoff || stmt.periodDate}${tape ? `, ${tape.loans.toLocaleString('es-MX')} créditos` : ''})`;
+  }
+  const line = rawLineItems(stmt).find(i => typeof i.value === 'number' && Math.abs(Math.abs(i.value) - Math.abs(value)) < 1);
+  if (line) return `renglón «${line.name}» (${STATEMENT_LABEL[line.statementType || ''] || 'documento'})`;
+  return DERIVED_METRIC_NOTES[key] || 'calculado a partir de varios renglones';
+}
+
+function metricSources(stmt: FinancialStatement_DB, keys: string[]): string[] {
+  return keys.map(k => {
+    const v = getMetric(stmt, k);
+    return v === null ? `${METRIC_LABELS[k] || k}: sin dato` : `${METRIC_LABELS[k] || k} = ${compactMillions(v)} · ${explainMetric(stmt, k)}`;
+  });
+}
+
+// Reglas lógicas: un indicador fuera de su rango posible o que contradice el balance se marca para revisar. No son
+// covenants ni umbrales de crédito; solo detectan insumos mal identificados (p. ej. deuda incompleta → costo de fondeo 400%).
+const pct = (v: number) => `${(v * 100).toFixed(2)}%`;
+function ratioWarning(key: string, value: number | null, ctx: { pastDue: number | null; managed: number | null; totalDebt: number | null; liabilities: number | null; assets: number | null; equity: number | null; pastDueRatio: number | null }): string | undefined {
+  const checks: string[] = [];
+  if (ctx.assets && ctx.liabilities !== null && ctx.equity !== null && Math.abs(ctx.assets - (ctx.liabilities + ctx.equity)) / Math.abs(ctx.assets) > 0.01
+    && ['capitalization', 'leverage', 'roa', 'debt_coverage_productive_assets', 'adjusted_capitalization'].includes(key)) checks.push('el balance no cuadra (activo ≠ pasivo + capital)');
+  if (ctx.totalDebt !== null && ctx.liabilities !== null && ctx.liabilities > 0 && ctx.totalDebt > ctx.liabilities * 1.01
+    && ['leverage', 'debt_equity', 'debt_ebitda', 'funding_cost', 'financial_spread'].includes(key)) checks.push('la deuda con costo es mayor que el pasivo total');
+  if (ctx.pastDue !== null && ctx.managed !== null && ctx.pastDue > ctx.managed * 1.001
+    && ['past_due_portfolio', 'net_past_due_portfolio', 'past_due_coverage', 'past_due_30_portfolio'].includes(key)) checks.push('la cartera vencida es mayor que la cartera');
+  if (value !== null) {
+    const out = (lo: number, hi: number, why: string) => { if (value < lo || value > hi) checks.push(`${pct(value)} fuera de lo posible (${why})`); };
+    switch (key) {
+      case 'past_due_portfolio': case 'past_due_30_portfolio': out(0, 1, 'debe estar entre 0% y 100%'); break;
+      case 'net_past_due_portfolio': out(-1, 1, 'debe estar entre −100% y 100%'); break;
+      case 'past_due_coverage': if (value < 0) checks.push('estimación negativa'); break;
+      case 'capitalization': out(-1, 1, 'el capital no puede exceder el activo'); break;
+      case 'leverage': out(0, 1, 'la deuda con costo no puede exceder el activo'); break;
+      case 'ifnb_financial_margin': out(-1, 1, 'el margen no puede exceder los ingresos core: ingresos core incompletos'); break;
+      case 'ifnb_net_margin': case 'ifnb_operating_profitability': if (value > 1) checks.push(`${pct(value)} mayor que los ingresos core: ingresos core incompletos o partidas extraordinarias`); break;
+      case 'ifnb_operating_efficiency': if (value < 0) checks.push('gasto negativo'); else if (value > 3) checks.push(`${pct(value)}: gastos de más de 3 veces los ingresos core`); break;
+      case 'portfolio_yield': out(0, 2, 'rendimiento anual entre 0% y 200%'); break;
+      case 'funding_cost': out(0, 0.6, 'costo anual entre 0% y 60%: la deuda con costo detectada parece incompleta'); break;
+      case 'roa': out(-0.5, 0.5, 'ROA anual entre −50% y 50%'); break;
+    }
+    if (key === 'past_due_30_portfolio' && ctx.pastDueRatio !== null && value + 1e-9 < ctx.pastDueRatio) checks.push('la cartera con atraso 30+ es menor que la vencida (90+)');
+  }
+  return checks.length ? `⚠ revisar: ${checks.join('; ')}` : undefined;
+}
+
 export function standardRatios(stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): RatioResult[] {
   const span = incomeSpan(stmt, siblings);
   const f = 12 / span.months; // factor de anualización de flujos
@@ -782,7 +943,7 @@ export function standardRatios(stmt: FinancialStatement_DB, siblings: FinancialS
   const equityNote = negativeEquity ? ` · ${NM_CAPITAL_NEGATIVO}: ${NM_CAPITAL_NEGATIVO_DETAIL}` : '';
   const missEquity = (items: Array<[string, number | null]>) => miss(items);
   const nm = negativeEquity ? { notMeaningful: 'capital_negativo' as const } : {};
-  return [
+  const results: RatioResult[] = [
     { key: 'revenue', label: 'Ingresos', value: revenue, formula: 'Cuenta extraída: ingresos/ventas', missing: miss([['Ingresos', revenue]]) },
     { key: 'ebitda', label: 'EBITDA', value: ebitda, formula: 'EBITDA o utilidad de operación', missing: miss([['EBITDA', ebitda]]) },
     { key: 'ifnb_financial_margin', label: 'Margen Financiero', value: div(adjustedFinancialMargin, coreBusinessIncome), formula: 'Margen financiero ajustado / (ingresos por intereses + ingresos por comisiones)', missing: miss([['Margen financiero ajustado', adjustedFinancialMargin], ['Ingresos core', coreBusinessIncome]]) },
@@ -809,7 +970,27 @@ export function standardRatios(stmt: FinancialStatement_DB, siblings: FinancialS
     { key: 'immediate_liquidity', label: 'Liquidez Inmediata', value: div(addValues(getMetric(stmt, 'cash'), getMetric(stmt, 'availableInvestments')), currentLiabilities), formula: '(Bancos + inversiones disponibles no comprometidas) / pasivo corriente', missing: miss([['Bancos + inversiones disponibles', addValues(getMetric(stmt, 'cash'), getMetric(stmt, 'availableInvestments'))], ['Pasivo corriente', currentLiabilities]]) },
     { key: 'past_due_to_equity', label: 'Cartera Vencida / Capital Contable', value: overEquity(pastDuePortfolio), formula: `Cartera vencida / capital contable${tapeNote}${equityNote}`, missing: missEquity([['Cartera vencida', pastDuePortfolio], ['Capital contable', equity]]), ...nm },
   ];
+  const ctx = { pastDue: pastDuePortfolio, managed: managedPortfolio, totalDebt, liabilities: totalLiabilities, assets: totalAssets, equity, pastDueRatio: results.find(r => r.key === 'past_due_portfolio')?.value ?? null };
+  return results.map(r => {
+    const warning = ratioWarning(r.key, r.value, ctx);
+    return { ...r, sources: metricSources(stmt, RATIO_INPUTS[r.key] || []), ...(warning ? { warning } : {}) };
+  });
 }
+
+// Insumos de cada indicador estándar (para la trazabilidad).
+export const RATIO_INPUTS: Record<string, string[]> = {
+  revenue: ['revenue'], ebitda: ['ebitda'],
+  ifnb_financial_margin: ['adjustedFinancialMargin', 'coreBusinessIncome'], ifnb_operating_profitability: ['adjustedOperatingIncome', 'coreBusinessIncome'],
+  ifnb_net_margin: ['netIncome', 'coreBusinessIncome'], ifnb_operating_efficiency: ['adminSellingOperatingExpenses', 'coreBusinessIncome'],
+  debt_ebitda: ['totalDebt', 'ebitda'], dscr: ['ebitda', 'interestExpense'], current_ratio: ['currentAssets', 'currentLiabilities'],
+  leverage: ['totalDebt', 'totalAssets'], debt_equity: ['totalDebt', 'equity'], capitalization: ['equity', 'totalAssets'],
+  adjusted_capitalization: ['equity', 'netPortfolio'], roa: ['netIncome', 'totalAssets'], roe: ['netIncome', 'equity'],
+  past_due_portfolio: ['pastDuePortfolio', 'managedPortfolio'], past_due_30_portfolio: ['pastDue30Portfolio', 'managedPortfolio'],
+  net_past_due_portfolio: ['pastDuePortfolio', 'loanLossReserves', 'managedPortfolio'], past_due_coverage: ['loanLossReserves', 'pastDuePortfolio'],
+  debt_coverage_productive_assets: ['productiveAssets', 'totalLiabilities'], funding_cost: ['interestExpense', 'totalDebt'],
+  portfolio_yield: ['interestIncome', 'managedPortfolio'], financial_spread: ['interestIncome', 'managedPortfolio', 'interestExpense', 'totalDebt'],
+  immediate_liquidity: ['cash', 'availableInvestments', 'currentLiabilities'], past_due_to_equity: ['pastDuePortfolio', 'equity'],
+};
 
 export function standardRatioFormula(key: string): string {
   return (
@@ -962,6 +1143,13 @@ export function evaluateFormula(formula: string, stmt: FinancialStatement_DB, si
 
 function tokenValue(token: string, stmt: FinancialStatement_DB, siblings: FinancialStatement_DB[] = []): number | null {
   if (token.startsWith(`ref:${MONTH_FLOW_PREFIX}`)) return monthlyFlowValue(stmt, siblings, token.slice(4 + MONTH_FLOW_PREFIX.length));
+  // Bancos y fondos: si el balance trae el fondeo de un solo plazo, el otro plazo es 0 (no "sin dato"); así
+  // "(corto + largo plazo) / activo" se calcula (6K Leasing jul-26: solo largo plazo). Sin ninguno de los dos, sin dato.
+  if (token === 'ref:banksFundsShortTerm' || token === 'ref:banksFundsLongTerm') {
+    const own = formulaMetricValue(stmt, token.slice(4));
+    const other = formulaMetricValue(stmt, token === 'ref:banksFundsShortTerm' ? 'banksFundsLongTerm' : 'banksFundsShortTerm');
+    return own ?? (other !== null ? 0 : null);
+  }
   if (token.startsWith('ref:')) return formulaMetricValue(stmt, token.slice(4));
   if (token.startsWith('num:')) {
     const n = Number(token.slice(4));
