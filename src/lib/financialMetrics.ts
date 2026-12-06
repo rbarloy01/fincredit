@@ -847,7 +847,9 @@ export function explainMetric(stmt: FinancialStatement_DB, key: string): string 
     const tape = tapePointForPeriod(stmt.clientId, stmt.periodDate);
     return `loan tape (corte ${tape?.cutoff || stmt.periodDate}${tape ? `, ${tape.loans.toLocaleString('es-MX')} créditos` : ''})`;
   }
-  const line = rawLineItems(stmt).find(i => typeof i.value === 'number' && Math.abs(Math.abs(i.value) - Math.abs(value)) < 1);
+  const wantType = FLOW_METRIC_KEYS.has(key) ? 'estado_resultados' : 'balance_general';
+  const same = rawLineItems(stmt).filter(i => typeof i.value === 'number' && Math.abs(Math.abs(i.value) - Math.abs(value)) < 1);
+  const line = same.find(i => (i.statementType || 'otro') === wantType) || same.find(i => i.statementType !== 'balance_general' && i.statementType !== 'estado_resultados');
   if (line) return `renglón «${line.name}» (${STATEMENT_LABEL[line.statementType || ''] || 'documento'})`;
   return DERIVED_METRIC_NOTES[key] || 'calculado a partir de varios renglones';
 }
