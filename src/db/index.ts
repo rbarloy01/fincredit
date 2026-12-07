@@ -632,6 +632,35 @@ function normalizedStatementAccountName(value: unknown) {
 
 const mergeStatementRows = consolidateStatementVersions;
 
+// Tapes enormes (Factor Cargo: 40k+ facturas) guardan sus filas en Storage: meter decenas de MB en la fila de Postgres
+// rebasa el statement timeout y tumba la API. extracted_data conserva los metadatos (_import, _cutoff, totales) y
+// _externalized/_dataStorageBucket/_dataStoragePath dicen dónde están _standardized, _mappingReport y _source.
+const EXTERNALIZED_TAPE_KEYS = ['_standardized', '_mappingReport', '_source', '_import'];
+
+async function hydrateExternalizedTape(tape: LoanTape_DB, signal?: AbortSignal): Promise<LoanTape_DB> {
+  const meta: any = tape.extractedData;
+  if (!meta?._externalized || !meta._dataStoragePath) return tape;
+  signal?.throwIfAborted();
+  const { data, error } = await supabase.storage.from(meta._dataStorageBucket || FINANCIAL_DOCUMENT_BUCKET).download(meta._dataStoragePath);
+  if (error || !data) throw new Error(`No se pudieron leer las filas del archivo «${tape.fileName || tape.name}»: ${error?.message || 'sin datos'}.`);
+  const body = JSON.parse(await data.text());
+  // Las filas vienen de Storage; los metadatos de la fila (más recientes si el analista los editó) mandan.
+  const { _standardizedPreview, ...rest } = meta;
+  return { ...tape, extractedData: { ...body, ...rest, _standardized: body._standardized, _mappingReport: body._mappingReport ?? rest._mappingReport } };
+}
+
+// Al editar un tape externalizado, las filas se reescriben en Storage y la fila de Postgres solo lleva metadatos.
+async function externalizeLoanTapeUpdate(extractedData: any): Promise<any> {
+  if (!extractedData?._externalized || !extractedData._dataStoragePath || !Array.isArray(extractedData._standardized)) return extractedData;
+  const heavy: any = {}; const inline: any = {};
+  for (const [k, v] of Object.entries(extractedData)) (EXTERNALIZED_TAPE_KEYS.includes(k) ? heavy : inline)[k] = v;
+  const blob = new Blob([JSON.stringify(heavy)], { type: 'application/json' });
+  const { error } = await supabase.storage.from(extractedData._dataStorageBucket || FINANCIAL_DOCUMENT_BUCKET)
+    .upload(extractedData._dataStoragePath, blob, { upsert: true, contentType: 'application/json' });
+  if (error) throw new Error(`No se pudieron guardar las filas del tape en Storage: ${error.message}`);
+  return { ...inline, _import: extractedData._import, _rowCount: extractedData._standardized.length };
+}
+
 function toLoanTape(r: any): LoanTape_DB {
   return {
     id: r.id, clientId: r.client_id, sourceDocumentId: r.source_document_id || undefined,
@@ -1922,10 +1951,11 @@ export const db = {
     // La extracción de una fecha del JSON también lee el documento: se acota a un archivo por consulta.
     await concurrentReads(metas, async tape => {
       const { data, error } = await supabase.from('loan_tapes')
-        .select('cutoff:extracted_data->_standardized->0->>file_date')
+        .select('cutoff:extracted_data->_standardized->0->>file_date,stored:extracted_data->>_cutoff')
         .eq('client_id', clientId).eq('id', tape.id).maybeSingle();
       if (error) err('getLoanTapesForDetail', error);
-      tape.extractedData = data?.cutoff ? { _cutoff: data.cutoff } : null;
+      const cutoff = data?.cutoff || data?.stored;
+      tape.extractedData = cutoff ? { _cutoff: cutoff } : null;
     });
     if (metas.length === 0) return metas;
     const byCutoff = [...metas].sort((a, b) => String(b.extractedData?._cutoff || b.uploadDate).localeCompare(String(a.extractedData?._cutoff || a.uploadDate)));
@@ -1947,7 +1977,8 @@ export const db = {
       .in('client_id', clientIds)
       .order('upload_date', { ascending: false });
     if (error) err('getLoanTapesForClients', error);
-    return (data || []).map(toLoanTape).reduce((acc, tape) => {
+    const hydrated = await concurrentReads((data || []).map(toLoanTape), tape => hydrateExternalizedTape(tape), 3);
+    return hydrated.reduce((acc, tape) => {
       (acc[tape.clientId] ||= []).push(tape);
       return acc;
     }, {} as Record<string, LoanTape_DB[]>);
@@ -1970,13 +2001,13 @@ export const db = {
     if (signal) query = query.abortSignal(signal);
     const { data, error } = await query.maybeSingle();
     if (error) err('getLoanTapeById', error);
-    return data ? toLoanTape(data) : undefined;
+    return data ? hydrateExternalizedTape(toLoanTape(data), signal) : undefined;
   },
 
   async updateLoanTape(id: string, updates: Partial<LoanTape_DB>): Promise<void> {
     const row: any = {};
     if (updates.name !== undefined) row.name = updates.name;
-    if (updates.extractedData !== undefined) row.extracted_data = normalizeLoanTapeData(updates.extractedData);
+    if (updates.extractedData !== undefined) row.extracted_data = await externalizeLoanTapeUpdate(normalizeLoanTapeData(updates.extractedData));
     if (updates.analystState !== undefined) row.analyst_state = updates.analystState;
     let { error } = await supabase.from('loan_tapes').update(row).eq('id', id);
     if (error && isMissingSchemaError(error, 'analyst_state')) {
