@@ -632,6 +632,33 @@ function normalizedStatementAccountName(value: unknown) {
 
 const mergeStatementRows = consolidateStatementVersions;
 
+// Regla de negocio (2026-12-07): créditos en USD dentro de una cartera en pesos se guardan en MXN con el FIX de Banxico
+// del corte (último dato publicado en o antes de la fecha). Si Banxico no responde se guarda como venía, con el aviso
+// del importador ("están en dólares"), y el analista puede reintentar.
+async function withUsdConverted(extractedData: any): Promise<any> {
+  // Import dinámico: loanTapeAnalytics importa este módulo y un import estático cerraría el ciclo.
+  const { needsUsdConversion, applyUsdConversion } = await import('../lib/loanTapeImport');
+  const cutoff = needsUsdConversion(extractedData);
+  if (!cutoff) return extractedData;
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) return extractedData;
+    const from = new Date(Date.parse(`${cutoff}T00:00:00Z`) - 10 * 86400000).toISOString().slice(0, 10);
+    const r = await fetch('/api/banxico', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+      body: JSON.stringify({ series: 'usd_fix', from, to: cutoff }),
+    });
+    if (!r.ok) return extractedData;
+    const json = await r.json();
+    const last = (json.points || []).at(-1);
+    if (!last?.endOfMonth || !(last.endOfMonth > 0)) return extractedData;
+    return applyUsdConversion(extractedData, last.endOfMonth, last.lastDate || cutoff);
+  } catch {
+    return extractedData;
+  }
+}
+
 // Tapes enormes (Factor Cargo: 40k+ facturas) guardan sus filas en Storage: meter decenas de MB en la fila de Postgres
 // rebasa el statement timeout y tumba la API. extracted_data conserva los metadatos (_import, _cutoff, totales) y
 // _externalized/_dataStorageBucket/_dataStoragePath dicen dónde están _standardized, _mappingReport y _source.
@@ -1847,7 +1874,7 @@ export const db = {
     const payload: any = {
       client_id: data.clientId, source_document_id: data.sourceDocumentId || null,
       name: data.name, file_name: data.fileName,
-      tape_type: data.tapeType, extracted_data: normalizeLoanTapeData(data.extractedData),
+      tape_type: data.tapeType, extracted_data: normalizeLoanTapeData(await withUsdConverted(data.extractedData)),
       analyst_state: data.analystState || {},
     };
     let insertPayload = { ...payload };
@@ -2008,7 +2035,7 @@ export const db = {
   async updateLoanTape(id: string, updates: Partial<LoanTape_DB>): Promise<void> {
     const row: any = {};
     if (updates.name !== undefined) row.name = updates.name;
-    if (updates.extractedData !== undefined) row.extracted_data = await externalizeLoanTapeUpdate(normalizeLoanTapeData(updates.extractedData));
+    if (updates.extractedData !== undefined) row.extracted_data = await externalizeLoanTapeUpdate(normalizeLoanTapeData(await withUsdConverted(updates.extractedData)));
     if (updates.analystState !== undefined) row.analyst_state = updates.analystState;
     let { error } = await supabase.from('loan_tapes').update(row).eq('id', id);
     if (error && isMissingSchemaError(error, 'analyst_state')) {

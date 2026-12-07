@@ -729,7 +729,7 @@ function dropNumericStatus(rows: StandardLoan[]) {
 // Con tipo de cambio (FIX de Banxico al corte) se convierten saldo, monto, exigible y renta a MXN y se guarda el original;
 // sin tipo de cambio se avisa. Si TODA la cartera está en dólares (Flieben LLC) se deja en su moneda.
 export const isUsdCurrency = (c: any) => /\b(usd|dolar|dolares|dll|dlls|dollar|dollars)\b/.test(normalize(c));
-function convertForeignCurrency(rows: StandardLoan[], fxRates?: Record<string, number>) {
+export function convertForeignCurrency(rows: StandardLoan[], fxRates?: Record<string, number>) {
   const isLoan = (r: StandardLoan) => !r.source_granularity || r.source_granularity === 'loan';
   const loans = rows.filter(isLoan);
   const usdRows = loans.filter(r => isUsdCurrency(r.currency));
@@ -1031,4 +1031,24 @@ export function reimportFromSource(tape: { fileName: string; extractedData: any 
   if (!tables.length) return null;
   const sheets = tables.map(t => ({ name: t.sheet, rows: [t.headers, ...t.rows] }));
   return importLoanTapeSheets(sheets, tape.fileName, { mappingOverrides });
+}
+
+// Tape ya importado (sin tipo de cambio) con créditos en USD dentro de una cartera en pesos: aplica el FIX y deja
+// _import cuadrado (saldo total y mensajes). Lo usa la app al guardar (src/db, FIX de Banxico vía /api/banxico).
+export function needsUsdConversion(extractedData: any): string | null {
+  const rows: StandardLoan[] = Array.isArray(extractedData?._standardized) ? extractedData._standardized : [];
+  const loans = rows.filter(r => !r.source_granularity || r.source_granularity === 'loan');
+  const usd = loans.filter(r => isUsdCurrency(r.currency) && !(r as any).source_currency);
+  if (!usd.length || usd.length === loans.length) return null;
+  return [...new Set(rows.map(r => r.file_date).filter(Boolean))].sort().at(-1) as string || null;
+}
+
+export function applyUsdConversion(extractedData: any, rate: number, rateDate: string): any {
+  const fx = convertForeignCurrency(extractedData._standardized, { USD: rate });
+  if (!fx.converted) return extractedData;
+  const total = fx.std.reduce((a, r) => a + (r.outstanding_balance || 0), 0);
+  const imp = extractedData._import;
+  const messages = (imp?.messages || []).filter((m: string) => !/están en dólares/.test(m));
+  messages.push(`${fx.converted} créditos en dólares convertidos a pesos con tipo de cambio FIX ${rate.toFixed(4)} del ${rateDate}; el saldo original en USD queda en el registro.`);
+  return { ...extractedData, _standardized: fx.std, _import: imp ? { ...imp, totalBalance: total, messages } : imp };
 }

@@ -2,13 +2,15 @@ import { readJson, requireActiveUser, sendJson } from './apiHelpers.js';
 
 // Tasas de referencia de Banxico (SIE API). El token (BANXICO_TOKEN) vive solo en el servidor.
 // Servido en /api/banxico vía rewrite a api/gemini.ts (el plan Hobby limita a 12 funciones).
-//   POST { series: 'tiie28' | 'tiie_fondeo' | 'tiie91', from: 'YYYY-MM-DD', to: 'YYYY-MM-DD' }
+//   POST { series: 'tiie28' | 'tiie_fondeo' | 'tiie91' | 'usd_fix', from: 'YYYY-MM-DD', to: 'YYYY-MM-DD' }
 //   → { series, points: [{ month: 'YYYY-MM', endOfMonth, average, lastDate }] }  (tasas en % anual)
 //   GET ?check=1 → { ok, latest } para verificar que el token funciona (datos públicos, sin sesión).
 export const BANXICO_SERIES: Record<string, { id: string; label: string }> = {
   tiie28: { id: 'SF43783', label: 'TIIE 28 días' },
   tiie91: { id: 'SF43878', label: 'TIIE 91 días' },
   tiie_fondeo: { id: 'SF331451', label: 'TIIE de fondeo' },
+  // Pesos por dólar (FIX): convierte a MXN los créditos en USD de un loan tape en pesos al corte.
+  usd_fix: { id: 'SF43718', label: 'Tipo de cambio FIX (pesos por dólar)' },
 };
 
 const BASE = 'https://www.banxico.org.mx/SieAPIRest/service/v1/series';

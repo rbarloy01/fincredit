@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { importLoanTapeSheets } from '../src/lib/loanTapeImport';
+import { importLoanTapeSheets, needsUsdConversion, applyUsdConversion } from '../src/lib/loanTapeImport';
 import { activeRows } from '../src/lib/loanTapeAnalytics';
 
 const sum = (rows: any[]) => rows.reduce((a, r) => a + (r.outstanding_balance || 0), 0);
@@ -99,4 +99,14 @@ test('una cartera toda en dólares se deja en su moneda', () => {
   const rows = mixed.map((r, i) => (i ? [r[0], r[1], r[2], 'USD', r[4], 'VIGENTE'] : r));
   const res = importLoanTapeSheets([{ name: 'Cartera', rows }], '241231 - LT - Test.xlsx', { fxRates: { USD: 20 } });
   assert.equal(res.reconciliation.totalBalance, 3100);
+});
+
+test('al guardar desde la app: un tape con USD sin convertir se convierte con el FIX y cuadra _import', () => {
+  const res = importLoanTapeSheets([{ name: 'Cartera', rows: mixed }], '241231 - LT - Test.xlsx');
+  const ed = { _standardized: res.standardized, _import: res.reconciliation };
+  assert.equal(needsUsdConversion(ed), '2024-12-31');
+  const out = applyUsdConversion(ed, 20, '2024-12-31');
+  assert.equal(out._import.totalBalance, 5000);
+  assert.ok(!out._import.messages.some((m: string) => /están en dólares/.test(m)));
+  assert.equal(needsUsdConversion(out), null);
 });
