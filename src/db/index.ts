@@ -650,13 +650,14 @@ async function hydrateExternalizedTape(tape: LoanTape_DB, signal?: AbortSignal):
 }
 
 // Al editar un tape externalizado, las filas se reescriben en Storage y la fila de Postgres solo lleva metadatos.
+// El bucket solo admite text/plain (no application/json) y 50 MB por archivo.
 async function externalizeLoanTapeUpdate(extractedData: any): Promise<any> {
   if (!extractedData?._externalized || !extractedData._dataStoragePath || !Array.isArray(extractedData._standardized)) return extractedData;
   const heavy: any = {}; const inline: any = {};
   for (const [k, v] of Object.entries(extractedData)) (EXTERNALIZED_TAPE_KEYS.includes(k) ? heavy : inline)[k] = v;
-  const blob = new Blob([JSON.stringify(heavy)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(heavy)], { type: 'text/plain' });
   const { error } = await supabase.storage.from(extractedData._dataStorageBucket || FINANCIAL_DOCUMENT_BUCKET)
-    .upload(extractedData._dataStoragePath, blob, { upsert: true, contentType: 'application/json' });
+    .upload(extractedData._dataStoragePath, blob, { upsert: true, contentType: 'text/plain' });
   if (error) throw new Error(`No se pudieron guardar las filas del tape en Storage: ${error.message}`);
   return { ...inline, _import: extractedData._import, _rowCount: extractedData._standardized.length };
 }
