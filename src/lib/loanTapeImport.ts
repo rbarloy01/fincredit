@@ -715,7 +715,36 @@ function sanitizeLoans(rows: StandardLoan[]) {
   return { std, rateFixes, dpdFixes };
 }
 
-export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opts: { previousTotal?: number | null; mappingOverrides?: MappingOverrides } = {}): ImportResult {
+// Regla de negocio (2026-12-07, iLeasing 2024 / Factor Cargo 250930): si la columna tomada como estatus trae números
+// ("Condiciones de Pago" 30/45, plazos), no es estatus: se deja sin dato y la mora sale de los días.
+function dropNumericStatus(rows: StandardLoan[]) {
+  const withStatus = rows.filter(r => !isBlank(r.loan_status));
+  const numeric = (v: any) => /^-?\d+([.,]\d+)?$/.test(String(v).trim());
+  const count = withStatus.filter(r => numeric(r.loan_status)).length;
+  if (!withStatus.length || count / withStatus.length < 0.5) return { std: rows, count: 0 };
+  return { std: rows.map(r => (numeric(r.loan_status) ? { ...r, loan_status: null } : r)), count };
+}
+
+// Regla de negocio (2026-12-07, Capital X): una cartera en pesos con algunos créditos en dólares no se suma tal cual.
+// Con tipo de cambio (FIX de Banxico al corte) se convierten saldo, monto, exigible y renta a MXN y se guarda el original;
+// sin tipo de cambio se avisa. Si TODA la cartera está en dólares (Flieben LLC) se deja en su moneda.
+export const isUsdCurrency = (c: any) => /\b(usd|dolar|dolares|dll|dlls|dollar|dollars)\b/.test(normalize(c));
+function convertForeignCurrency(rows: StandardLoan[], fxRates?: Record<string, number>) {
+  const isLoan = (r: StandardLoan) => !r.source_granularity || r.source_granularity === 'loan';
+  const loans = rows.filter(isLoan);
+  const usdRows = loans.filter(r => isUsdCurrency(r.currency));
+  if (!usdRows.length || usdRows.length === loans.length) return { std: rows, converted: 0, pending: 0, pendingBalance: 0, rate: null as number | null };
+  const rate = fxRates?.USD && fxRates.USD > 0 ? fxRates.USD : null;
+  if (!rate) return { std: rows, converted: 0, pending: usdRows.length, pendingBalance: usdRows.reduce((a, r) => a + (r.outstanding_balance || 0), 0), rate };
+  const conv = (v: any) => (typeof v === 'number' ? Math.round(v * rate * 100) / 100 : v);
+  const std = rows.map(r => (isLoan(r) && isUsdCurrency(r.currency)
+    ? { ...r, outstanding_balance: conv(r.outstanding_balance), amount: conv(r.amount), overdue_amount: conv(r.overdue_amount), installment: conv(r.installment),
+        currency: 'MXN', source_currency: 'USD', source_outstanding_balance: r.outstanding_balance, fx_rate: rate }
+    : r));
+  return { std, converted: usdRows.length, pending: 0, pendingBalance: 0, rate };
+}
+
+export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opts: { previousTotal?: number | null; mappingOverrides?: MappingOverrides; fxRates?: Record<string, number> } = {}): ImportResult {
   const fileDate = fileDateISO(fileName);
   const prefersSummaryWorkflow = /cofine/.test(normalize(fileName)) && /desglose|antiguedad/.test(normalize(fileName));
   const allStd: StandardLoan[] = [];
@@ -835,7 +864,9 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     if (summary) summary = { ...summary, granularity: 'loan_level' };
   }
 
-  const liquidated = summary?.granularity === 'product_summary' ? { std: allStd, terminated: 0, zeroBalance: 0 } : markLiquidated(allStd);
+  const numericStatus = dropNumericStatus(allStd);
+  const fx = convertForeignCurrency(numericStatus.std, opts.fxRates);
+  const liquidated = summary?.granularity === 'product_summary' ? { std: fx.std, terminated: 0, zeroBalance: 0 } : markLiquidated(fx.std);
   const { std: cleanStd0, rateFixes, dpdFixes } = sanitizeLoans(liquidated.std);
   const cleanStd = completeTerms(cleanStd0);
   const identity = inferLoanIds(cleanStd);
@@ -860,6 +891,9 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
   const hiddenSkipped = reports.filter(r => r.status === 'skipped-hidden').map(r => r.name);
   if (hiddenSkipped.length) messages.push(`Se ignoraron ${hiddenSkipped.length} hoja(s) oculta(s) del libro: ${hiddenSkipped.join(', ')}.`);
   if (kept.messages.length) messages.push(...kept.messages);
+  if (numericStatus.count) { if (severity === 'ok') severity = 'warning'; messages.push(`⚠ La columna tomada como estatus trae números en ${numericStatus.count} créditos (plazos o condiciones de pago, no estatus): se dejó sin dato.`); }
+  if (fx.converted) messages.push(`${fx.converted} créditos en dólares convertidos a pesos con tipo de cambio ${fx.rate!.toFixed(4)} (FIX al corte); el saldo original en USD queda en el registro.`);
+  if (fx.pending) { if (severity === 'ok') severity = 'warning'; messages.push(`⚠ ${fx.pending} créditos están en dólares (US$${Math.round(fx.pendingBalance).toLocaleString('es-MX')}) y se suman como pesos: falta el tipo de cambio del corte.`); }
   if (liquidated.terminated) messages.push(`${liquidated.terminated} registros con estatus "Terminado" se cuentan como liquidados (no son cartera viva).`);
   if (liquidated.zeroBalance) messages.push(`${liquidated.zeroBalance} registros con saldo 0 se cuentan como liquidados (no son cartera viva).`);
   const aforoDropped = genericCandidates.filter(c => kept.keep.includes(c)).reduce((a, c) => a + (c.aforoRows || 0), 0);

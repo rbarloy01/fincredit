@@ -70,3 +70,33 @@ test('renglones del cálculo de aforo al pie de la lista no son créditos (Capit
   assert.equal(res.reconciliation.totalBalance, 3500);
   assert.ok(res.reconciliation.messages.some(m => /5 renglones del cálculo de aforo/.test(m)));
 });
+
+const mixed = [
+  ['ID', 'Cliente', 'Saldo Insoluto', 'Moneda', 'Días de Atraso', 'Estatus'],
+  ['1', 'A', 1000, 'MXN', 0, '30'],
+  ['2', 'B', 100, 'USD', 0, '45'],
+  ['3', 'C', 2000, 'MXN', 0, '30'],
+];
+
+test('créditos en USD dentro de una cartera en pesos se convierten con el FIX del corte', () => {
+  const res = importLoanTapeSheets([{ name: 'Cartera', rows: mixed }], '241231 - LT - Test.xlsx', { fxRates: { USD: 20 } });
+  assert.equal(res.reconciliation.totalBalance, 5000);
+  const b: any = res.standardized.find(r => r.client === 'B');
+  assert.equal(b.outstanding_balance, 2000);
+  assert.equal(b.source_currency, 'USD');
+  assert.equal(b.source_outstanding_balance, 100);
+});
+
+test('sin tipo de cambio, los dólares se avisan; un estatus numérico no es estatus', () => {
+  const res = importLoanTapeSheets([{ name: 'Cartera', rows: mixed }], '241231 - LT - Test.xlsx');
+  assert.equal(res.reconciliation.totalBalance, 3100);
+  assert.ok(res.reconciliation.messages.some(m => /1 créditos están en dólares/.test(m)));
+  assert.ok(res.standardized.every(r => r.loan_status === null || !/^\d+$/.test(String(r.loan_status))));
+  assert.equal(activeRows(res.standardized).length, 3);
+});
+
+test('una cartera toda en dólares se deja en su moneda', () => {
+  const rows = mixed.map((r, i) => (i ? [r[0], r[1], r[2], 'USD', r[4], 'VIGENTE'] : r));
+  const res = importLoanTapeSheets([{ name: 'Cartera', rows }], '241231 - LT - Test.xlsx', { fxRates: { USD: 20 } });
+  assert.equal(res.reconciliation.totalBalance, 3100);
+});
