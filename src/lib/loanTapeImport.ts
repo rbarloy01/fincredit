@@ -508,7 +508,7 @@ function extractSummaryBreakdown(rows: any[][], fileName: string, fileDate: stri
 }
 
 // Generic fallback: re-key rows using a detected header row and run the synonym mapper.
-function extractGeneric(rows: any[][], fileName: string, overrides: MappingOverrides = {}): { std: StandardLoan[]; notes: MappingNote[]; headerIdx: number; dpdValidation?: DpdValidation | null; header?: string[]; dataRows?: any[][] } {
+function extractGeneric(rows: any[][], fileName: string, overrides: MappingOverrides = {}): { std: StandardLoan[]; notes: MappingNote[]; headerIdx: number; dpdValidation?: DpdValidation | null; header?: string[]; dataRows?: any[][]; aforoRows?: number } {
   // pick the first row (within 8) that looks like a header: mostly non-numeric text, ≥3 labels
   // Reports often start with a title or a banner of totals: take the row that names the MOST loan-tape fields, and fall back
   // to the first text-like row when none stands out.
@@ -537,9 +537,58 @@ function extractGeneric(rows: any[][], fileName: string, overrides: MappingOverr
       const first = normalize(r.find(c => !isBlank(c)));
       return !/^(total|totales|gran total|subtotal|suma|filtros aplicados)/.test(first);
     });
-  const objs = dataRows.map(r => Object.fromEntries(header.map((h, i) => [h, r[i] ?? null])));
+  // Regla de negocio (2026-12-07, Capital X dic-24): el cálculo de aforo/cesión que el cliente pone al pie de la lista
+  // ("suma elegibles", "Aforo actual", "Aforo necesario", "Diferencia") no son créditos.
+  const beforeAforo = dataRows.length;
+  const loanRows = dataRows.filter(r => !isAforoRow(r));
+  const aforoRows = beforeAforo - loanRows.length;
+  // Regla de negocio (2026-12-07, Capital X 2023-2024): "Capital Vigente" + "Capital Atrasado" en columnas separadas son
+  // el saldo; el atrasado es el capital exigible no pagado (igual que "Capital Vencido"). Sin esto solo se leía el vigente
+  // y la cartera vencida quedaba en 0.
+  const keys = [...header];
+  const norms = header.map(h => normalize(h));
+  const isCapVig = (n: string) => /capital.*vigente/.test(n) && !/interes/.test(n);
+  const isCapVen = (n: string) => /capital.*(vencid|moros|mosor)/.test(n) && !/interes/.test(n);
+  const analystBalance = Object.values(overrides).includes('outstanding_balance');
+  if (!analystBalance && norms.some(isCapVig) && !norms.some(isCapVen)) {
+    const i = norms.findIndex(n => /^capital (atrasad[oa]|en mora)$/.test(n) && !overrides[n]);
+    if (i !== -1) keys[i] = `${header[i]} (vencido)`;
+  }
+  const objs = loanRows.map(r => Object.fromEntries(keys.map((h, i) => [h, r[i] ?? null])));
   const res = standardizeLoanTape(objs, fileName, overrides);
-  return { std: res.standardized, notes: res.mappingReport, headerIdx, dpdValidation: res.dpdValidation, header, dataRows };
+  return { std: res.standardized, notes: res.mappingReport, headerIdx, dpdValidation: res.dpdValidation, header, dataRows: loanRows, aforoRows };
+}
+
+const AFORO_LABEL = /^(suma (de )?elegibles?|total (de )?elegibles?|cartera elegible|aforo( actual| necesario| requerido| minimo| real)?|diferencia|faltante de aforo|excedente de aforo|reserva( de aforo| liquida| en efectivo)?)$/;
+function isAforoRow(row: any[]) {
+  const cells = row.filter(c => !isBlank(c));
+  // Una nota suelta ("verdes - cesión 16 enero incluir dic24") en un renglón propio tampoco es un crédito.
+  if (cells.length === 1 && typeof cells[0] === 'string' && parseNumber(cells[0]) === null) return true;
+  return cells.length <= 4 && row.some(c => typeof c === 'string' && AFORO_LABEL.test(normalize(c)));
+}
+
+// Regla de negocio (2026-12-07): un crédito sin saldo o con estatus de terminado ya no es cartera viva.
+//   · "Terminado"/"Terminada" (Factor Cargo: facturas cobradas) = liquidado.
+//   · Saldo exactamente 0 (CAPEM 2023-2025: renglones PAGADO con capital vigente y vencido en 0) = liquidado.
+// Sin esto se contaban como créditos vivos (CAPEM may-24: 1,793 "créditos" con 404 vivos; Factor Cargo: el monto de
+// las facturas ya cobradas inflaba la cartera hasta 10x).
+const TERMINATED_STATUS = /^terminad[oa]s?$/;
+function markLiquidated(rows: StandardLoan[]) {
+  let terminated = 0, zeroBalance = 0;
+  const std = rows.map(r => {
+    if (r.source_granularity && r.source_granularity !== 'loan') return r;
+    const status = normalize(r.loan_status);
+    if (TERMINATED_STATUS.test(status)) {
+      // La factura/crédito ya se cobró: su saldo es 0. Si la única cifra era el monto original, se conserva como monto.
+      terminated += 1;
+      return { ...r, loan_status: 'liquidado', amount: r.amount ?? r.outstanding_balance, outstanding_balance: 0 };
+    }
+    if (typeof r.outstanding_balance === 'number' && Math.abs(r.outstanding_balance) < 0.005 && activeRows([r]).length) {
+      zeroBalance += 1; return { ...r, loan_status: 'liquidado' };
+    }
+    return r;
+  });
+  return { std, terminated, zeroBalance };
 }
 
 // Formato "matriz mensual" de arrendadoras (Althea Lease, 6K): una hoja por contrato con ID, disposición, plazo (MESES),
@@ -673,7 +722,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
   const allNotes: MappingNote[] = [];
   const reports: SheetReport[] = [];
   let summary: LoanTapeImportSummary | undefined;
-  const genericCandidates: Array<{ name: string; std: StandardLoan[]; notes: MappingNote[]; dpdValidation?: DpdValidation | null; source?: SourceTable | null }> = [];
+  const genericCandidates: Array<{ name: string; std: StandardLoan[]; notes: MappingNote[]; dpdValidation?: DpdValidation | null; source?: SourceTable | null; aforoRows?: number }> = [];
 
   // Regla de negocio: cuando una hoja VISIBLE ya trae el tape en un formato conocido (SIAC, CAUDEX…), las ocultas son cortes
   // viejos o borradores que el cliente dejó en el libro (caso CAPEM ago-2026: 3 copias ocultas de oct-2025 inflaron la cartera
@@ -724,7 +773,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
         && (['start_date', 'end_date', 'interest_rate', 'days_overdue', 'term_months', 'loan_status'] as const).some(field => mappedFields.has(field));
     if (gen.std.length && hasDetailIdentity) {
       const withDate = gen.std.map(row => ({ ...row, file_date: row.file_date || sheetDate }));
-      genericCandidates.push({ name: sheet.name, std: withDate, notes: gen.notes, dpdValidation: gen.dpdValidation, source: gen.header && gen.dataRows ? buildSourceTable(sheet.name, gen.header, gen.dataRows) : null });
+      genericCandidates.push({ name: sheet.name, std: withDate, notes: gen.notes, dpdValidation: gen.dpdValidation, source: gen.header && gen.dataRows ? buildSourceTable(sheet.name, gen.header, gen.dataRows) : null, aforoRows: gen.aforoRows });
       reports.push({ name: sheet.name, profile: 'GENERIC', dataRows, mappedRows: gen.std.length, status: 'fallback' });
       continue;
     }
@@ -758,7 +807,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     // Mapeo genérico parcial cuando no se identificó una tabla resumen.
     if (gen.std.length > 0) {
       const withDate = gen.std.map(s => ({ ...s, file_date: s.file_date || sheetDate }));
-      genericCandidates.push({ name: sheet.name, std: withDate, notes: gen.notes, dpdValidation: gen.dpdValidation, source: gen.header && gen.dataRows ? buildSourceTable(sheet.name, gen.header, gen.dataRows) : null });
+      genericCandidates.push({ name: sheet.name, std: withDate, notes: gen.notes, dpdValidation: gen.dpdValidation, source: gen.header && gen.dataRows ? buildSourceTable(sheet.name, gen.header, gen.dataRows) : null, aforoRows: gen.aforoRows });
       reports.push({ name: sheet.name, profile: 'GENERIC', dataRows, mappedRows: gen.std.length, status: 'fallback' });
     } else {
       reports.push({ name: sheet.name, profile: null, dataRows, mappedRows: 0, status: 'unmapped' });
@@ -786,7 +835,8 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     if (summary) summary = { ...summary, granularity: 'loan_level' };
   }
 
-  const { std: cleanStd0, rateFixes, dpdFixes } = sanitizeLoans(allStd);
+  const liquidated = summary?.granularity === 'product_summary' ? { std: allStd, terminated: 0, zeroBalance: 0 } : markLiquidated(allStd);
+  const { std: cleanStd0, rateFixes, dpdFixes } = sanitizeLoans(liquidated.std);
   const cleanStd = completeTerms(cleanStd0);
   const identity = inferLoanIds(cleanStd);
   allStd.length = 0; appendAll(allStd, identity.rows);
@@ -810,6 +860,10 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
   const hiddenSkipped = reports.filter(r => r.status === 'skipped-hidden').map(r => r.name);
   if (hiddenSkipped.length) messages.push(`Se ignoraron ${hiddenSkipped.length} hoja(s) oculta(s) del libro: ${hiddenSkipped.join(', ')}.`);
   if (kept.messages.length) messages.push(...kept.messages);
+  if (liquidated.terminated) messages.push(`${liquidated.terminated} registros con estatus "Terminado" se cuentan como liquidados (no son cartera viva).`);
+  if (liquidated.zeroBalance) messages.push(`${liquidated.zeroBalance} registros con saldo 0 se cuentan como liquidados (no son cartera viva).`);
+  const aforoDropped = genericCandidates.filter(c => kept.keep.includes(c)).reduce((a, c) => a + (c.aforoRows || 0), 0);
+  if (aforoDropped) messages.push(`Se ignoraron ${aforoDropped} renglones del cálculo de aforo o notas sueltas (suma de elegibles, aforo actual/necesario, diferencia, reserva): no son créditos.`);
   if (identity.report.method === 'inferred') messages.push(`ID de crédito inferido: ${identity.report.note} (confianza ${identity.report.confidence}).`);
 
   // Regla de negocio: el DPD tiene que cuadrar con el bucket / estatus de cobranza que trae el propio archivo.
