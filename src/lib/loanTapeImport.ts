@@ -744,6 +744,24 @@ export function convertForeignCurrency(rows: StandardLoan[], fxRates?: Record<st
   return { std, converted: usdRows.length, pending: 0, pendingBalance: 0, rate };
 }
 
+/** Alinea a una sola fecha (la más reciente) las filas del mismo archivo cuyo corte cae en el mismo mes. Devuelve cuántas cambió. */
+export function unifySameMonthCutoffs(rows: Array<{ file_date?: string | null }>, messages?: string[]): number {
+  const latestByMonth = new Map<string, string>();
+  for (const r of rows) {
+    if (!r.file_date) continue;
+    const m = r.file_date.slice(0, 7);
+    if (!latestByMonth.has(m) || r.file_date > latestByMonth.get(m)!) latestByMonth.set(m, r.file_date);
+  }
+  let changed = 0;
+  const from = new Set<string>();
+  for (const r of rows) {
+    const target = r.file_date ? latestByMonth.get(r.file_date.slice(0, 7)) : undefined;
+    if (target && r.file_date !== target) { from.add(r.file_date!); r.file_date = target; changed++; }
+  }
+  if (changed && messages) messages.push(`Las hojas del archivo traían fechas de corte distintas del mismo mes (${[...from].sort().join(', ')}): ${changed} créditos se alinearon al ${[...new Set(latestByMonth.values())].sort().join(', ')} para que el archivo sea un solo corte.`);
+  return changed;
+}
+
 export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opts: { previousTotal?: number | null; mappingOverrides?: MappingOverrides; fxRates?: Record<string, number> } = {}): ImportResult {
   const fileDate = fileDateISO(fileName);
   const prefersSummaryWorkflow = /cofine/.test(normalize(fileName)) && /desglose|antiguedad/.test(normalize(fileName));
@@ -939,6 +957,9 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     }
   }
 
+  // Regla de negocio (2026-12-11): un archivo es UN corte. Si sus hojas traen fechas distintas del mismo mes (APEM oct-26: SIAC
+  // al 30 —último día hábil— y CAUDEX al 31), la app mostraba dos "octubres". Todas se alinean a la fecha más reciente del mes.
+  unifySameMonthCutoffs(allStd, messages);
   // Regla de negocio: la fecha de corte no puede ser anterior a las originaciones.
   const cutoffs = [...new Set(allStd.map(r => r.file_date).filter(Boolean))] as string[];
   const latestCut = cutoffs.sort().at(-1);
