@@ -7,6 +7,7 @@ import { withHierarchySections } from '../lib/accountClassification';
 import { transactionPipelineKey, withCovenantMonitoring, withTransactionMonitoring, type TransactionMonitoringMap } from '../lib/transactionMonitoring';
 import { summarizeLifecycleLoanTape, type LifecycleLoanTape } from '../lib/lifecycleLoanTape';
 import { concurrentReads } from '../lib/concurrentReads';
+import { indexRowsFromTape, mergeLoanIndex, staleTapes, tapeCutoffOf, type LoanIndex, type LoanIndexTape } from '../lib/loanIndex';
 import { COVENANT_RULES_KEY } from '../lib/covenantPeriodRules';
 import { EXTERNAL_COVENANT_KEY } from '../lib/externalCovenants';
 import { connectCrmTransactions, transactionDispositionsKey, type CrmTransactionMeta } from '../lib/crmTransactionLinks';
@@ -2030,6 +2031,37 @@ export const db = {
     const { data, error } = await query.maybeSingle();
     if (error) err('getLoanTapeById', error);
     return data ? hydrateExternalizedTape(toLoanTape(data), signal) : undefined;
+  },
+
+  // Índice crédito × corte del buscador de loan tapes. Vive en Storage junto a las filas externalizadas y solo
+  // relee los tapes nuevos o editados; si no se puede guardar (permisos), el índice igual se usa en pantalla.
+  async getLoanIndex(clientId: string, orgId: string, onProgress?: (done: number, total: number) => void, signal?: AbortSignal): Promise<LoanIndex> {
+    const path = `${orgId}/${clientId}/loan_tape_data/_loan_index.json`;
+    const metas = (await db.getLoanTapeMetadata(clientId, signal))
+      .map(t => ({ id: t.id, uploadDate: t.uploadDate, fileName: t.fileName || t.name }));
+    let stored: LoanIndex | null = null;
+    if (orgId) {
+      const { data } = await supabase.storage.from(FINANCIAL_DOCUMENT_BUCKET).download(path);
+      if (data) { try { stored = JSON.parse(await data.text()); } catch { stored = null; } }
+    }
+    const pending = staleTapes(stored, metas);
+    const built: LoanIndexTape[] = [];
+    let done = 0;
+    onProgress?.(0, pending.length);
+    await concurrentReads(pending, async meta => {
+      const tape = await db.getLoanTapeById(meta.id, clientId, signal);
+      const rows = Array.isArray(tape?.extractedData?._standardized) ? tape!.extractedData._standardized : [];
+      built.push({ ...meta, cutoff: tapeCutoffOf(rows, tape?.extractedData?._cutoff), rows: indexRowsFromTape(rows) });
+      onProgress?.(++done, pending.length);
+    }, 3);
+    const removed = stored ? stored.tapes.some(t => !metas.some(m => m.id === t.id)) : false;
+    const index = mergeLoanIndex(clientId, stored, metas, built);
+    if (orgId && (pending.length || removed || !stored)) {
+      const blob = new Blob([JSON.stringify(index)], { type: 'text/plain' });
+      const { error } = await supabase.storage.from(FINANCIAL_DOCUMENT_BUCKET).upload(path, blob, { upsert: true, contentType: 'text/plain' });
+      if (error) logDiag('error', `No se pudo guardar el índice de créditos: ${error.message}`, undefined, 'loan-index');
+    }
+    return index;
   },
 
   async updateLoanTape(id: string, updates: Partial<LoanTape_DB>): Promise<void> {

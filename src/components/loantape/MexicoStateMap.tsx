@@ -21,7 +21,8 @@ const mix = (a: string, b: string, t: number) => {
 const money = (v: number) => (Math.abs(v) >= 1e6 ? `$${(v / 1e6).toLocaleString('es-MX', { maximumFractionDigits: 2 })}M` : `$${Math.round(v).toLocaleString('es-MX')}`);
 const pct = (v: number) => `${(v * 100).toFixed(2)}%`;
 
-export default function MexicoStateMap({ rows }: { rows: StandardLoan[] }) {
+// selected/onSelect son opcionales: el buscador de créditos los usa para filtrar por estado con un clic.
+export default function MexicoStateMap({ rows, selected = null, onSelect }: { rows: StandardLoan[]; selected?: string | null; onSelect?: (id: string | null) => void }) {
   const [metric, setMetric] = useState<Metric>('saldo');
   const [hover, setHover] = useState<string | null>(null);
   const agg = useMemo(() => aggregateByState(rows), [rows]);
@@ -62,7 +63,8 @@ export default function MexicoStateMap({ rows }: { rows: StandardLoan[] }) {
             {MEXICO_STATES.map(s => {
               const a = agg.states.get(s.id);
               return (
-                <path key={s.id} d={s.d} fill={fill(a)} stroke={hover === s.id ? '#0E1B3D' : '#FFFFFF'} strokeWidth={hover === s.id ? 2 : 0.8}
+                <path key={s.id} d={s.d} fill={fill(a)} stroke={selected === s.id ? '#F59E0B' : hover === s.id ? '#0E1B3D' : '#FFFFFF'} strokeWidth={selected === s.id ? 3 : hover === s.id ? 2 : 0.8}
+                  onClick={onSelect ? () => onSelect(selected === s.id ? null : s.id) : undefined}
                   onMouseEnter={() => setHover(s.id)} onMouseLeave={() => setHover(null)} style={{ cursor: 'pointer', transition: 'fill .2s' }}>
                   <title>{`${s.name}: ${a ? `${money(a.balance)} · ${pct(a.pct)} del saldo · ${a.count} créditos · vencida ${pct(a.venPct)}` : 'sin cartera'}`}</title>
                 </path>
@@ -93,7 +95,7 @@ export default function MexicoStateMap({ rows }: { rows: StandardLoan[] }) {
             <thead className="sticky top-0 bg-white"><tr className="text-left text-slate-500"><th className="py-1 font-black">Estado</th><th className="text-right font-black">{METRICS.find(m => m.id === metric)?.label}</th></tr></thead>
             <tbody>
               {ranking.map(a => (
-                <tr key={a.id} onMouseEnter={() => setHover(a.id)} onMouseLeave={() => setHover(null)} className={`border-t border-slate-100 ${hover === a.id ? 'bg-slate-50' : ''}`}>
+                <tr key={a.id} onClick={onSelect ? () => onSelect(selected === a.id ? null : a.id) : undefined} onMouseEnter={() => setHover(a.id)} onMouseLeave={() => setHover(null)} className={`border-t border-slate-100 ${onSelect ? 'cursor-pointer' : ''} ${selected === a.id ? 'bg-amber-50 font-bold' : hover === a.id ? 'bg-slate-50' : ''}`}>
                   <td className="py-1 flex items-center gap-1.5"><span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ background: fill(a) }} />{nameOf(a.id)}</td>
                   <td className="text-right font-mono">{fmt(value(a) as number)}</td>
                 </tr>

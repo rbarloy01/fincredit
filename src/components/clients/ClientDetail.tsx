@@ -20,6 +20,7 @@ import { timed } from '../../lib/telemetry';
 
 const FinancialPanel = lazyWithChunkRetry(() => import('../financials/FinancialPanel'), 'financial-panel');
 const LoanTapePanel = lazyWithChunkRetry(() => import('../loantape/LoanTapePanel'), 'loan-tape-panel');
+const LoanSearchPanel = lazyWithChunkRetry(() => import('../loantape/LoanSearchPanel'), 'loan-search-panel');
 const InstitutionalLiabilitiesPanel = lazyWithChunkRetry(() => import('../liabilities/InstitutionalLiabilitiesPanel'), 'institutional-liabilities-panel');
 const ClientReportView = lazyWithChunkRetry(() => import('../report/ReportView'), 'client-report-view');
 const CrmPanel = lazyWithChunkRetry(() => import('../crm/CrmPanel'), 'crm-panel');
@@ -62,6 +63,8 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
   const [institutionalLiabilities, setInstitutionalLiabilities] = useState<InstitutionalLiability_DB[]>([]);
   const [customFields, setCustomFields] = useState<CustomField[]>([]);
   const [activeTab, setActiveTab] = useState<Tab>('monitor');
+  const [tapeView, setTapeView] = useState<'analisis' | 'buscador'>('analisis');
+  const loanSearchFacilities = useMemo(() => transactions.map(t => ({ id: t.id, name: t.name })), [transactions]);
   const [indicatorFacilityId, setIndicatorFacilityId] = useState('all');
   const [crmTransactionId, setCrmTransactionId] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -325,13 +328,24 @@ const ClientDetail: React.FC<Props> = ({ clientId, session, aiSettings, onBack, 
             />
           )}
           {activeTab === 'loantape' && (
-            <LoanTapePanel
-              clientId={clientId}
-              clientName={client.name}
-              session={session}
-              aiSettings={aiSettings}
-              onTapesChange={tapes => { tapeRequest.current += 1; setLoanTapes(tapes); setTapeLoadError(''); setTapesLoading(false); }}
-            />
+            <div className="space-y-4">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-black">
+                {([['analisis', 'Análisis de cartera'], ['buscador', 'Buscador de créditos']] as const).map(([id, label]) => (
+                  <button key={id} onClick={() => setTapeView(id)} className={`px-3 py-1.5 rounded-md ${tapeView === id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'}`}>{label}</button>
+                ))}
+              </div>
+              {tapeView === 'buscador' ? (
+                <LoanSearchPanel clientId={clientId} orgId={client.orgId} clientName={client.name} facilities={loanSearchFacilities} />
+              ) : (
+                <LoanTapePanel
+                  clientId={clientId}
+                  clientName={client.name}
+                  session={session}
+                  aiSettings={aiSettings}
+                  onTapesChange={tapes => { tapeRequest.current += 1; setLoanTapes(tapes); setTapeLoadError(''); setTapesLoading(false); }}
+                />
+              )}
+            </div>
           )}
           {activeTab === 'aforo' && (
             <AforoPanel

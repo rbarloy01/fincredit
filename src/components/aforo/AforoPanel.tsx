@@ -17,6 +17,7 @@ import { loadExportModule } from '../../lib/exportLoader';
 import { reserveDownloadTarget } from '../../lib/browserDownload';
 import { mergeCededFiles, type CededFile } from '../../lib/aforoCollateral';
 import AforoPledgeBookEditor from './AforoPledgeBookEditor';
+import AforoSubstitution from './AforoSubstitution';
 import AforoPledgedProfile from './AforoPledgedProfile';
 import AforoCriteriaEditor from './AforoCriteriaEditor';
 import { aforoMonths, monthLabel } from '../../lib/aforoTimeline';
@@ -184,6 +185,8 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
   const usesBook = !ceded && activeBook.length > 0;
   const draftCut = useMemo<AforoCut>(() => ({ id: 'vista-previa', transactionId: facility, cutoff: form.cutoff, debtBalance: debt, createdAt: '', pledged: usesBook ? activeBook : undefined, covenantGateOverride: gateOverride || undefined, ceded: ceded ? { fileName: ceded.fileName, fileNames: ceded.fileNames, rows: compactLoans(ceded.rows) } : undefined }), [facility, form.cutoff, debt, usesBook, activeBook, gateOverride, ceded]);
   const preview = useMemo(() => computeAforoForPeriod(draftCut, terms, selectedSource?.rows || [], aforoCovenant, draftGate), [draftCut, terms, selectedSource, aforoCovenant, draftGate]);
+  // Sustitución de prenda: mismo cálculo del corte con otra lista de créditos prendados.
+  const computeForPledged = useCallback((pledged: PledgeEntry[]) => computeAforoForPeriod({ ...draftCut, pledged }, terms, selectedSource?.rows || [], aforoCovenant, draftGate), [draftCut, terms, selectedSource, aforoCovenant, draftGate]);
   const sourceRowsToCheck = useMemo(() => {
     if (!selectedSource) return [];
     if (!usesBook) return selectedSource.rows;
@@ -482,6 +485,7 @@ export default function AforoPanel({ client, transactions, session, onClientUpda
           </div>
           {mergedCeded.errors.map((error, i) => <p key={i} role="alert" className="text-xs text-rose-700">{error}</p>)}
           {!ceded && <AforoPledgeBookEditor book={book} cutRows={selectedSource?.rows || []} cutoff={form.cutoff} legacyFrom={!savedBook && legacyBook.length ? legacyCut?.cutoff : null} disabled={!!busy || loading} onChange={saveBook} />}
+          {usesBook && selectedSource && <AforoSubstitution book={book} active={activeBook} cutRows={selectedSource.rows} cutoff={form.cutoff} current={preview} computeFor={computeForPledged} clientName={client.name} facilityName={facilityName} disabled={!!busy || loading} onApply={saveBook} />}
           {ceded && <p className="text-xs text-slate-500">Los {ceded.rows.length} créditos de los archivos cedidos definen el colateral; se cruzan contra el loan tape seleccionado. Quita los archivos para usar la cartera prendada guardada.</p>}
           {!selectedSource && !sourceError && <p className="text-[11px] text-amber-700 font-semibold">No hay un loan tape seleccionado para este corte: el aforo se calculará solo con la cartera cedida, sin validar contra el loan tape.</p>}
           <input aria-label="Notas del corte" className={inputClass} value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Notas del corte (opcional)" />
