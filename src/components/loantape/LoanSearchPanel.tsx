@@ -90,7 +90,10 @@ export default function LoanSearchPanel({ clientId, orgId, clientName, facilitie
   const cuts = useMemo(() => (index ? cutoffsOf(index) : []), [index]);
   const filters: LoanFilters = { query, stateId, product, quality, onlyLive, movement };
   const results = useMemo(() => searchLoans(loans, filters, { latest: cuts.at(-1) || '', prev: cuts.at(-2) || null }), [loans, query, stateId, product, quality, onlyLive, movement, cuts]); // eslint-disable-line react-hooks/exhaustive-deps
-  const moves = useMemo(() => (index ? movementCounts(index, loans) : null), [index, loans]);
+  // Las tarjetas cuentan solo los créditos de la búsqueda (texto, estado, producto), igual que la lista al hacer clic.
+  const scoped = useMemo(() => (query || stateId || product ? searchLoans(loans, { query, stateId, product }) : loans), [loans, query, stateId, product]);
+  const moves = useMemo(() => (index ? movementCounts(index, scoped) : null), [index, scoped]);
+  const scopeText = [stateId && stateName(stateId), product, query && `"${query}"`].filter(Boolean).join(' · ');
   const series = useMemo(() => (index ? seriesFor(index, { query, stateId, product }) : []), [index, query, stateId, product]);
   const mapRows = useMemo(() => (index ? latestRowsFor(index, { query, product }) : []), [index, query, product]);
   const products = useMemo(() => distinctValues(loans, l => l.product), [loans]);
@@ -171,7 +174,7 @@ export default function LoanSearchPanel({ clientId, orgId, clientName, facilitie
 
       {moves && cuts.length > 1 && (
         <div className="rounded-xl border border-slate-200 bg-white p-3">
-          <p className="text-[10px] font-black uppercase tracking-wide text-slate-500 mb-2">Movimientos {monthLabel(cuts.at(-1)!)} vs {monthLabel(cuts.at(-2)!)} · clic para ver los créditos</p>
+          <p className="text-[10px] font-black uppercase tracking-wide text-slate-500 mb-2">Movimientos {monthLabel(cuts.at(-1)!)} vs {monthLabel(cuts.at(-2)!)} · {scopeText ? <span className="text-blue-700">solo {scopeText}</span> : 'toda la cartera'} · clic para ver los créditos</p>
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2">
             {(Object.keys(MOVEMENT_LABELS) as Movement[]).map(m => (
               <button key={m} onClick={() => setMovement(movement === m ? null : m)} disabled={!moves[m].count}

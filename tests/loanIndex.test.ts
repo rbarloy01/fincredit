@@ -100,3 +100,18 @@ test('movimientos del corte y ficha: nuevos, empeoran, desaparecen, peso y líne
   assert.equal(ins.borrowerShare, 1);
   assert.deepEqual(ins.events.map(e => e.kind), ['alta', 'empeora']);
 });
+
+test('las tarjetas de movimientos filtradas cuadran con la lista al darles clic', async () => {
+  const { movementCounts, cutoffsOf } = await import('../src/lib/loanIndex');
+  const ix = index();
+  const loans = summarizeLoans(ix);
+  const cuts = cutoffsOf(ix);
+  const f = { stateId: mexicanStateId('Zacatecas') };
+  const scoped = searchLoans(loans, f);
+  const mc = movementCounts(ix, scoped);
+  for (const m of ['nuevos', 'empeoraron', 'liquidados'] as const) {
+    assert.equal(mc[m].count, searchLoans(loans, { ...f, movement: m }, { latest: cuts.at(-1)!, prev: cuts.at(-2)! }).length, m);
+  }
+  assert.equal(mc.liquidados.count, 0, 'el liquidado es de Jalisco');
+  assert.equal(movementCounts(ix, loans).liquidados.count, 1);
+});
