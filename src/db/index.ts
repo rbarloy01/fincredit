@@ -752,7 +752,11 @@ function toSourceDocument(r: any): SourceDocument {
   };
 }
 
+// Lectura cancelada a propósito (el usuario salió de la pantalla antes de que terminara): no es una falla y no se registra.
+export const isAbortError = (e: any) => e?.name === 'AbortError' || /AbortError|signal is aborted/i.test(String(e?.message || e || ''));
+
 function err(label: string, e: any): never {
+  if (isAbortError(e)) throw Object.assign(new Error(`${label}: lectura cancelada`), { name: 'AbortError' });
   try { logDiag('query', `${label}: ${e?.message || e}`, e?.details || e?.hint || undefined, label); } catch { /* noop */ }
   throw new Error(`${label}: ${e?.message || e}`);
 }
