@@ -1,5 +1,6 @@
 import { ReportBars, ReportComposition, ReportKpis, ReportNarrativeCards } from './ReportVisuals';
 import { loadComplianceLog } from '../../lib/covenantCompliance';
+import { withReportRetry } from '../../lib/reportLoadRetry';
 import ClientReportSections from './ClientReportSections';
 import { defaultReportBlocks, normalizeReportBlocks, type ReportBlockId, type ReportBlockConfig } from '../../lib/reportSections';
 import { resolveCovenantPeriod } from '../../lib/covenantPeriodRules';
@@ -15,7 +16,7 @@ import { financialCovenantsForFacility } from '../../lib/financialCovenantScope'
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { isClientMonitored } from '../../lib/clientStatus';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts';
-import { db, Client, FinancialStatement_DB, Covenant_DB, LoanTape_DB, CustomField, Transaction, InstitutionalLiability_DB } from '../../db/index';
+import { db, Client, FinancialStatement_DB, Covenant_DB, LoanTape_DB, CustomField, Transaction, InstitutionalLiability_DB, type CovenantAnnotation } from '../../db/index';
 import { StructuredLoanTapeAnalysis } from '../../services/ai';
 import DunReportSummary from '../bureau/DunReportSummary';
 import { Download, ChevronDown, ChevronRight, MessageSquare, FileSpreadsheet, Upload, Trash2, ImageDown, ArrowUp, ArrowDown, Save, LayoutGrid } from 'lucide-react';
@@ -360,6 +361,11 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const [tapeComment, setTapeComment] = useState('');
   const [reportCommentsLoaded, setReportCommentsLoaded] = useState(false);
   const [commentError, setCommentError] = useState('');
+  // Una lectura fallida o cancelada ya no deja el botón en "Preparando reporte..." para siempre:
+  // se reintenta sola un par de veces y después se muestra el error con botón Reintentar.
+  const [settingsError, setSettingsError] = useState('');
+  const [reportLoadKey, setReportLoadKey] = useState(0);
+  const retryReportLoad = () => setReportLoadKey(k => k + 1);
   const [contractCovenantKeys, setContractCovenantKeys] = useState<string[]>([]);
   // Pagos de capital: viven en las disposiciones de la transacción (fuente única; ver capitalPayments.ts).
   const [dispositionsMap, setDispositionsMap] = useState<DispositionMap>({});
@@ -518,14 +524,15 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   useEffect(() => {
     let cancelled = false;
     setReportSettingsLoaded(false);
-    Promise.all([
+    setSettingsError('');
+    withReportRetry(() => Promise.all([
       db.getClientSetting<ReportBlockConfig[]>(client.id, layoutKey(client.id), DEFAULT_BLOCKS),
       db.getClientSetting<ReportTemplate[]>(client.id, templatesKey(client.id), []),
       db.getClientSetting<boolean>(client.id, contractFooterKey(client.id), true),
       db.getClientSetting<boolean>(client.id, layoutMigrationKey(client.id), false),
       db.getClientSetting<string>(client.id, selectedReportTransactionKey(client.id), ''),
       db.getClientSetting<string>(client.id, `finmonitor_report_period_${client.id}`, ''),
-    ]).then(([savedBlocks, templates, showFooter, migratedLayout, savedTransactionId, savedPeriod]) => {
+    ]), () => cancelled).then(([savedBlocks, templates, showFooter, migratedLayout, savedTransactionId, savedPeriod]) => {
       if (cancelled) return;
       const normalized = normalizeReportBlocks(savedBlocks);
       const recoveredBlocks = migratedLayout
@@ -545,9 +552,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         void db.setClientSetting(client.id, layoutMigrationKey(client.id), true);
         void db.setClientSetting(client.id, layoutKey(client.id), recoveredBlocks);
       }
-    });
+    }).catch(() => { if (!cancelled) setSettingsError('No se pudo cargar la configuración del reporte.'); });
     return () => { cancelled = true; };
-  }, [client.id, transactions]);
+  }, [client.id, transactions, reportLoadKey]);
 
   useEffect(() => {
     if (!reportSettingsLoaded) return;
@@ -589,12 +596,14 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     let active = true;
     setReportCommentsLoaded(false);
     setCommentError('');
-    Promise.all([
+    withReportRetry(() => Promise.all([
       db.getClientSetting<string>(client.id, `finmonitor_report_comment_${client.id}`, legacyReportComment),
-      Promise.all(condCovenants.map(async cov => ({ id: cov.id, annotations: await db.getAnnotations(cov.id) }))),
+      // Una sola consulta para todas las obligaciones (antes era una por obligación).
+      condCovenants.length ? db.getAnnotationsForCovenants(condCovenants.map(cov => cov.id)) : Promise.resolve({} as Record<string, CovenantAnnotation[]>),
       loadComplianceLog(client.id),
-    ]).then(([comment, records, compliance]) => {
+    ]), () => !active).then(([comment, annotationsById, compliance]) => {
       if (!active) return;
+      const records = condCovenants.map(cov => ({ id: cov.id, annotations: annotationsById[cov.id] || [] }));
       const comments: Record<string, string> = {};
       const statuses: Record<string, CondStatus> = {};
       const months: Record<string, string> = {};
@@ -622,9 +631,9 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       setCondStatuses(statuses);
       setCondComments(comments);
       setReportCommentsLoaded(true);
-    }).catch(() => { if (active) setCommentError('No se pudieron cargar los comentarios. Recarga el reporte antes de exportar.'); });
+    }).catch(() => { if (active) setCommentError('No se pudieron cargar los comentarios y el estatus de condiciones.'); });
     return () => { active = false; };
-  }, [client.id, legacyReportComment, condCovenants, monitoringPeriod]);
+  }, [client.id, legacyReportComment, condCovenants, monitoringPeriod, reportLoadKey]);
 
   // Borradores editables desde el panel del reporte: comentario de la línea (client.opinion) y comentarios de documentos.
   // Bitácora de comentarios por línea y periodo (lineComments.ts): el del analista va al reporte; las notas internas no.
@@ -855,7 +864,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const lineHistory = sortLineComments(lineComments.filter(c => (c.transactionId || '') === (activeReportTransactionId || '')));
 
   // Motivo por el que todavía no se puede exportar; se muestra junto al botón en vez de ignorar el clic.
-  const exportBlocker = commentError
+  const exportBlocker = settingsError || commentError
     || (!reportSettingsLoaded ? 'Cargando la configuración del reporte…'
       : !reportCommentsLoaded || !lineCommentsLoaded ? 'Cargando comentarios y estatus de condiciones…'
         : !extrasReady ? 'Cargando secciones adicionales…'
@@ -1484,7 +1493,12 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
 
   return (
     <div ref={reportRootRef} className="bg-slate-100 min-h-screen py-10 px-4 flex flex-col items-center gap-6">
-      {commentError && <p role="alert" className="text-sm text-rose-700 print:hidden">{commentError}</p>}
+      {(settingsError || commentError) && (
+        <p role="alert" className="text-sm text-rose-700 print:hidden">
+          {settingsError || commentError}{' '}
+          <button type="button" onClick={retryReportLoad} className="ml-1 font-bold underline">Reintentar</button>
+        </p>
+      )}
       <label className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 print:hidden">
         <input type="checkbox" checked={includeDetails} onChange={e => setIncludeDetails(e.target.checked)} />
         Incluir tablas de detalle después de las gráficas
@@ -1518,7 +1532,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           </button>
         </div>
         {(exportBlocker || exportMessage) && (
-          <p role={exportMessage?.tone === 'error' ? 'alert' : 'status'} className={`text-xs font-bold ${exportMessage?.tone === 'error' || (!exportMessage && commentError) ? 'text-rose-700' : exportMessage?.tone === 'ok' ? 'text-emerald-700' : 'text-slate-500'}`}>
+          <p role={exportMessage?.tone === 'error' ? 'alert' : 'status'} className={`text-xs font-bold ${exportMessage?.tone === 'error' || (!exportMessage && (settingsError || commentError)) ? 'text-rose-700' : exportMessage?.tone === 'ok' ? 'text-emerald-700' : 'text-slate-500'}`}>
             {exportMessage?.text || exportBlocker}
             {exportMessage?.tone === 'ok' && pdfLink && (
               <a href={pdfLink.url} download={pdfLink.filename} className="ml-2 underline text-indigo-700">Descargar PDF</a>
