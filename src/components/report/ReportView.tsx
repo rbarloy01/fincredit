@@ -5,7 +5,7 @@ import DraftField from '../common/DraftField';
 import ClientReportSections from './ClientReportSections';
 import { defaultReportBlocks, normalizeReportBlocks, type ReportBlockId, type ReportBlockConfig } from '../../lib/reportSections';
 import { resolveCovenantPeriod } from '../../lib/covenantPeriodRules';
-import { defaultReportTransactionId, reportMonitoringPeriods, reportCovenantEvaluation } from '../../lib/monitoringReport';
+import { defaultReportTransactionId, reportMonitoringPeriods, reportCovenantEvaluation, latestDataMonth, latestDataMonthUpTo } from '../../lib/monitoringReport';
 import { aforoCovenantForFacility } from '../../lib/aforoFacilities';
 import AforoReportPage from './AforoReportPage';
 import { aforoObservedRatio, aforoHistoryForMonths, aforoMissingAsBreach, formatAforoX, hasEvaluatedAforo, hasRecordedAforo, investorAforoMark, lastReportedAforo } from '../../lib/aforoMonitoring';
@@ -37,7 +37,7 @@ import {
   formatPercent as formatLiabilityPercent,
   LIABILITY_TYPE_LABELS,
 } from '../../lib/institutionalLiabilitiesAnalytics';
-import { sortLoanTapesByPeriod, storedAnalysisFor } from '../../lib/loanTapeAnalytics';
+import { loanTapeFileDates, sortLoanTapesByPeriod, storedAnalysisFor } from '../../lib/loanTapeAnalytics';
 import { transactionDispositionsKey } from '../../lib/crmTransactionLinks';
 import { dispositionBalance, dispositionStatus, facilityUsage, type FacilityDisposition } from '../../lib/facilityLife';
 import { AMORTIZATION_STATUS_LABEL, defaultStats, facilityAmortizations, hasCapitalPayments, monthEndDate, principalForMonth, removeAmortization, upsertAmortization, type Amortization } from '../../lib/capitalPayments';
@@ -351,6 +351,8 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const [covenantMeasurementConfig, setCovenantMeasurementConfig] = useState<CovenantMeasurementConfigMap>({});
   const [reportSettingsLoaded, setReportSettingsLoaded] = useState(false);
   const [savedMonitoringPeriod, setSavedMonitoringPeriod] = useState('');
+  // Periodo elegido a mano en esta sesión: manda aunque haya datos más nuevos.
+  const [pickedMonitoringPeriod, setPickedMonitoringPeriod] = useState('');
   const commercialField = customFields.find(f => f.id === 'commercial_name' || f.label === 'Nombre comercial');
   const commercialName = commercialField?.value || client.name;
 
@@ -413,8 +415,14 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const selectedCreditLineAmount = selectedReportTransaction?.originalAmount || client.totalCreditValue || 0;
   const selectedCurrency = selectedReportTransaction?.currency || client.currency || 'MXN';
   const canUseSelectedLegacyFallback = canUseLegacyFacilityFallback(activeReportTransactionId, transactions.length);
-  const latestPeriodKey = firstValidMonth(latest?.periodDate, latest?.period, client.lastPeriod, client.reportDate);
-  const monitoringPeriod = savedMonitoringPeriod || latestPeriodKey || monthKey(new Date().toISOString());
+  // Meses con dato: estados financieros y cortes de loan tape (fecha del archivo, nunca la fecha de carga).
+  const statementMonths = useMemo(() => sortedStatements.map(st => firstValidMonth(st.periodDate, st.period)), [sortedStatements]);
+  const tapeMonths = useMemo(() => loanTapes.flatMap(tape => loanTapeFileDates(tape)), [loanTapes]);
+  // Lo más nuevo manda: si llegó un tape de octubre y el último estado es de septiembre, el reporte abre en octubre.
+  const latestPeriodKey = latestDataMonth(statementMonths, tapeMonths) || firstValidMonth(client.lastPeriod, client.reportDate);
+  const monitoringPeriod = pickedMonitoringPeriod
+    || [savedMonitoringPeriod, latestPeriodKey].filter(Boolean).sort().at(-1)
+    || monthKey(new Date().toISOString());
   const aforoPeriodKeys = useMemo(() => monitoringWindow(monitoringPeriod), [monitoringPeriod]);
   const periodLabel = (period: string) => fmtDate(period);
   const covenantsForReport = useMemo(() => {
@@ -455,11 +463,8 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const allScopedAforoHistory = useMemo(() => (client.aforoHistory || []).filter(item => item.transactionId === activeReportTransactionId || (!item.transactionId && canUseSelectedLegacyFallback)), [client.aforoHistory, activeReportTransactionId, canUseSelectedLegacyFallback]);
   const reportPeriods = paymentHistory.map(p => p.month || '').filter(Boolean);
   const reportPeriod = monitoringPeriod || latest?.period || reportPeriods.at(-1) || '—';
-  // Corte con estado financiero que se usa para los covenants: el del periodo elegido o el último anterior.
-  const covenantCutPeriod = useMemo(() => {
-    const months = sortedStatements.map(st => firstValidMonth(st.periodDate, st.period)).filter(m => m && m <= monitoringPeriod).sort();
-    return months.at(-1) || '';
-  }, [sortedStatements, monitoringPeriod]);
+  // Corte de los covenants: el último mes con estado financiero o loan tape hasta el periodo elegido.
+  const covenantCutPeriod = useMemo(() => latestDataMonthUpTo(statementMonths, tapeMonths, monitoringPeriod), [statementMonths, tapeMonths, monitoringPeriod]);
   // El aforo no es un indicador financiero del reporte: va en su propia sección (cortes de la pestaña Aforo).
   const financialCovenantBase = useMemo(() => covenantsForReport.filter(c => c.type === 'financial' && c.formula !== 'aforo:facility'), [covenantsForReport]);
   const covenantTrendById = useMemo(() => {
@@ -472,7 +477,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
     [covenantTrendById, financialCovenantBase]
   );
   const measurementFor = (covenantId: string): CovenantMeasurementConfig => covenantMeasurementConfig[covenantId] || { frequency: 'mensual', startPeriod: '' };
-  // Las columnas arrancan en el último corte con estado financiero (aunque el reporte sea de un mes posterior).
+  // Las columnas arrancan en el último corte con dato (estado financiero o tape), aunque el reporte sea de un mes posterior.
   const covenantPeriodsForFrequency = (frequency: CovenantMeasurementFrequency) => reportMonitoringPeriods(covenantCutPeriod || monitoringPeriod, frequency);
   const covenantFrequencyGroups = useMemo(() => (['mensual', 'trimestral', 'semestral', 'anual'] as CovenantMeasurementFrequency[])
     .map(frequency => ({
@@ -480,7 +485,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
       covenants: financialCovenants.filter(cov => measurementFor(cov.id).frequency === frequency),
       periods: covenantPeriodsForFrequency(frequency),
     }))
-    .filter(group => group.covenants.length > 0), [covenantMeasurementConfig, financialCovenants, monitoringPeriod]);
+    .filter(group => group.covenants.length > 0), [covenantMeasurementConfig, financialCovenants, monitoringPeriod, covenantCutPeriod]);
   const statementByMonth = useMemo(() => new Map(
     sortedStatements.map(statement => [firstValidMonth(statement.periodDate, statement.period), statement])
   ), [sortedStatements]);
@@ -548,6 +553,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         void db.setClientSetting(client.id, selectedReportTransactionKey(client.id), nextTransactionId);
       }
       setSavedMonitoringPeriod(firstValidMonth(savedPeriod));
+      setPickedMonitoringPeriod('');
       setReportSettingsLoaded(true);
       if (!migratedLayout) {
         void db.setClientSetting(client.id, layoutMigrationKey(client.id), true);
@@ -721,6 +727,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const updateMonitoringPeriod = (period: string) => {
     const month = monthKey(period);
     setSavedMonitoringPeriod(month);
+    setPickedMonitoringPeriod(month);
     void db.setClientSetting(client.id, `finmonitor_report_period_${client.id}`, month);
     onClientUpdate({ lastPeriod: month });
   };
@@ -2297,7 +2304,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
             {/* Sin nota de corte (pedido del usuario 2026-12-04); solo se avisa cuando no hay estados financieros. */}
             {!covenantCutPeriod && (
               <p style={{ fontSize: 9, color: '#64748b', margin: '0 0 10px 0' }}>
-                Sin estados financieros cargados hasta el periodo del reporte; los indicadores aparecen sin dato.
+                Sin estados financieros ni loan tapes cargados hasta el periodo del reporte; los indicadores aparecen sin dato.
               </p>
             )}
             {covenantFrequencyGroups.map(group => (
