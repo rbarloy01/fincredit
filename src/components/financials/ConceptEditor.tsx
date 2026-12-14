@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Plus } from 'lucide-react';
-import { formulaLabel } from '../../lib/financialMetrics';
 import { parseNullableFinancialNumber } from '../../lib/numberParsing';
+import { finalizeFormulaTokens } from '../../lib/formulaBar';
+import FormulaBarInput from '../common/FormulaBarInput';
 
 type StatementType = 'balance_general' | 'estado_resultados' | 'flujo_efectivo' | 'otro';
 const typeLabel: Record<StatementType, string> = {
@@ -21,10 +22,10 @@ export default function ConceptEditor({ allNames, conceptLabels, savingConcept, 
   const [conceptTokens, setConceptTokens] = useState<string[]>([]);
   const [selectedConceptAccount, setSelectedConceptAccount] = useState('');
   const [conceptNumber, setConceptNumber] = useState('');
-  const conceptFormula = conceptTokens.length ? `expr:${JSON.stringify(conceptTokens)}` : '';
   const addConcept = async () => {
     if (!conceptName.trim() || !conceptTokens.length || savingConcept) return;
-    if (await onSave(conceptName.trim(), conceptTokens)) {
+    const finalized = finalizeFormulaTokens(conceptTokens);
+    if (await onSave(conceptName.trim(), finalized.errors.length ? conceptTokens : finalized.tokens)) {
       setConceptName(''); setConceptTokens([]);
     }
   };
@@ -102,8 +103,8 @@ export default function ConceptEditor({ allNames, conceptLabels, savingConcept, 
             </div>
           </div>
 
-          <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 text-xs font-mono text-slate-700 mb-4 min-h-10">
-            {conceptFormula ? formulaLabel(conceptFormula, conceptLabels) : 'Fórmula vacía'}
+          <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 mb-4 min-h-10">
+            <FormulaBarInput tokens={conceptTokens} labels={conceptLabels} onChange={setConceptTokens} className="w-full bg-transparent text-xs font-mono text-slate-700 outline-none" />
           </div>
 
   </>;

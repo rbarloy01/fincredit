@@ -21,6 +21,8 @@ import { resolveCovenantPeriod, withCovenantPeriodRules, type CovenantPeriodRule
 import CovenantBuilder, { type CovenantBuilderSave } from './CovenantBuilder';
 import { thresholdToStore } from '../../lib/covenantBuilder';
 import { parseFormulaText } from '../../lib/formulaText';
+import { finalizeFormulaTokens } from '../../lib/formulaBar';
+import FormulaBarInput from '../common/FormulaBarInput';
 import { buildFavoriteInsights, explainFormula, favoritesDefaultKey, favoritesSettingKey, indicatorKey, loadFavoriteKeys, summarizeFavorites, toggleFavorite, type FavoriteInsight } from '../../lib/indicatorInsights';
 
 const FavButton: React.FC<{ active: boolean; onClick: () => void; size?: string }> = ({ active, onClick, size = 'w-4 h-4' }) => (
@@ -430,7 +432,9 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
 
   const saveFormula = async (cov: Covenant_DB, scope: 'global' | 'period') => {
     const latestPeriod = editingPeriod(cov);
-    const tokens = formulaDrafts[cov.id] || [];
+    // Un "-" al inicio o tras otro operador (desde los botones) se guarda como "-1 *"; el evaluador no tiene menos unario.
+    const finalized = finalizeFormulaTokens(formulaDrafts[cov.id] || []);
+    const tokens = finalized.errors.length ? formulaDrafts[cov.id] || [] : finalized.tokens;
     if (tokens.length === 0) return;
     setSavingAction(`${cov.id}:formula:${scope}`);
     try {
@@ -1542,11 +1546,17 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                       <div className="grid grid-cols-[40px_1fr] items-stretch overflow-hidden rounded-lg border border-slate-300 bg-white">
                         <div className="flex items-center justify-center border-r border-slate-300 bg-slate-100 text-xs font-black text-slate-500">fx</div>
                         <div className={formulaBarClass}>
-                          {(formulaDrafts[cov.id] || []).length === 0 ? <span className="text-slate-400">Carga o construye una fórmula</span> : formulaLabel(`expr:${JSON.stringify(formulaDrafts[cov.id])}`, labelMap)}
+                          <FormulaBarInput
+                            tokens={formulaDrafts[cov.id] || []}
+                            labels={labelMap}
+                            onChange={tokens => setFormulaDrafts(p => ({ ...p, [cov.id]: tokens }))}
+                            placeholder="Escribe la fórmula o constrúyela abajo: [Utilidad Neta] * -1"
+                          />
                         </div>
                       </div>
                       {editingStatement && (formulaDrafts[cov.id] || []).length > 0 && (() => {
-                        const preview = evaluateFormula(`expr:${JSON.stringify(formulaDrafts[cov.id])}`, editingStatement, statementsForCovenant(cov));
+                        const previewTokens = finalizeFormulaTokens(formulaDrafts[cov.id]);
+                        const preview = previewTokens.errors.length ? null : evaluateFormula(`expr:${JSON.stringify(previewTokens.tokens)}`, editingStatement, statementsForCovenant(cov));
                         return (
                           <div className="rounded-lg border border-indigo-100 bg-indigo-50 px-3 py-2 text-xs text-indigo-900">
                             <span className="font-black uppercase tracking-widest text-indigo-500 mr-2">Preview {latestPeriod}</span>
