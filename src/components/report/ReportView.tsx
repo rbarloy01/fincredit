@@ -1,6 +1,7 @@
 import { ReportBars, ReportComposition, ReportKpis, ReportNarrativeCards } from './ReportVisuals';
 import { loadComplianceLog } from '../../lib/covenantCompliance';
 import { withReportRetry } from '../../lib/reportLoadRetry';
+import DraftField from '../common/DraftField';
 import ClientReportSections from './ClientReportSections';
 import { defaultReportBlocks, normalizeReportBlocks, type ReportBlockId, type ReportBlockConfig } from '../../lib/reportSections';
 import { resolveCovenantPeriod } from '../../lib/covenantPeriodRules';
@@ -654,14 +655,16 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
   const persistLineComments = (next: LineComment[]) => { setLineComments(next); void saveLineComments(client.id, next); };
   const saveDocs = (next: typeof docDrafts) => { setDocDrafts(next); onClientUpdate({ documentation: next }); };
 
-  const handleTapeCommentBlur = async () => {
-    await db.setClientSetting(client.id, `finmonitor_report_comment_${client.id}`, tapeComment);
+  const handleTapeCommentBlur = async (value: string) => {
+    setTapeComment(value);
+    await db.setClientSetting(client.id, `finmonitor_report_comment_${client.id}`, value);
   };
 
   // Save condition comment + status as annotation on blur
-  const handleCondBlur = async (covId: string) => {
+  const handleCondBlur = async (covId: string, value?: string) => {
+    if (value !== undefined) setCondComments(prev => ({ ...prev, [covId]: value }));
     const status = condStatuses[covId] || 'SIN_DATO';
-    const comment = condComments[covId] || '';
+    const comment = value ?? condComments[covId] ?? '';
     if (!comment.trim()) return;
     await db.addAnnotation({
       covenantId: covId,
@@ -1621,11 +1624,11 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <label>
             <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Nombre comercial / acreditado</span>
-            <input value={commercialName} onChange={e => updateCommercialName(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400" />
+            <DraftField value={commercialName} onCommit={v => { void updateCommercialName(v); }} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400" />
           </label>
           <label>
             <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Contrato</span>
-            <input value={client.contractName || ''} onChange={e => onClientUpdate({ contractName: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400" />
+            <DraftField value={client.contractName || ''} onCommit={v => onClientUpdate({ contractName: v })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400" />
           </label>
           {transactions.length > 0 && (
             <label>
@@ -1653,7 +1656,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
           </label>
           <label>
             <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Analista</span>
-            <input value={client.analystName || ''} onChange={e => onClientUpdate({ analystName: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400" />
+            <DraftField value={client.analystName || ''} onCommit={v => onClientUpdate({ analystName: v })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-400" />
           </label>
           <label>
             <span className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Fecha Reporte</span>
@@ -1902,10 +1905,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                       </span>
                     )}
                   </div>
-                  <textarea
+                  <DraftField
+                    multiline
                     value={tapeComment}
-                    onChange={e => setTapeComment(e.target.value)}
-                    onBlur={handleTapeCommentBlur}
+                    onCommit={v => { void handleTapeCommentBlur(v); }}
                     rows={6}
                     placeholder={TAPE_PLACEHOLDER}
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400 transition-all placeholder:text-slate-300 placeholder:text-xs"
@@ -1940,10 +1943,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                     )}
                   </div>
                 </div>
-                <textarea
+                <DraftField
+                  multiline
                   value={analystDraft}
-                  onChange={e => setAnalystDraft(e.target.value)}
-                  onBlur={() => saveAnalystComment(analystDraft)}
+                  onCommit={v => { setAnalystDraft(v); saveAnalystComment(v); }}
                   rows={8}
                   placeholder="Situación de la línea en el corte: saldo, pagos, mora, riesgos y siguientes pasos. Sale en la primera hoja del reporte."
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400"
@@ -1955,9 +1958,11 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
               <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
                 <p className="text-xs font-black text-amber-900 uppercase tracking-widest mb-1">Notas internas · no salen en el reporte</p>
                 <p className="text-xs text-amber-800 mb-2">Para análisis cuantitativo o notas de la app. Se consultan en Company Overview.</p>
-                <textarea
+                <DraftField
+                  multiline
                   value={internalDraft}
-                  onChange={e => setInternalDraft(e.target.value)}
+                  onCommit={setInternalDraft}
+                  onDraft={v => { if (!v.trim() !== !internalDraft.trim()) setInternalDraft(v); }}
                   rows={3}
                   placeholder="Nota interna para este periodo"
                   className="w-full bg-white border border-amber-200 rounded-lg px-3 py-2 text-sm text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-amber-400"
@@ -2022,10 +2027,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                             </button>
                           )}
                         </div>
-                        <textarea
+                        <DraftField
+                          multiline
                           value={doc.comments || ''}
-                          onChange={e => setDocDrafts(docDrafts.map((d, i) => i === index ? { ...d, comments: e.target.value } : d))}
-                          onBlur={() => saveDocs(docDrafts)}
+                          onCommit={v => saveDocs(docDrafts.map((d, i) => i === index ? { ...d, comments: v } : d))}
                           rows={2}
                           placeholder="Comentario del documento"
                           className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400"
@@ -2035,7 +2040,7 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                   </div>
                   <div className="mt-3 flex flex-wrap items-end gap-2 rounded-xl border border-dashed border-slate-300 p-3">
                     <label className="flex-1 min-w-48 text-[10px] font-black text-slate-400 uppercase">Documento
-                      <input value={newDoc.name} onChange={e => setNewDoc({ ...newDoc, name: e.target.value })} placeholder="Ej. Estados financieros internos" className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800 normal-case font-normal" />
+                      <DraftField value={newDoc.name} onCommit={v => setNewDoc(prev => ({ ...prev, name: v }))} onDraft={v => { if (!v.trim() !== !newDoc.name.trim()) setNewDoc(prev => ({ ...prev, name: v })); }} placeholder="Ej. Estados financieros internos" className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800 normal-case font-normal" />
                     </label>
                     <label className="text-[10px] font-black text-slate-400 uppercase">Fecha
                       <input type="month" value={newDoc.date} onChange={e => setNewDoc({ ...newDoc, date: e.target.value })} className="mt-1 block bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800" />
@@ -2102,10 +2107,10 @@ const ClientReportView: React.FC<Props> = ({ client, statements, covenants, loan
                                   </button>
                                 ))}
                               </div>
-                              <textarea
+                              <DraftField
+                                multiline
                                 value={condComments[cov.id] || ''}
-                                onChange={e => setCondComments(prev => ({ ...prev, [cov.id]: e.target.value }))}
-                                onBlur={() => handleCondBlur(cov.id)}
+                                onCommit={v => { void handleCondBlur(cov.id, v); }}
                                 rows={2}
                                 placeholder={`Comentario de la empresa sobre esta condición... (ej: Se entregó evidencia el DD/MM/AAAA, pendiente verificar...)`}
                                 className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400 transition-all placeholder:text-slate-300"
