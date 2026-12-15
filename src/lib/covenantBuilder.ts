@@ -56,7 +56,7 @@ export const limitText = (value: string, unit: LimitUnit) => {
 export function limitSentence(name: string, kind: LimitKind, value: string, unit: LimitUnit): string {
   const label = name.trim() || 'El indicador';
   if (kind === 'none') return `${label} se registra solo como seguimiento: no tiene límite y nunca se marca en incumplimiento.`;
-  return `Cumple si ${label} es ${KIND_WORDS[kind]} ${limitText(value, unit)}. Se marca en alerta cuando queda a menos de 15% del límite.`;
+  return `Cumple si ${label} es ${KIND_WORDS[kind]} ${limitText(value, unit)}. Se marca en alerta cuando queda a menos de ${unit === 'percent' ? '5 puntos porcentuales' : '15%'} del límite (se puede cambiar por covenant).`;
 }
 
 export interface BuilderDraft { name: string; formula: string; kind: LimitKind; limit: string; unit: LimitUnit; description?: string }

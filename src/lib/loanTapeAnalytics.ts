@@ -815,8 +815,10 @@ export function standardizeLoanTape(rows: any[], fileName?: string, overrides: M
   return { standardized, mappingReport: notes, dpdValidation };
 }
 
+// Castigada / castigado = cartera dada de baja (write-off): ya no es cartera viva ni cuenta en el saldo (Crefinca 2026-12-15).
+export const WRITTEN_OFF_STATUS_RE = /\bcastigad[oa]s?\b/;
 export function activeRows(rows: StandardLoan[]) {
-  return rows.filter(r => !PAID_STATUSES.includes(normalize(r.loan_status)));
+  return rows.filter(r => { const s = normalize(r.loan_status); return !PAID_STATUSES.includes(s) && !WRITTEN_OFF_STATUS_RE.test(s); });
 }
 
 export function latestRows(rows: StandardLoan[]) {

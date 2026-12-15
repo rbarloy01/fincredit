@@ -50,7 +50,7 @@ test('preview warns when an input has no data (it would silently count as 0) and
 });
 
 test('limit sentences are plain Spanish and validation lists what is missing', () => {
-  assert.equal(limitSentence('ICAP', 'gte', '15', 'percent'), 'Cumple si ICAP es mayor o igual a 15%. Se marca en alerta cuando queda a menos de 15% del límite.');
+  assert.equal(limitSentence('ICAP', 'gte', '15', 'percent'), 'Cumple si ICAP es mayor o igual a 15%. Se marca en alerta cuando queda a menos de 5 puntos porcentuales del límite (se puede cambiar por covenant).');
   assert.match(limitSentence('Costo', 'none', '', 'number'), /nunca se marca en incumplimiento/);
   assert.deepEqual(draftErrors({ name: '', formula: '', kind: 'lte', limit: '', unit: 'number' }), ['Ponle un nombre al covenant.', 'Define qué se mide.', 'Escribe el valor del límite.']);
   assert.deepEqual(draftErrors({ name: 'a', formula: 'f', kind: 'none', limit: '', unit: 'number' }), []);

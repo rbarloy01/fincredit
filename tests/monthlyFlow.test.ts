@@ -43,7 +43,9 @@ test('índice de rentabilidad mensual = resultado del mes / inversiones en instr
   assert.ok(Math.abs(evaluateFormula(monthlyIndex, at('2026-08-31'), series)! - -891_000 / 45_569_000) < 1e-12);
   assert.equal(evaluateFormula(monthlyIndex, at('2026-07-31'), series), null);
   const cov = { id: 'c', clientId: 'rg', name: 'Índice de Rentabilidad', type: 'financial', formula: monthlyIndex, operator: 'gte', threshold: '-0.035', description: 'Unidad de medición: %', isCustom: true, createdAt: '' } as Covenant_DB;
-  assert.equal(evaluateCovenantForStatement(cov, at('2026-09-30'), series).status, 'cumple');
+  // 0.23% contra un mínimo de −3.5%: 3.73 pp de holgura, menos de los 5 pp de alerta por omisión (regla 2026-12-15).
+  assert.equal(evaluateCovenantForStatement(cov, at('2026-09-30'), series).status, 'alerta');
+  assert.equal(evaluateCovenantForStatement({ ...cov, formulaByPeriod: { __finmonitor_alert_margin__: '0.01' } }, at('2026-09-30'), series).status, 'cumple');
   assert.equal(evaluateCovenantForStatement(cov, at('2026-07-31'), series).status, 'sin_dato');
 });
 

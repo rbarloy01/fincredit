@@ -20,6 +20,7 @@ import CovenantPeriodRulesEditor from './CovenantPeriodRulesEditor';
 import { resolveCovenantPeriod, withCovenantPeriodRules, type CovenantPeriodRule } from '../../lib/covenantPeriodRules';
 import CovenantBuilder, { type CovenantBuilderSave } from './CovenantBuilder';
 import { thresholdToStore } from '../../lib/covenantBuilder';
+import { storedAlertMargin, withAlertMargin } from '../../lib/covenantAlert';
 import { parseFormulaText } from '../../lib/formulaText';
 import { finalizeFormulaTokens } from '../../lib/formulaBar';
 import FormulaBarInput from '../common/FormulaBarInput';
@@ -197,7 +198,7 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
   const [formulaPeriods, setFormulaPeriods] = useState<Record<string, string>>({});
   const [formulaDrafts, setFormulaDrafts] = useState<Record<string, string[]>>({});
   const [monthFlowDraft, setMonthFlowDraft] = useState<Record<string, boolean>>({});
-  const [limitDrafts, setLimitDrafts] = useState<Record<string, { operator: Covenant_DB['operator']; threshold: string }>>({});
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, { operator: Covenant_DB['operator']; threshold: string; alert?: string }>>({});
   const [chatDrafts, setChatDrafts] = useState<Record<string, { prompt: string; result: string }>>({});
   const [concepts, setConcepts] = useState<DefinedConcept[]>([]);
   const [globalTemplates, setGlobalTemplates] = useState<GlobalCovenantTemplate[]>([]);
@@ -738,7 +739,13 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
       const unit = displayMode === 'percent' || ((!displayMode || displayMode === 'auto') && isPercentCovenant(cov)) ? 'percent' : 'number';
       const threshold = thresholdToStore(draft.threshold, unit);
       if (draft.operator !== 'none' && !threshold) { flashNotice('Escribe un límite válido antes de guardar.'); return; }
-      const updates = { operator: draft.operator, threshold: draft.operator === 'none' ? '' : threshold, description: withCovenantUnit(real.description, unit) };
+      // Margen de alerta del covenant: en % se captura en puntos porcentuales; vacío = el de omisión (5 pp).
+      const alertText = String(draft.alert ?? '').trim().replace('%', '').replace(',', '.');
+      const alertInput = alertText === '' ? null : Number(alertText);
+      if (alertInput !== null && !(Number.isFinite(alertInput) && alertInput >= 0)) { flashNotice('Escribe un margen de alerta válido.'); return; }
+      const alertMargin = alertInput === null ? null : unit === 'percent' ? alertInput / 100 : alertInput;
+      const updates = { operator: draft.operator, threshold: draft.operator === 'none' ? '' : threshold, description: withCovenantUnit(real.description, unit),
+        ...(draft.alert !== undefined ? { formulaByPeriod: withAlertMargin(real, alertMargin) } : {}) };
       await db.updateCovenant(real.id, updates);
       setCovenants(prev => {
         const exists = prev.some(item => item.id === real.id);
@@ -1523,6 +1530,23 @@ const FinancialCovenantsPanel: React.FC<Props> = ({ clientId, clientName = '', t
                         {savingAction === `${cov.id}:limit` ? 'Guardando...' : 'Guardar umbral'}
                       </button>
                     </div>
+                    {limitDraft.operator !== 'none' && (() => {
+                      const pct = isPercentCovenant(cov);
+                      const stored = storedAlertMargin(cov);
+                      const shown = limitDraft.alert ?? (stored === null ? '' : String(pct ? Number((stored * 100).toFixed(2)) : stored));
+                      return (
+                        <label className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-600 mb-4">
+                          Alerta (amarillo) cuando quede a menos de
+                          <input
+                            value={shown}
+                            onChange={e => setLimitDrafts(p => ({ ...p, [cov.id]: { ...limitDraft, alert: e.target.value } }))}
+                            placeholder={pct ? '5' : '15% del límite'}
+                            className={`${inputClass} w-28`}
+                          />
+                          {pct ? 'puntos porcentuales del límite (vacío = 5)' : 'del límite (mismas unidades que el umbral)'} · se guarda con «Guardar umbral»
+                        </label>
+                      );
+                    })()}
                     <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Editar fórmula global o excepción de un corte</p>
                     <label className="block text-xs font-bold text-slate-600 mb-3">Corte para la excepción
                       <select className={inputClass} value={latestPeriod} onChange={e => {

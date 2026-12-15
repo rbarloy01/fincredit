@@ -17,3 +17,14 @@ test('NO PAGADO vencido al corte deriva los días desde el vencimiento; sin venc
   assert.equal(byId.get('2')?.days_overdue, 0);
   assert.equal(byId.get('3')?.days_overdue, 981);
 });
+
+test('los créditos castigados salen de la cartera viva', async () => {
+  const { activeRows } = await import('../src/lib/loanTapeAnalytics');
+  const rows = [
+    { loan_id: '1', loan_status: 'NO PAGADO', outstanding_balance: 100 },
+    { loan_id: '2', loan_status: 'CASTIGADA', outstanding_balance: 4146667 },
+    { loan_id: '3', loan_status: 'NO PAGADO CASTIGADO', outstanding_balance: 4000000 },
+    { loan_id: '4', loan_status: 'PAGADO', outstanding_balance: 50 },
+  ] as any[];
+  assert.deepEqual(activeRows(rows).map(r => r.loan_id), ['1']);
+});

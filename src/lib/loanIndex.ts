@@ -2,7 +2,7 @@
 // Un renglón compacto por crédito y por tape cargado; se guarda en Storage junto a los tapes
 // (<org>/<cliente>/loan_tape_data/_loan_index.json) y se actualiza solo con los tapes nuevos o editados.
 // La calidad (vigente/atrasada/vencida) sale de portfolioRules.classifyDpd: nunca umbrales propios.
-import { PAID_STATUSES, type StandardLoan } from './loanTapeAnalytics';
+import { PAID_STATUSES, WRITTEN_OFF_STATUS_RE, type StandardLoan } from './loanTapeAnalytics';
 import { classifyDpd, type QualityKey } from './portfolioRules';
 import { mexicanStateId } from './mexicoStates';
 
@@ -33,7 +33,8 @@ const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : n
 const text = (v: unknown) => (v === null || v === undefined || String(v).trim() === '' ? null : String(v).trim());
 
 const isLoanRow = (r: StandardLoan) => !r.source_granularity || r.source_granularity === 'loan';
-const isPaid = (status: unknown) => PAID_STATUSES.includes(norm(status));
+// Castigados (write-off) tampoco son cartera viva.
+const isPaid = (status: unknown) => PAID_STATUSES.includes(norm(status)) || WRITTEN_OFF_STATUS_RE.test(norm(status));
 
 // Llave estable entre cortes: el ID de crédito del archivo; si no trae ID, una huella (acreditado + monto + originación).
 export function loanKey(r: Pick<StandardLoan, 'loan_id' | 'client' | 'amount' | 'start_date'>): string {

@@ -4,6 +4,7 @@ import { financialCalculationValue } from './financialCalculation';
 import { reportedEquity } from './reportedEquity';
 import { readClientConcepts } from './clientConcepts';
 import { isTapeOnlyCut, tapeCutsAfter } from './tapeOnlyCut';
+import { alertMarginFor, isNearLimit } from './covenantAlert';
 import { TAPE_MAX_BALANCE_GAP, TAPE_REF_LABELS, TAPE_REF_PREFIX, isTapePointUsable, tapeBalanceGap, tapeIsOffBalanceManaged, tapeDpdCoverage, tapeMetric, tapePointForPeriod, tapeRefValue } from './tapePortfolioCache';
 import { findConsolidatedMetricValue, metricAliases } from './accountConsolidation';
 import { parseNullableFinancialNumber } from './numberParsing';
@@ -1297,12 +1298,10 @@ function evaluateCovenantBase(cov: Covenant_DB, stmt: FinancialStatement_DB, sib
   if (cov.operator === 'lt') ok = value < threshold;
   if (cov.operator === 'lte') ok = value <= threshold;
   if (!ok) return { value, status: 'incumple', formula };
-  // "Alerta" flags values sitting within 15% of the threshold, scaled by the
-  // threshold's own magnitude. That's undefined when threshold is 0 (nothing
-  // is "close to zero" in relative terms), so a compliant value can't be
-  // near-breach in that case — just report cumple.
-  if (threshold === 0) return { value, status: 'cumple', formula };
-  return { value, status: Math.abs((value - threshold) / threshold) < 0.15 ? 'alerta' : 'cumple', formula };
+  // "Alerta" = cumple pero dentro del margen de alerta del covenant (covenantAlert): por omisión 5 puntos porcentuales
+  // en los de %, 15% del límite en los demás; cada covenant puede tener el suyo.
+  const margin = alertMarginFor(cov, threshold, isPercentCovenant(cov));
+  return { value, status: isNearLimit(value, threshold, margin) ? 'alerta' : 'cumple', formula };
 }
 
 export function evaluateCovenantAuto(cov: Covenant_DB, statements: FinancialStatement_DB[]): { value: number | null; status: RatioStatus; mode: 'auto' | 'manual'; breachLevel?: 1 | 2; rule?: CovenantPeriodRule } {
