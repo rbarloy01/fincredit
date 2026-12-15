@@ -25,6 +25,7 @@ import { evaluateCovenantForStatement } from './financialMetrics';
 import { aforoObservedRatio, hasEvaluatedAforo, recordedAforoStatus } from './aforoMonitoring';
 import { resolveCovenantPeriod } from './covenantPeriodRules';
 import { tapePointForPeriod } from './tapePortfolioCache';
+import { isTapeOnlyCut, tapeOnlyCut } from './tapeOnlyCut';
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
@@ -44,8 +45,7 @@ export function latestDataMonthUpTo(statementMonths: Array<string | undefined>, 
 // los que necesitan cuentas del estado quedan sin dato (nunca se inventan).
 function tapeOnlyStatement(clientId: string, period: string): FinancialStatement_DB | null {
   const point = tapePointForPeriod(clientId, `${period}-01`);
-  if (!point) return null;
-  return { id: `tape:${clientId}:${period}`, clientId, period, periodDate: point.cutoff.slice(0, 10), fileName: point.fileName || '', documentType: 'loan_tape', rawLineItems: [], mappedData: {}, extraAccounts: [], uploadDate: '' } as unknown as FinancialStatement_DB;
+  return point ? tapeOnlyCut(clientId, point.cutoff, point.fileName || '') : null;
 }
 
 // Aforo has its own recorded cuts. A missing financial statement must not erase it.
@@ -56,7 +56,7 @@ export function reportCovenantEvaluation(cov: Covenant_DB, period: string, state
     if (!statement) return { value: null, status: cov.monitoringPaused ? 'pausado' : 'sin_dato' };
     const result = evaluateCovenantForStatement(cov, statement, statements);
     // Sin estado financiero un indicador que no sale del tape no tiene valor: sin dato, nunca "cumple".
-    return result.value === null && statement.id.startsWith('tape:') && !cov.monitoringPaused ? { value: null, status: 'sin_dato' } : result;
+    return result.value === null && isTapeOnlyCut(statement) && !cov.monitoringPaused ? { value: null, status: 'sin_dato' } : result;
   }
   const resolved = resolveCovenantPeriod(cov, period, period);
   if (!resolved.applicable) return { value: null, status: cov.monitoringPaused ? 'pausado' : 'no_aplica' };

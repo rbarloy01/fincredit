@@ -3,6 +3,7 @@ import { accountFeedbackFor, feedbackValue } from './accountFeedback';
 import { financialCalculationValue } from './financialCalculation';
 import { reportedEquity } from './reportedEquity';
 import { readClientConcepts } from './clientConcepts';
+import { isTapeOnlyCut, tapeCutsAfter } from './tapeOnlyCut';
 import { TAPE_MAX_BALANCE_GAP, TAPE_REF_LABELS, TAPE_REF_PREFIX, isTapePointUsable, tapeBalanceGap, tapeIsOffBalanceManaged, tapeDpdCoverage, tapeMetric, tapePointForPeriod, tapeRefValue } from './tapePortfolioCache';
 import { findConsolidatedMetricValue, metricAliases } from './accountConsolidation';
 import { parseNullableFinancialNumber } from './numberParsing';
@@ -1308,6 +1309,20 @@ export function evaluateCovenantAuto(cov: Covenant_DB, statements: FinancialStat
   const latest = [...statements].sort((a, b) => a.periodDate.localeCompare(b.periodDate)).at(-1);
   if (cov.monitoringPaused) {
     return { value: latest && cov.type === 'financial' && !cov.complianceStatus?.startsWith('manual:') ? evaluateCovenantForStatement(cov, latest, statements).value : null, status: 'pausado', mode: cov.complianceStatus ? 'manual' : 'auto' };
+  }
+  if (cov.type === 'financial' && !cov.complianceStatus?.startsWith('manual:')) {
+    // Lo más nuevo manda: un loan tape posterior al último estado financiero mide los indicadores que salen del tape;
+    // los que necesitan el estado se quedan con su último estado financiero (no pasan a sin dato).
+    const realStatements = statements.filter(s => !isTapeOnlyCut(s));
+    const lastReal = [...realStatements].sort((a, b) => a.periodDate.localeCompare(b.periodDate)).at(-1);
+    const candidates = [...statements, ...tapeCutsAfter(cov.clientId, latest?.periodDate.slice(0, 7) || '')]
+      .sort((a, b) => b.periodDate.localeCompare(a.periodDate));
+    for (const cut of candidates) {
+      if (!isTapeOnlyCut(cut)) break;
+      const result = evaluateCovenantForStatement(cov, cut, statements);
+      if (result.value !== null && result.status !== 'no_aplica') return { value: result.value, status: result.status, mode: 'auto', ...(result.rule ? { rule: result.rule, breachLevel: result.breachLevel } : {}) };
+    }
+    if (lastReal && lastReal !== latest) return evaluateCovenantAuto(cov, realStatements);
   }
   if (!latest || cov.type !== 'financial') return { value: null, status: cov.type === 'financial' ? 'sin_dato' : 'cumple', mode: cov.complianceStatus ? 'manual' : 'auto' };
   if (resolveCovenantPeriod(cov, latest.periodDate, latest.period).applicable === false) return { ...evaluateCovenantForStatement(cov, latest, statements), mode: 'auto' };
