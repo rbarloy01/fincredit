@@ -716,6 +716,15 @@ export function completeTerms<T extends StandardLoan>(rows: T[]): T[] {
   });
 }
 
+// Estatus de pago "NO PAGADO" / "CASTIGADA" sin columna de días (Crefinca): la mora sale de la fecha de vencimiento.
+// Vencido al corte = en mora (días = corte − vencimiento); aún no vence = al corriente. Sin fechas no se adivina.
+// Validado contra el tape de ago-26 de Crefinca, que sí trae DÍAS ATRASO: 25 de 25 créditos cuadran exacto.
+const UNPAID_STATUS_RE = /^(no ?pagad[oa]|castigad[oa]|no ?pagad[oa] ?castigad[oa])$/;
+function unpaidPastDue(cutoff: string | null, dueDate: string | null): boolean | null {
+  if (!cutoff || !dueDate) return null;
+  return dueDate < cutoff;
+}
+
 export function standardizeLoanTape(rows: any[], fileName?: string, overrides: MappingOverrides = {}) {
   const headers = rows[0] ? Object.keys(rows[0]) : [];
   const { mapping, notes, capitalVigente, capitalVencido, overdueAmountHeader, installmentHeader, lockedDpd } = pickColumns(headers, rows, overrides);
@@ -737,6 +746,7 @@ export function standardizeLoanTape(rows: any[], fileName?: string, overrides: M
     const overdueFlag: boolean | null = overdueAmount !== null ? overdueAmount > 0
       : capitalB !== null && capitalB > 0 ? true
       : statusText && /(vencid|mora|atras)/.test(normalize(statusText)) ? true
+      : statusText && UNPAID_STATUS_RE.test(normalize(statusText)) ? unpaidPastDue(rowFileDate, endDate)
       : capitalA !== null ? false
       : null;
     const dpdInfo = resolveDpd({ reported: explicitDpd, overdueFlag, cutoff: rowFileDate, dueDate: endDate });
