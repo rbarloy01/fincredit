@@ -79,6 +79,10 @@ test('actualización incremental: solo relee tapes nuevos o editados y quita los
   const metas = [{ id: 't1', uploadDate: ix.tapes[0].uploadDate, fileName: 't1.xlsx' }, { id: 't4', uploadDate: '2026-04-30T00:00:00Z', fileName: 't4.xlsx' }];
   assert.deepEqual(staleTapes(ix, metas).map(t => t.id), ['t4']);
   assert.deepEqual(staleTapes(null, metas).map(t => t.id), ['t1', 't4']);
+  // Tape ya indexado pero editado después (mapeo corregido, reproceso): se relee aunque la fecha de carga no cambie.
+  assert.deepEqual(staleTapes(ix, [{ ...metas[0], editedAt: '2026-12-15T10:00:00Z' }]).map(t => t.id), ['t1']);
+  const reread = mergeLoanIndex('c', ix, [{ ...metas[0], editedAt: '2026-12-15T10:00:00Z' }], [{ ...ix.tapes[0], editedAt: '2026-12-15T10:00:00Z' }]);
+  assert.deepEqual(staleTapes(reread, [{ ...metas[0], editedAt: '2026-12-15T10:00:00Z' }]), []);
   const merged = mergeLoanIndex('c', ix, metas, [tape('t4', '2026-04-30', [{ loan_id: 'LC/9', outstanding_balance: 1 }])]);
   assert.deepEqual(merged.tapes.map(t => t.id), ['t1', 't4']);
 });

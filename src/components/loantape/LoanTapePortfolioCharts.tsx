@@ -107,7 +107,8 @@ export default function LoanTapePortfolioCharts({ portfolio: a, clientName, onSe
   );
 
   const rateProduct = a.products.filter(p => p.waRate !== null).map(p => ({ name: shorten(p.name, 22), tasa: p.waRate as number }));
-  const rateQuality = a.rateByDpd.filter(r => r.waRate !== null && r.count > 0).map((r, i) => ({ name: r.label.split(' (')[0], tasa: r.waRate as number, color: [AX.green, AX.amber, AX.red][i] }));
+  // Color por calidad (no por posición): si un grupo no tiene créditos, la vencida seguía saliendo en ámbar.
+  const rateQuality = a.rateByDpd.map((r, i) => ({ r, color: [AX.green, AX.amber, AX.red][i] })).filter(({ r }) => r.waRate !== null && r.count > 0).map(({ r, color }) => ({ name: r.label.split(' (')[0], tasa: r.waRate as number, color }));
 
   return (
     <div className="space-y-4">

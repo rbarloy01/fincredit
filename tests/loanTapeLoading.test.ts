@@ -39,7 +39,8 @@ test('loan tapes: índice ligero paginado, lecturas individuales y errores visib
     assert.ok(tapes.every(t => t.clientId === 'rg' && t.extractedData._standardized.length === 1));
     const indexQueries = calls.filter(c => c.range);
     assert.deepEqual(indexQueries.map(c => c.range), [[0, 199], [200, 399]]);
-    assert.ok(indexQueries.every(c => !c.columns.includes('extracted_data')));
+    // Solo la marca de edición (un texto) sale de extracted_data; nunca las filas.
+    assert.ok(indexQueries.every(c => !c.columns.replace('edited_at:extracted_data->>_editedAt', '').includes('extracted_data')));
     assert.ok(calls.filter(c => c.columns === '*').every(c => c.id && c.client === 'rg'));
     assert.deepEqual(progress[0], [0, 203]);
     assert.deepEqual(progress.at(-1), [203, 203]);

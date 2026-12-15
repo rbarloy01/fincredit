@@ -6,7 +6,8 @@ import { PAID_STATUSES, WRITTEN_OFF_STATUS_RE, type StandardLoan } from './loanT
 import { classifyDpd, type QualityKey } from './portfolioRules';
 import { mexicanStateId } from './mexicoStates';
 
-export const LOAN_INDEX_VERSION = 1;
+// v2: además de la fecha de carga, el índice guarda cuándo se editó cada tape (_editedAt) para releerlo.
+export const LOAN_INDEX_VERSION = 2;
 
 // [llave, id de crédito, acreditado, estado, saldo, días de atraso, estatus, producto, monto original, originación, vencimiento, tasa, vivo]
 export type LoanIndexRow = [string, string | null, string | null, string | null, number | null, number | null, string | null, string | null, number | null, string | null, string | null, number | null, 0 | 1];
@@ -14,6 +15,7 @@ export type LoanIndexRow = [string, string | null, string | null, string | null,
 export interface LoanIndexTape {
   id: string;
   uploadDate: string;
+  editedAt?: string | null;
   fileName: string;
   cutoff: string;
   rows: LoanIndexRow[];
@@ -26,7 +28,7 @@ export interface LoanIndex {
   tapes: LoanIndexTape[];
 }
 
-export interface TapeMeta { id: string; uploadDate: string; fileName: string }
+export interface TapeMeta { id: string; uploadDate: string; editedAt?: string | null; fileName: string }
 
 const norm = (s: unknown) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -59,11 +61,13 @@ export function tapeCutoffOf(rows: StandardLoan[], fallback?: string | null): st
   return dates.at(-1) || fallback || '';
 }
 
-// Qué tapes hay que (re)leer: nuevos o con fecha de carga distinta. Los que ya no existen en prod salen del índice.
+// Qué tapes hay que (re)leer: nuevos, con fecha de carga distinta o editados después (mapeo corregido, reproceso).
+// Los que ya no existen en prod salen del índice.
 export function staleTapes(index: LoanIndex | null, current: TapeMeta[]): TapeMeta[] {
   if (!index || index.v !== LOAN_INDEX_VERSION) return current;
-  const have = new Map(index.tapes.map(t => [t.id, t.uploadDate]));
-  return current.filter(t => have.get(t.id) !== t.uploadDate);
+  const sig = (t: { uploadDate: string; editedAt?: string | null }) => `${t.uploadDate}|${t.editedAt || ''}`;
+  const have = new Map(index.tapes.map(t => [t.id, sig(t)]));
+  return current.filter(t => have.get(t.id) !== sig(t));
 }
 
 export function mergeLoanIndex(clientId: string, index: LoanIndex | null, current: TapeMeta[], built: LoanIndexTape[], now = new Date().toISOString()): LoanIndex {

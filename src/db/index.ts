@@ -235,6 +235,7 @@ export interface LoanTape_DB {
   sourceDocumentId?: string;
   name: string;
   uploadDate: string;
+  editedAt?: string;   // extracted_data._editedAt: última edición del contenido (el índice de créditos lo compara)
   fileName: string;
   tapeType: 'credito' | 'factoraje' | 'otro';
   extractedData: any;
@@ -694,7 +695,7 @@ function toLoanTape(r: any): LoanTape_DB {
   return {
     id: r.id, clientId: r.client_id, sourceDocumentId: r.source_document_id || undefined,
     name: r.name,
-    uploadDate: r.upload_date, fileName: r.file_name || '',
+    uploadDate: r.upload_date, editedAt: r.edited_at || r.extracted_data?._editedAt || undefined, fileName: r.file_name || '',
     tapeType: r.tape_type || 'credito', extractedData: r.extracted_data,
     analystState: r.analyst_state || undefined,
   };
@@ -1954,7 +1955,7 @@ export const db = {
     const pageSize = 200;
     for (let offset = 0; ; offset += pageSize) {
       let query = supabase.from('loan_tapes')
-        .select('id,client_id,name,upload_date,file_name,tape_type')
+        .select('id,client_id,name,upload_date,file_name,tape_type,edited_at:extracted_data->>_editedAt')
         .eq('client_id', clientId).order('upload_date', { ascending: false }).order('id')
         .range(offset, offset + pageSize - 1);
       if (signal) query = query.abortSignal(signal);
@@ -2042,7 +2043,7 @@ export const db = {
   async getLoanIndex(clientId: string, orgId: string, onProgress?: (done: number, total: number) => void, signal?: AbortSignal): Promise<LoanIndex> {
     const path = `${orgId}/${clientId}/loan_tape_data/_loan_index.json`;
     const metas = (await db.getLoanTapeMetadata(clientId, signal))
-      .map(t => ({ id: t.id, uploadDate: t.uploadDate, fileName: t.fileName || t.name }));
+      .map(t => ({ id: t.id, uploadDate: t.uploadDate, editedAt: t.editedAt || null, fileName: t.fileName || t.name }));
     let stored: LoanIndex | null = null;
     if (orgId) {
       const { data } = await supabase.storage.from(FINANCIAL_DOCUMENT_BUCKET).download(path);
@@ -2071,7 +2072,9 @@ export const db = {
   async updateLoanTape(id: string, updates: Partial<LoanTape_DB>): Promise<void> {
     const row: any = {};
     if (updates.name !== undefined) row.name = updates.name;
-    if (updates.extractedData !== undefined) row.extracted_data = await externalizeLoanTapeUpdate(normalizeLoanTapeData(await withUsdConverted(updates.extractedData)));
+    // _editedAt marca la edición: sin él, el índice del buscador de créditos seguía con las filas de antes.
+    if (updates.extractedData !== undefined) row.extracted_data = await externalizeLoanTapeUpdate(normalizeLoanTapeData(await withUsdConverted(
+      updates.extractedData && typeof updates.extractedData === 'object' && !Array.isArray(updates.extractedData) ? { ...updates.extractedData, _editedAt: new Date().toISOString() } : updates.extractedData)));
     if (updates.analystState !== undefined) row.analyst_state = updates.analystState;
     let { error } = await supabase.from('loan_tapes').update(row).eq('id', id);
     if (error && isMissingSchemaError(error, 'analyst_state')) {
