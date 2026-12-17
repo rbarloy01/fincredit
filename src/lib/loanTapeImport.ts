@@ -188,6 +188,9 @@ function fileDateISO(fileName?: string): string | null {
   }
   let m = s.match(/(20\d{2})(\d{2})(\d{2})/); // YYYYMMDD
   let y: number, mo: number, d: number;
+  // AAAAMM sin día ("202512_Loan_tape"): cierre de ese mes; antes se leía como AAMMDD 2020-12-25 (VEXI dic-25).
+  const ym = m ? null : s.match(/(?:^|\D)(20(?:1[5-9]|[2-9]\d))[-_. ]?(0[1-9]|1[0-2])(?!\d)/);
+  if (ym) return endOfMonth(+ym[1], +ym[2]);
   if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
   else {
     m = s.match(/(\d{2})(\d{2})(\d{2})/); // YYMMDD
@@ -942,7 +945,8 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     const live = activeRows(allStd);
     const paid = allStd.length - live.length;
     if (paid > 0) {
-      const paidBal = allStd.filter(r => !live.includes(r)).reduce((a, r) => a + (r.outstanding_balance || 0), 0);
+      const liveSet = new Set(live);   // `live.includes` por renglón era O(n²): 17 s con 295k créditos
+      const paidBal = allStd.filter(r => !liveSet.has(r)).reduce((a, r) => a + (r.outstanding_balance || 0), 0);
       messages.push(`${allStd.length} registros = ${live.length} créditos vivos + ${paid} liquidados (saldo $${paidBal.toLocaleString('es-MX', { maximumFractionDigits: 0 })}), que no cuentan en la cartera.`);
     }
     const byStatus = new Map<string, number>();

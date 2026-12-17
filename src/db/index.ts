@@ -8,6 +8,7 @@ import { transactionPipelineKey, withCovenantMonitoring, withTransactionMonitori
 import { summarizeLifecycleLoanTape, type LifecycleLoanTape } from '../lib/lifecycleLoanTape';
 import { concurrentReads } from '../lib/concurrentReads';
 import { indexRowsFromTape, mergeLoanIndex, staleTapes, tapeCutoffOf, type LoanIndex, type LoanIndexTape } from '../lib/loanIndex';
+import { gunzipText, gzipText } from '../lib/gzipText';
 import { COVENANT_RULES_KEY } from '../lib/covenantPeriodRules';
 import { EXTERNAL_COVENANT_KEY } from '../lib/externalCovenants';
 import { connectCrmTransactions, transactionDispositionsKey, type CrmTransactionMeta } from '../lib/crmTransactionLinks';
@@ -672,7 +673,7 @@ async function hydrateExternalizedTape(tape: LoanTape_DB, signal?: AbortSignal):
   signal?.throwIfAborted();
   const { data, error } = await supabase.storage.from(meta._dataStorageBucket || FINANCIAL_DOCUMENT_BUCKET).download(meta._dataStoragePath);
   if (error || !data) throw new Error(`No se pudieron leer las filas del archivo «${tape.fileName || tape.name}»: ${error?.message || 'sin datos'}.`);
-  const body = JSON.parse(await data.text());
+  const body = JSON.parse(meta._dataCompression === 'gzip' ? await gunzipText(data) : await data.text());
   // Las filas vienen de Storage; los metadatos de la fila (más recientes si el analista los editó) mandan.
   const { _standardizedPreview, ...rest } = meta;
   return { ...tape, extractedData: { ...body, ...rest, _standardized: body._standardized, _mappingReport: body._mappingReport ?? rest._mappingReport } };
@@ -684,11 +685,59 @@ async function externalizeLoanTapeUpdate(extractedData: any): Promise<any> {
   if (!extractedData?._externalized || !extractedData._dataStoragePath || !Array.isArray(extractedData._standardized)) return extractedData;
   const heavy: any = {}; const inline: any = {};
   for (const [k, v] of Object.entries(extractedData)) (EXTERNALIZED_TAPE_KEYS.includes(k) ? heavy : inline)[k] = v;
-  const blob = new Blob([JSON.stringify(heavy)], { type: 'text/plain' });
+  const stored = await tapeRowsBody(heavy, extractedData._dataCompression === 'gzip');
   const { error } = await supabase.storage.from(extractedData._dataStorageBucket || FINANCIAL_DOCUMENT_BUCKET)
-    .upload(extractedData._dataStoragePath, blob, { upsert: true, contentType: 'text/plain' });
+    .upload(extractedData._dataStoragePath, stored.blob, { upsert: true, contentType: 'text/plain' });
   if (error) throw new Error(`No se pudieron guardar las filas del tape en Storage: ${error.message}`);
-  return { ...inline, _import: extractedData._import, _rowCount: extractedData._standardized.length };
+  return { ...inline, _import: extractedData._import, _rowCount: extractedData._standardized.length, _dataCompression: stored.compression || undefined };
+}
+
+// ── Tapes muy grandes (VEXI dic-25: 295k créditos, ~140 MB de JSON) ─────────────────────────────────────────────────
+// El bucket acepta 50 MB por archivo y solo text/plain: arriba de ~40 MB las filas se guardan comprimidas (gzip; el
+// JSON de un tape comprime ~10:1) y `_dataCompression` lo dice. Un tape nuevo de más de ~8 MB ya no va inline en
+// Postgres (rebasa el statement timeout): nace externalizado.
+const TAPE_GZIP_BYTES = 40 * 1024 * 1024;
+const STORAGE_FILE_LIMIT_BYTES = 49 * 1024 * 1024;
+const TAPE_INLINE_MAX_CHARS = 8 * 1024 * 1024;
+
+async function tapeRowsBody(heavy: any, forceGzip = false): Promise<{ blob: Blob; compression: 'gzip' | null }> {
+  const text = JSON.stringify(heavy);
+  if (!forceGzip && text.length < TAPE_GZIP_BYTES) return { blob: new Blob([text], { type: 'text/plain' }), compression: null };
+  return { blob: await gzipText(text), compression: 'gzip' };
+}
+
+// Tape nuevo demasiado grande para la fila de Postgres: filas a Storage, metadatos inline (mismo formato que los
+// externalizados por ops: _cutoff, _rowCount, _totalBalance para listar y graficar sin bajar las filas).
+async function externalizeNewLoanTape(clientId: string, fileName: string, extractedData: any): Promise<any> {
+  if (!extractedData || typeof extractedData !== 'object' || !Array.isArray(extractedData._standardized)) return extractedData;
+  const heavy: any = {}; const inline: any = {};
+  for (const [k, v] of Object.entries(extractedData)) (EXTERNALIZED_TAPE_KEYS.includes(k) ? heavy : inline)[k] = v;
+  const approx = JSON.stringify(heavy._standardized).length;
+  if (approx < TAPE_INLINE_MAX_CHARS) return extractedData;
+  const authUser = await currentAuthUser();
+  const orgId = authUser?.id ? await resolveOrgId(authUser.id) : null;
+  if (!orgId) throw new Error('No se pudo resolver la organización para guardar las filas del tape.');
+  const path = `${orgId}/${clientId}/loan_tape_data/${crypto.randomUUID()}/${safeFileName(fileName)}.json`;
+  let stored = await tapeRowsBody(heavy);
+  const messages: string[] = [];
+  if (stored.blob.size > STORAGE_FILE_LIMIT_BYTES && heavy._source) {
+    // La copia de columnas originales es lo prescindible: el archivo original queda en documentos.
+    delete heavy._source;
+    stored = await tapeRowsBody(heavy, true);
+    messages.push('Archivo muy grande: no se guardó la copia de columnas originales dentro del tape (el original sigue en documentos).');
+  }
+  if (stored.blob.size > STORAGE_FILE_LIMIT_BYTES) throw new Error(`El tape es demasiado grande para guardarse (${(stored.blob.size / 1048576).toFixed(2)} MB comprimido; máximo 49 MB). Divídelo por producto o por fecha.`);
+  const { error } = await supabase.storage.from(FINANCIAL_DOCUMENT_BUCKET).upload(path, stored.blob, { upsert: true, contentType: 'text/plain' });
+  if (error) throw new Error(`No se pudieron guardar las filas del tape en Storage: ${error.message}`);
+  const rows: any[] = extractedData._standardized;
+  const cutoff = [...new Set(rows.map(r => r?.file_date).filter(Boolean) as string[])].sort().at(-1) || inline._cutoff || null;
+  const imp = extractedData._import ? { ...extractedData._import, messages: [...(extractedData._import.messages || []), ...messages] } : extractedData._import;
+  return {
+    ...inline, _import: imp, _mappingReport: extractedData._mappingReport,
+    _cutoff: cutoff, _rowCount: rows.length, _totalBalance: rows.reduce((a, r) => a + (Number(r?.outstanding_balance) || 0), 0),
+    _externalized: true, _dataStorageBucket: FINANCIAL_DOCUMENT_BUCKET, _dataStoragePath: path,
+    ...(stored.compression ? { _dataCompression: stored.compression } : {}),
+  };
 }
 
 function toLoanTape(r: any): LoanTape_DB {
@@ -1722,10 +1771,15 @@ export const db = {
     let storageBucket: string | null = FINANCIAL_DOCUMENT_BUCKET;
     let storageWarning = '';
     const mimeType = file.type || 'application/octet-stream';
+    // Originales de más de 49 MB (límite del bucket) se guardan comprimidos: «.gz» al final de la ruta;
+    // downloadSourceDocument los descomprime.
+    const compressOriginal = file.size > STORAGE_FILE_LIMIT_BYTES;
+    if (compressOriginal) storagePath = `${storagePath}.gz`;
+    const body: Blob = compressOriginal ? await gzipText(file) : file;
     const uploaded = await supabase.storage
       .from(FINANCIAL_DOCUMENT_BUCKET)
-      .upload(storagePath, file, {
-        contentType: mimeType,
+      .upload(storagePath, body, {
+        contentType: compressOriginal ? 'text/plain' : mimeType,
         cacheControl: '3600',
         upsert: false,
       });
@@ -1791,7 +1845,9 @@ export const db = {
     const url = await this.createSignedDocumentUrl(id, 180);
     const response = await fetch(url);
     if (!response.ok) throw new Error('No se pudo descargar el documento original.');
-    return response.blob();
+    const blob = await response.blob();
+    // Original guardado comprimido (más de 49 MB): se entrega tal como se subió.
+    return /\.gz$/.test(new URL(url).pathname) ? new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).blob() : blob;
   },
 
   // ── Financial Statements ───────────────────────────────────────────────────
@@ -1880,7 +1936,7 @@ export const db = {
     const payload: any = {
       client_id: data.clientId, source_document_id: data.sourceDocumentId || null,
       name: data.name, file_name: data.fileName,
-      tape_type: data.tapeType, extracted_data: normalizeLoanTapeData(await withUsdConverted(data.extractedData)),
+      tape_type: data.tapeType, extracted_data: await externalizeNewLoanTape(data.clientId, data.fileName || data.name, normalizeLoanTapeData(await withUsdConverted(data.extractedData))),
       analyst_state: data.analystState || {},
     };
     let insertPayload = { ...payload };

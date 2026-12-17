@@ -9,6 +9,8 @@ export function trimSheetRange(XLSX: any, sheet: CellMap): void {
   if (!ref) return;
   const declared = XLSX.utils.decode_range(ref);
   if (declared.e.r < 5000) return; // small ranges are cheap; leave them untouched
+  // Hoja densa (archivos enormes, ver `readTabularWorkbook`): filas en un arreglo; el rango ya es el real.
+  if (Array.isArray(sheet)) return;
   // A row is "data" only with 2+ filled cells: a formula copied down a whole column (e.g. Red Girasol's "Remanante",
   // filled to row 1,048,576) would otherwise keep a million one-cell rows alive and freeze the browser.
   let maxC = -1, minR = Infinity, minC = Infinity;
@@ -32,4 +34,13 @@ export function trimSheetRange(XLSX: any, sheet: CellMap): void {
 export function sheetToRows<T = any[]>(XLSX: any, sheet: CellMap, opts: Record<string, unknown> = {}): T[] {
   trimSheetRange(XLSX, sheet);
   return XLSX.utils.sheet_to_json(sheet, opts) as T[];
+}
+
+// Archivos de cientos de miles de renglones (VEXI dic-25: 295k × 33 = 9.7M celdas) revientan el modo normal de SheetJS
+// ("Too many properties to enumerate": una propiedad por celda). Los CSV siempre y los Excel grandes se leen en modo
+// denso (un arreglo por fila), que `sheet_to_json` entiende igual.
+export const DENSE_READ_BYTES = 15 * 1024 * 1024;
+export function readTabularWorkbook(XLSX: any, data: string | Uint8Array, isCsv: boolean): any {
+  const dense = isCsv || (typeof data !== 'string' && data.byteLength > DENSE_READ_BYTES);
+  return typeof data === 'string' ? XLSX.read(data, { type: 'string', dense }) : XLSX.read(data, { type: 'array', dense });
 }

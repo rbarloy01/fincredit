@@ -323,6 +323,10 @@ function parseFileDate(fileName?: string): string | null {
     const valid = validDay(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
     if (valid) return valid;
   }
+  // "202512_Loan_tape" / "2025-12 LT": año y mes sin día = cierre de ese mes. Va antes de AAMMDD, que leía 202512 como
+  // 2020-12-25 (VEXI dic-25). Solo años 2015+ para no confundir un AAMMDD de 2020 ("200930").
+  const ym = raw.match(/(?:^|\D)(20(?:1[5-9]|[2-9]\d))[-_. ]?(0[1-9]|1[0-2])(?!\d)/);
+  if (ym) return endOfMonth(Number(ym[1]), Number(ym[2]));
   const yymmdd = raw.match(/\b(\d{2})[-_. ]?(\d{2})[-_. ]?(\d{2})\b/);
   if (yymmdd) {
     const year = Number(yymmdd[1]) >= 70 ? 1900 + Number(yymmdd[1]) : 2000 + Number(yymmdd[1]);
@@ -369,8 +373,19 @@ function parseRate(value: any): number | null {
   return n > 1 ? Math.round((n / 100) * 1e6) / 1e6 : n;
 }
 
+// Primeros n valores con dato, sin recorrer todo el archivo: con 295k renglones (VEXI) filtrar la columna completa por
+// cada candidato a cada campo hacía la importación de casi un minuto.
+function firstFilled(values: any[], n: number): any[] {
+  const out: any[] = [];
+  for (let i = 0; i < values.length && out.length < n; i++) {
+    const v = values[i];
+    if (v !== null && v !== undefined && String(v).trim() !== '') out.push(v);
+  }
+  return out;
+}
+
 function valueSampleScore(target: StandardLoanField, values: any[]): number {
-  const sample = values.filter(v => v !== null && v !== undefined && String(v).trim() !== '').slice(0, 50);
+  const sample = firstFilled(values, 50);
   if (!sample.length) return 0;
   const normalizedValues = sample.map(normalize);
   const numbers = sample.map(parseNumber).filter((v): v is number => v !== null && Number.isFinite(v));
@@ -503,7 +518,7 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
       const geoCandidates = normalized
         .filter(h => !used.has(h.header))
         .map(h => {
-          const vals = rows.map(row => row?.[h.header]).filter(v => v !== null && v !== undefined && String(v).trim() !== '').slice(0, 300);
+          const vals = firstFilled(rows.map(row => row?.[h.header]), 300);
           const hits = vals.filter(v => MEXICAN_STATES.has(normalize(v))).length;
           return { h, share: vals.length ? hits / vals.length : 0 };
         })
@@ -538,7 +553,7 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
         let idFallbackScore = 0;
         if (target === 'client') {
           const idLike = (/(^| )(id|clave|codigo|cod|num|numero|no)( |$)/.test(h.norm) && !/(nombre|razon|name|acreditado)/.test(h.norm)) || /^rfc( |$)|(^| )rfc$/.test(h.norm);
-          const sample = values.filter(v => v !== null && v !== undefined && String(v).trim() !== '').slice(0, 50);
+          const sample = firstFilled(values, 50);
           const mostlyNumeric = sample.length > 0 && sample.filter(v => /^[\d.,\s-]+$/.test(String(v))).length / sample.length >= 0.9;
           if (idLike) clientAdjust -= 60;
           // Pocos valores que se repiten (SCX/RDF) son la sociedad del grupo, no el acreditado: otra columna con nombres gana.
@@ -560,7 +575,7 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
         // "Plazo (días)" es la duración del crédito, no los días de atraso.
         const termAsDpd = target === 'days_overdue' && /(plazo|term|duracion|vigencia)/.test(h.norm) && !/(atras|mora|vencid|dpd)/.test(h.norm) ? -1000 : 0;
         // Un campo numérico (saldo, monto, días) nunca es una columna de texto: "On / off balance" (ON/OFF) no es el saldo.
-        const filled = values.filter(v => v !== null && v !== undefined && String(v).trim() !== '').slice(0, 200);
+        const filled = firstFilled(values, 200);
         const textAsNumber = (target === 'outstanding_balance' || target === 'amount' || target === 'days_overdue') && filled.length > 0
           && filled.map(parseNumber).filter(v => v !== null).length / filled.length < 0.1 ? -1000 : 0;
         // Sociedad: pocas sociedades que se repiten (SCX/RDF), no un nombre distinto por renglón.
@@ -727,12 +742,20 @@ function unpaidPastDue(cutoff: string | null, dueDate: string | null): boolean |
 
 export function standardizeLoanTape(rows: any[], fileName?: string, overrides: MappingOverrides = {}) {
   const headers = rows[0] ? Object.keys(rows[0]) : [];
-  const { mapping, notes, capitalVigente, capitalVencido, overdueAmountHeader, installmentHeader, lockedDpd } = pickColumns(headers, rows, overrides);
+  // Detectar columnas no necesita los cientos de miles de renglones de un tape de consumo (VEXI: 295k): con una muestra
+  // pareja de 20k el mapeo es el mismo y la importación baja de ~30 s a pocos segundos. Las filas se estandarizan todas.
+  const mappingRows = rows.length > 20000 ? Array.from({ length: 20000 }, (_, i) => rows[Math.floor(i * rows.length / 20000)]) : rows;
+  const { mapping, notes, capitalVigente, capitalVencido, overdueAmountHeader, installmentHeader, lockedDpd } = pickColumns(headers, mappingRows, overrides);
   const dpdValidation = validateDpdColumn(headers, rows, mapping, notes, lockedDpd, overrides);
   const fallbackFileDate = parseFileDate(fileName);
 
   const standardized: StandardLoan[] = rows.map(row => {
-    const get = (key: StandardLoanField) => mapping[key] ? row[mapping[key] as string] : null;
+    // "Null" / "NULL" / "N/A" escritos como texto (exports de base de datos: VEXI) son celdas vacías, no un acreditado
+    // llamado "Null" que concentraba el 100% de la cartera.
+    const get = (key: StandardLoanField) => {
+      const v = mapping[key] ? row[mapping[key] as string] : null;
+      return typeof v === 'string' && /^\s*(null|none|nan|n\/a|#n\/a)\s*$/i.test(v) ? null : v;
+    };
     const capitalA = capitalVigente ? parseNumber(row[capitalVigente]) : null;
     const capitalB = capitalVencido ? parseNumber(row[capitalVencido]) : null;
     const balance = capitalVigente && capitalVencido && (capitalA !== null || capitalB !== null)

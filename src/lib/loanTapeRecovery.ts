@@ -1,15 +1,14 @@
 import { importLoanTapeSheets, type ImportResult } from './loanTapeImport';
 import { type MappingOverrides } from './loanTapeAnalytics';
 export { canAssessLoanTapeRisk } from './loanTapeAnalytics';
-import { sheetToRows } from './sheetRows';
+import { readTabularWorkbook, sheetToRows } from './sheetRows';
 import { decodeLoanTapeCsv } from './loanTapeCsv';
 
 export async function readLoanTapeOriginal(bytes: ArrayBuffer, fileName: string, mappingOverrides: MappingOverrides): Promise<ImportResult> {
   if (!/\.(xlsx?|csv)$/i.test(fileName)) throw new Error('La relectura del original requiere Excel o CSV.');
   const XLSX = await import('xlsx/xlsx.mjs');
-  const workbook = /\.csv$/i.test(fileName)
-    ? XLSX.read(decodeLoanTapeCsv(new Uint8Array(bytes)), { type: 'string' })
-    : XLSX.read(new Uint8Array(bytes), { type: 'array' });
+  const isCsv = /\.csv$/i.test(fileName);
+  const workbook = readTabularWorkbook(XLSX, isCsv ? decodeLoanTapeCsv(new Uint8Array(bytes)) : new Uint8Array(bytes), isCsv);
   return importLoanTapeSheets(workbook.SheetNames.map((name, index) => ({
     name,
     rows: sheetToRows<any[]>(XLSX, workbook.Sheets[name], { header: 1, blankrows: false, defval: null }),

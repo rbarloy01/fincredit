@@ -98,6 +98,8 @@ export function classifyLoanProduct(loanType: string | null | undefined): string
   if (/cuenta corriente|revolvente|revolving|\bccc\b/.test(t)) return 'Cuenta Corriente';
   // Microfinanzas: banca comunal, grupal o solidario (Pro Mujer "PROMUJER3 BC", "INDIVIDUAL PLATA").
   if (/banca comunal|\bbc\b|comunal|grupal|solidari|microcr|microfin/.test(t) || /^individual\b/.test(t)) return 'Microcrédito';
+  // Tarjeta de crédito / consumo de personas físicas (VEXI "PF: Consumo Tarjeta Credito").
+  if (/tarjeta|credit card|\bconsumo\b/.test(t)) return 'Consumo';
   if (/simple|term loan|largo plazo|prendari|refaccionari|habilitaci|avio|pyme|solar|nomina|personal/.test(t)) return 'Crédito Simple';
   return null;
 }

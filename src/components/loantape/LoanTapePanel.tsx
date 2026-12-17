@@ -25,7 +25,7 @@ import LoanTapeCockpit from './LoanTapeCockpit';
 import { importLoanTapeSheets, reimportFromSource, type ImportResult } from '../../lib/loanTapeImport';
 import type { SourceTable } from '../../lib/sourceColumns';
 import { extractPdfText, isUsefulExtractedText } from '../../lib/documentParsing';
-import { sheetToRows } from '../../lib/sheetRows';
+import { readTabularWorkbook, sheetToRows } from '../../lib/sheetRows';
 import { syncTapePortfolio } from '../../lib/tapePortfolio';
 import { readLoanTapeOriginal, withRecoveredLoanTape, restoreLoanTapeReading, canAssessLoanTapeRisk } from '../../lib/loanTapeRecovery';
 
@@ -579,7 +579,8 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
     const buffer = await file.arrayBuffer();
     const XLSX = await import('xlsx');
     const bytes = new Uint8Array(buffer);
-    const workbook = /\.csv$/i.test(file.name) ? XLSX.read(decodeLoanTapeCsv(bytes), { type: 'string' }) : XLSX.read(bytes, { type: 'array' });
+    const isCsv = /\.csv$/i.test(file.name);
+    const workbook = readTabularWorkbook(XLSX, isCsv ? decodeLoanTapeCsv(bytes) : bytes, isCsv);
     // Read EVERY sheet as array-of-arrays so the importer can detect the header row and
     // map each sheet by format profile (SIAC/CAUDEX/generic).
     const sheets = workbook.SheetNames.map((name, i) => ({
