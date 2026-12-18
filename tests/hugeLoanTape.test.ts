@@ -42,3 +42,25 @@ test('"Null" como texto es dato vacío, y tarjeta de crédito es Consumo', async
   assert.equal(classifyLoanProduct('PF: Consumo Tarjeta Credito'), 'Consumo');
   assert.equal(classifyLoanProduct('Crédito simple PyME'), 'Crédito Simple');
 });
+
+test('min/max y agrupación aguantan cientos de miles de valores', async () => {
+  const { minOf, maxOf } = await import('../src/lib/safeMath');
+  const big = Array.from({ length: 300_000 }, (_, i) => i + 1);
+  assert.equal(minOf(big), 1);
+  assert.equal(maxOf(big), 300_000);
+  assert.equal(minOf([]), Infinity);
+  const { tapePortfolioPoints } = await import('../src/lib/tapePortfolio');
+  const rows = Array.from({ length: 60_000 }, (_, i) => ({ loan_id: String(i), client: null, outstanding_balance: 10, days_overdue: i % 120, file_date: '2025-12-31', loan_status: 'Vigente' })) as any[];
+  const started = Date.now();
+  const pts = tapePortfolioPoints(rows, '202512_Loan_tape.csv', []);
+  assert.equal(pts.length, 1);
+  assert.ok(Date.now() - started < 5000);
+});
+
+test('sin nombre de cliente la concentración queda N/D, no 100%', async () => {
+  const { buildCockpitData } = await import('../src/lib/loanTapeCockpit');
+  const rows = Array.from({ length: 50 }, (_, i) => ({ loan_id: String(i), client: null, outstanding_balance: 100, days_overdue: 0, file_date: '2025-12-31' }));
+  const tape: any = { id: 't', clientId: 'c', fileName: '202512_tape.csv', uploadDate: '2026-01-05', extractedData: { _standardized: rows } };
+  const point = buildCockpitData([tape]).series.at(-1)!;
+  assert.equal(point.noClients, true);
+});

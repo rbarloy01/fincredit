@@ -1,6 +1,7 @@
 // Loan-tape portfolio report: analytics, insights and the native-chart Excel workbook (Axcess style).
 // Everything here is deterministic and descriptive — facts, deltas and thresholds; no credit judgment.
 
+import { maxOf, minOf } from './safeMath';
 import type { SheetDef } from './export';
 import type { StandardLoan } from './loanTapeAnalytics';
 import { activeRows, canAssessLoanTapeRisk, parseDate, sum, termMonths, weightedAverage } from './loanTapeAnalytics';
@@ -115,7 +116,7 @@ const ppS = (a: number, b: number) => `${a - b >= 0 ? '+' : ''}${((a - b) * 100)
 function equalWidth(rows: StandardLoan[], value: (r: StandardLoan) => number | null, n: number, label: (lo: number, hi: number) => string): Bucket[] {
   const items = rows.map(r => ({ r, v: value(r) })).filter((x): x is { r: StandardLoan; v: number } => x.v !== null);
   if (!items.length) return [];
-  const lo = Math.min(...items.map(i => i.v)); let hi = Math.max(...items.map(i => i.v));
+  const lo = minOf(items.map(i => i.v)); let hi = maxOf(items.map(i => i.v));
   if (lo === hi) hi = lo + 1;
   const edges = Array.from({ length: n + 1 }, (_, i) => lo + (i * (hi - lo)) / n);
   const totalBal = sum(items.map(i => i.r));
@@ -167,7 +168,7 @@ function groupRows(rows: StandardLoan[], key: (r: StandardLoan) => string, limit
       name, count: items.length, balance, pct: total ? balance / total : 0,
       waRate: wavg(items, i => num(i.interest_rate)), avgRate: avg(items.map(i => num(i.interest_rate))),
       avgTermMonths: avg(items.map(i => termMonths(i))), avgDpd: canAssessLoanTapeRisk(items) ? avg(items.map(i => num(i.days_overdue))) : null,
-      avgAmount: avg(amounts), minAmount: amounts.length ? Math.min(...amounts) : null, maxAmount: amounts.length ? Math.max(...amounts) : null,
+      avgAmount: avg(amounts), minAmount: amounts.length ? minOf(amounts) : null, maxAmount: amounts.length ? maxOf(amounts) : null,
       vigPct: canAssessLoanTapeRisk(items) ? q('vigente') / balance : null, atrPct: canAssessLoanTapeRisk(items) ? q('atrasada') / balance : null, venPct: canAssessLoanTapeRisk(items) ? q('vencida') / balance : null,
     };
   }).sort((a, b) => b.balance - a.balance).slice(0, limit);
@@ -234,7 +235,10 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
   // clients (by name), with cumulative share and overdue share
   const clientMap = new Map<string, StandardLoan[]>();
   for (const r of rows) { const k = (r.client || '').trim() || '(sin cliente)'; (clientMap.get(k) || clientMap.set(k, []).get(k)!).push(r); }
-  const clientAll = [...clientMap.entries()].map(([name, items]) => ({ name, items, balance: sum(items) })).filter(c => c.balance > 0).sort((a, b) => b.balance - a.balance);
+  // Sin nombre de acreditado en la mayor parte del saldo (VEXI) no hay concentración que medir: todo caía en un solo
+  // "(sin cliente)" con 100% y HHI 1.000.
+  const namedShare = total ? sum(rows.filter(r => (r.client || '').trim())) / total : 0;
+  const clientAll = namedShare < 0.5 ? [] : [...clientMap.entries()].map(([name, items]) => ({ name, items, balance: sum(items) })).filter(c => c.balance > 0).sort((a, b) => b.balance - a.balance);
   let cum = 0;
   const clients = clientAll.slice(0, 20).map((c, i) => {
     const pct = total ? c.balance / total : 0; cum += pct;
@@ -302,7 +306,7 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
       saldo: total, creditos: isSummary ? 0 : rows.length, registros: isSummary ? 0 : data.allRows.filter(r => r.file_date === point.period).length, clientes: isSummary ? 0 : clientMap.size, montoOriginal,
       amortizadoPct: montoOriginal > 0 ? Math.max(0, 1 - total / montoOriginal) : null,
       waRate: weightedAverage(rows, 'interest_rate'), simpleRate: avg(rates),
-      minRate: rates.length ? Math.min(...rates) : null, maxRate: rates.length ? Math.max(...rates) : null,
+      minRate: rates.length ? minOf(rates) : null, maxRate: rates.length ? maxOf(rates) : null,
       p25Rate: quantile(positiveRates, 0.25), medianRate: quantile(positiveRates, 0.5), p75Rate: quantile(positiveRates, 0.75),
       waTermMonths: wavg(rows, r => termMonths(r)),
       waRemainingMonths: wavg(futureEnd, r => monthsBetween(asOf, r.end_date)),
@@ -315,7 +319,7 @@ export function analyzePortfolio(data: CockpitData, focusPeriod: string, groupOv
       waRate: weightedAverage(prevRows, 'interest_rate'),
       vencidaPct: previousDpdUsable ? prevQuality.find(q => q.key === 'vencida')!.pct : null, atrasadaPct: previousDpdUsable ? prevQuality.find(q => q.key === 'atrasada')!.pct : null,
     } : null,
-    quality, dpd, clients, topN, hhi, effectiveClients: hhi > 0 ? 1 / hhi : null,
+    quality, dpd, clients, topN, hhi, effectiveClients: clientAll.length && hhi > 0 ? 1 / hhi : null,
     industries, states, products, entities, purposes, currencies, sizeOutstanding, sizeAmount, sizeCount, rateBuckets, termBuckets, maturity,
     originationMonthly, originationQuarterly, originationYearly, rateByDpd, coverage,
     endedWithBalance: { count: ended.length, balance: sum(ended) },

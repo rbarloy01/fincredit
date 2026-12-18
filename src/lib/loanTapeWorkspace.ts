@@ -85,7 +85,7 @@ function groupRows(rows: StandardLoan[], field: keyof StandardLoan, limit = 12) 
   const grouped = new Map<string, StandardLoan[]>();
   rows.forEach(row => {
     const name = String(row[field] || 'Sin dato').trim() || 'Sin dato';
-    grouped.set(name, [...(grouped.get(name) || []), row]);
+    const list = grouped.get(name); if (list) list.push(row); else grouped.set(name, [row]);   // O(n), no copiar la lista
   });
   return Array.from(grouped.entries())
     .map(([name, items]) => {

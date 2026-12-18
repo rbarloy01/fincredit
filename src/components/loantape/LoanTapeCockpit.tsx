@@ -141,7 +141,7 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
   // chart datasets
   const evoData = sel.map(s => ({ period: s.period, label: s.label, saldo: s.saldo, venPct: cockpitDpdUsable(s) ? +(s.venPct * 100).toFixed(2) : null }));
   const qualData = sel.map(s => ({ period: s.period, label: s.label, Vigente: cockpitDpdUsable(s) ? +s.vigPct.toFixed(4) : null, Atrasada: cockpitDpdUsable(s) ? +s.atrPct.toFixed(4) : null, Vencida: cockpitDpdUsable(s) ? +s.venPct.toFixed(4) : null }));
-  const hhiData = sel.map(s => ({ period: s.period, label: s.label, HHI: +s.hhi.toFixed(3), Top1: +(s.top1 * 100).toFixed(2) }));
+  const hhiData = sel.filter(s => !s.noClients).map(s => ({ period: s.period, label: s.label, HHI: +s.hhi.toFixed(3), Top1: +(s.top1 * 100).toFixed(2) }));
   const rollData = mig.map(m => ({ period: m.period, label: m.label, Deteriorados: m.deteriorated, Curados: -m.cured }));
   const concData = [
     { n: 'Top 1', pct: +(focusPoint.top1 * 100).toFixed(2) },
@@ -291,8 +291,8 @@ export default function LoanTapeCockpit({ tapes, clientName }: Props) {
             { k: `Vencida >${QUALITY_RULES.atrasadaMaxDpd} días`, v: !focusDpdUsable ? 'N/D' : pctS(focusPoint.venPct), d: !focusDpdUsable ? <span className="text-slate-400">Sin datos suficientes de atraso</span> : kpiDelta(focusPoint.venPct, prevDpdUsable ? prevPoint.venPct : null, true, n => `${(n * 100).toFixed(2)}pp`) },
             { k: `Atrasada ${QUALITY_RULES.vigenteMaxDpd + 1}-${QUALITY_RULES.atrasadaMaxDpd} días`, v: !focusDpdUsable ? 'N/D' : pctS(focusPoint.atrPct), d: !focusDpdUsable ? <span className="text-slate-400">Sin datos suficientes de atraso</span> : kpiDelta(focusPoint.atrPct, prevDpdUsable ? prevPoint.atrPct : null, true, n => `${(n * 100).toFixed(2)}pp`) },
             { k: 'Créditos vivos', v: focusPoint.isSummary ? 'N/D' : `${focusPoint.creditos}`, d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : <span>{kpiDelta(focusPoint.creditos, prevPoint?.creditos ?? null)}{focusPoint.registros > focusPoint.creditos && <span className="block text-slate-400 font-semibold">{liveLoansDetail(focusPoint.registros, focusPoint.creditos)}</span>}</span> },
-            { k: 'Concentración Top-1', v: focusPoint.isSummary ? 'N/D' : pctS(focusPoint.top1), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : kpiDelta(focusPoint.top1, prevPoint?.top1 ?? null, true, n => `${(n * 100).toFixed(2)}pp`) },
-            { k: 'HHI', v: focusPoint.isSummary ? 'N/D' : focusPoint.hhi.toFixed(3), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : kpiDelta(focusPoint.hhi, prevPoint?.hhi ?? null, true, n => n.toFixed(3)) },
+            { k: 'Concentración Top-1', v: focusPoint.isSummary || focusPoint.noClients ? 'N/D' : pctS(focusPoint.top1), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : focusPoint.noClients ? <span className="text-slate-400">Sin nombre de cliente</span> : kpiDelta(focusPoint.top1, prevPoint?.top1 ?? null, true, n => `${(n * 100).toFixed(2)}pp`) },
+            { k: 'HHI', v: focusPoint.isSummary || focusPoint.noClients ? 'N/D' : focusPoint.hhi.toFixed(3), d: focusPoint.isSummary ? <span className="text-slate-400">Resumen</span> : focusPoint.noClients ? <span className="text-slate-400">Sin nombre de cliente</span> : kpiDelta(focusPoint.hhi, prevPoint?.hhi ?? null, true, n => n.toFixed(3)) },
           ].map(t => (
             <div key={t.k} className="bg-white border border-slate-200 rounded-xl p-3">
               <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">{t.k}</p>

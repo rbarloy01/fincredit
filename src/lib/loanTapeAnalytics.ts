@@ -1,3 +1,4 @@
+import { maxOf, minOf } from './safeMath';
 import { LoanTape_DB } from '../db/index';
 import { imorBreakdown, liveLoansDetail, DPD_BUCKET_DEFS, DPD_CONSISTENCY, QUALITY_RULES, RISK_THRESHOLDS, checkDpdConsistency, classifyDpd, dpdRangeFromText, isStrongDpdEvidence, resolveDpd, type DpdConsistency, type DpdSource } from './portfolioRules';
 import { StructuredLoanTapeAnalysis } from '../services/ai';
@@ -994,8 +995,8 @@ export function loanTypeProfile(rows: StandardLoan[]) {
       avg_interest_rate: avg('interest_rate'),
       avg_term_months: terms.length ? terms.reduce((a, b) => a + b, 0) / terms.length : null,
       avg_days_overdue: avg('days_overdue'),
-      min_amount: Math.min(...items.map(i => i.amount || 0).filter(v => v > 0)),
-      max_amount: Math.max(...items.map(i => i.amount || 0).filter(v => v > 0)),
+      min_amount: minOf(items.map(i => i.amount || 0).filter(v => v > 0)),
+      max_amount: maxOf(items.map(i => i.amount || 0).filter(v => v > 0)),
       avg_amount: avg('amount'),
     };
   }).sort((a, b) => b.balance - a.balance);
@@ -1024,8 +1025,8 @@ function summaryBuckets(rows: any[] | undefined, total: number) {
 export function buckets(rows: StandardLoan[], field: 'amount' | 'outstanding_balance') {
   const values = rows.map(r => r[field]).filter((v): v is number => v !== null && Number.isFinite(v));
   if (!values.length) return [];
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const min = minOf(values);
+  const max = maxOf(values);
   const hi = min === max ? min + 1 : max;
   const total = rows.reduce((acc, row) => acc + (row[field] || 0), 0);
   return Array.from({ length: 5 }, (_, i) => {

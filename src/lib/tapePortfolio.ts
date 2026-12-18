@@ -22,7 +22,8 @@ export function tapePortfolioPoints(rows: StandardLoan[], fileName: string, mapp
   const byCutoff = new Map<string, StandardLoan[]>();
   activeRows(rows).forEach(r => {
     if (!r.file_date) return;
-    byCutoff.set(r.file_date, [...(byCutoff.get(r.file_date) || []), r]);
+    // push, no `[...lista, r]`: copiar la lista en cada renglón era O(n²) (4 min con los 295k créditos de VEXI).
+    const list = byCutoff.get(r.file_date); if (list) list.push(r); else byCutoff.set(r.file_date, [r]);
   });
   return [...byCutoff.entries()].map(([cutoff, list]) => {
     const sum = (k: ReturnType<typeof classifyDpd>) => list.filter(r => classifyDpd(r.days_overdue) === k).reduce((a, r) => a + bal(r), 0);

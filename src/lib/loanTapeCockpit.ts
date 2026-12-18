@@ -48,6 +48,8 @@ export interface CockpitPeriodPoint {
   top1: number; top3: number; top5: number; top10: number;
   runoff: number | null;   // (saldo - prevSaldo) / prevSaldo
   isSummary: boolean;
+  // Menos de la mitad del saldo trae nombre de cliente (VEXI: consumo anonimizado): la concentración no se puede medir.
+  noClients?: boolean;
 }
 
 // La ausencia de días de atraso no equivale a cartera sana.
@@ -194,6 +196,7 @@ export function buildCockpitData(tapes: LoanTape_DB[]): CockpitData {
       top1: ct[1], top3: ct[3], top5: ct[5], top10: ct[10],
       runoff: prev && prev > 0 ? (total - prev) / prev : null,
       isSummary,
+      noClients: !isSummary && total > 0 && rows.filter(r => norm(r.client)).reduce((a, r) => a + (r.outstanding_balance || 0), 0) / total < 0.5,
     };
   });
 
@@ -330,7 +333,8 @@ export function buildCockpitNarrative(data: CockpitData, selectedPeriods?: strin
     const rows = activeRows(data.allRows).filter(r => r.file_date === last.period);
     return groupBy(rows, 'client', 1)[0]?.name || '—';
   })();
-  lines.push(`Concentración Top-1: ${pctS(last.top1)} (${topName}); Top-3 ${pctS(last.top3)}; Top-10 ${pctS(last.top10)}. HHI ${last.hhi.toFixed(3)}.`);
+  if (last.noClients) lines.push('Concentración por cliente N/D: el archivo no trae el nombre del acreditado.');
+  else lines.push(`Concentración Top-1: ${pctS(last.top1)} (${topName}); Top-3 ${pctS(last.top3)}; Top-10 ${pctS(last.top10)}. HHI ${last.hhi.toFixed(3)}.`);
   if (cockpitDpdUsable(last)) lines.push(`Saldo con más de 180 días de atraso: ${money(last.over180)} (${pctS(last.saldo ? last.over180 / last.saldo : 0)}).`);
   lines.push(`Tasa ponderada: ${last.wa_rate !== null ? pctS(last.wa_rate) : '—'}.`);
   const lastMig = data.migration.filter(m => sel.some(s => s.period === m.period)).slice(-1)[0];
