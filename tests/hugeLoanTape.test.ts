@@ -64,3 +64,11 @@ test('sin nombre de cliente la concentración queda N/D, no 100%', async () => {
   const point = buildCockpitData([tape]).series.at(-1)!;
   assert.equal(point.noClients, true);
 });
+
+test('nombre de cliente todo en "Null" → usa id_cliente, nunca Tipo_cliente', async () => {
+  const { standardizeLoanTape } = await import('../src/lib/loanTapeAnalytics');
+  const rows = Array.from({ length: 30 }, (_, i) => ({ id_cliente: String(1000 + i), Nombre_cliente: 'Null', RFC_cliente: 'Null', Tipo_cliente: i % 2 ? 'PF' : 'PM', saldo_principal: 100 + i, dias_atraso: 0 }));
+  const { standardized, mappingReport } = standardizeLoanTape(rows, '202512_tape.csv');
+  assert.equal(mappingReport.find(m => m.target_term === 'client')?.source_header, 'id_cliente');
+  assert.equal(standardized[3].client, '1003');
+});

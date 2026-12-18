@@ -376,6 +376,9 @@ function parseRate(value: any): number | null {
 
 // Primeros n valores con dato, sin recorrer todo el archivo: con 295k renglones (VEXI) filtrar la columna completa por
 // cada candidato a cada campo hacía la importación de casi un minuto.
+// Texto que en realidad significa "sin dato" (exportaciones de SQL / pandas).
+const PLACEHOLDER_RE = /^\s*(null|none|nan|n\/a|#n\/a)\s*$/i;
+
 function firstFilled(values: any[], n: number): any[] {
   const out: any[] = [];
   for (let i = 0; i < values.length && out.length < n; i++) {
@@ -541,6 +544,10 @@ function pickColumns(headers: string[], rows: any[] = [], overrides: MappingOver
     }
     const candidates = normalized
       .filter(h => !used.has(h.header) && compatibleLoanTapeColumn(target, h.header))
+      // "Tipo_cliente" (PF/PM) o "Industria_cliente" describen al acreditado, no lo identifican.
+      .filter(h => target !== 'client' || !/^(tipo|clase|categoria|segmento|sector|industria|giro)( |$)/.test(h.norm))
+      // Una columna de nombres que viene toda en "Null" (VEXI) no es el acreditado: así entra el respaldo por ID.
+      .filter(h => target !== 'client' || rows.some(row => { const v = row?.[h.header]; return v !== null && v !== undefined && String(v).trim() !== '' && !PLACEHOLDER_RE.test(String(v)); }))
       .filter(h => target !== 'outstanding_balance' || !hasCompleteBalance || !/capital.*(vigente|vencid|moros|mosor)/.test(h.norm))
       // Un sinónimo exacto de otro campo no se consume por una coincidencia parcial.
       .filter(h => headerMatchScore(target, h.norm).score === 100 || !targetOrder.some(other => other !== target && headerMatchScore(other, h.norm).score === 100))
@@ -755,7 +762,7 @@ export function standardizeLoanTape(rows: any[], fileName?: string, overrides: M
     // llamado "Null" que concentraba el 100% de la cartera.
     const get = (key: StandardLoanField) => {
       const v = mapping[key] ? row[mapping[key] as string] : null;
-      return typeof v === 'string' && /^\s*(null|none|nan|n\/a|#n\/a)\s*$/i.test(v) ? null : v;
+      return typeof v === 'string' && PLACEHOLDER_RE.test(v) ? null : v;
     };
     const capitalA = capitalVigente ? parseNumber(row[capitalVigente]) : null;
     const capitalB = capitalVencido ? parseNumber(row[capitalVencido]) : null;
