@@ -699,6 +699,18 @@ function isReferenceSheet(sheetName: string) {
   return /(diccionario|catalogo|cat[aá]logo|industrias|sectores|estados)/i.test(sheetName);
 }
 
+// Registro de cobranza (CAPEM jul-26, "Hoja1"): un renglón por pago recibido, con fecha de aplicación, concepto de pago y el
+// desglose capital / intereses / total. Su "Capital" es lo cobrado, no saldo. Si la hoja trae saldo o días de atraso, no es esto.
+function isPaymentLedger(rows: any[][]): boolean {
+  return rows.slice(0, 8).some(row => {
+    const h = (row || []).map(c => normalize(c)).filter(Boolean);
+    const has = (re: RegExp) => h.some(c => re.test(c));
+    return has(/^fecha (de )?(aplicacion|pago|cobro)$/) && has(/^(concepto|forma|metodo) de pago$/)
+      && has(/^capital( pagado)?$/) && has(/^interes(es)?( pagados?)?$/) && has(/^total( pagado)?$/)
+      && !has(/saldo|insoluto|vigente|vencid|atraso|mora$|vencimiento/);
+  });
+}
+
 // A workbook may carry the loan list plus dashboards, pivots and projections that are ALSO read as tables. Importing them all
 // piles summary rows on top of the loans (and double counts balances), so keep the loan-level sheets and say what was ignored.
 function selectGenericSheets(cands: Array<{ name: string; std: StandardLoan[]; notes: MappingNote[] }>) {
@@ -809,6 +821,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     sheets = [];
     break;
   }
+  const paymentSheets: string[] = [];
   for (const sheet of sheets) {
     const rows = sheet.rows || [];
     const sheetDate = extractSheetCutoffDate(rows, sheet.name) || fileDate;
@@ -828,6 +841,12 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
       const { std, notes } = extractWithProfile(rows, matched.headerIdx, matched.profile, sheetDate);
       appendAll(allStd, std); allNotes.push(...notes);
       reports.push({ name: sheet.name, profile: matched.profile.name, dataRows, mappedRows: std.length, status: std.length > 0 ? 'ok' : 'unmapped' });
+      continue;
+    }
+
+    if (hasVisibleData && isPaymentLedger(rows)) {
+      paymentSheets.push(sheet.name);
+      reports.push({ name: sheet.name, profile: null, dataRows, mappedRows: 0, status: 'ignored' });
       continue;
     }
 
@@ -928,6 +947,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
   const hiddenSkipped = reports.filter(r => r.status === 'skipped-hidden').map(r => r.name);
   if (hiddenSkipped.length) messages.push(`Se ignoraron ${hiddenSkipped.length} hoja(s) oculta(s) del libro: ${hiddenSkipped.join(', ')}.`);
   if (kept.messages.length) messages.push(...kept.messages);
+  if (paymentSheets.length) messages.push(`No se sumó a la cartera el registro de pagos recibidos: ${paymentSheets.join(', ')}.`);
   if (numericStatus.count) { if (severity === 'ok') severity = 'warning'; messages.push(`⚠ La columna tomada como estatus trae números en ${numericStatus.count} créditos (plazos o condiciones de pago, no estatus): se dejó sin dato.`); }
   if (fx.converted) messages.push(`${fx.converted} créditos en dólares convertidos a pesos con tipo de cambio ${fx.rate!.toFixed(4)} (FIX al corte); el saldo original en USD queda en el registro.`);
   if (fx.pending) { if (severity === 'ok') severity = 'warning'; messages.push(`⚠ ${fx.pending} créditos están en dólares (US$${Math.round(fx.pendingBalance).toLocaleString('es-MX')}) y se suman como pesos: falta el tipo de cambio del corte.`); }
