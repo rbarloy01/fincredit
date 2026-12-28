@@ -28,6 +28,7 @@ import { loanStatusFromDpd, DPD_PROXY_DAYS, statusDpdConflicts } from './portfol
 import { buildSourceTable, type SourceTable } from './sourceColumns';
 import { inferLoanIds } from './loanIdentity';
 import { overdueDetail, pickOverdueColumns } from './overdueDetail';
+import { bannerFxRate, convertUsdAmounts } from './sourceAmount';
 
 // push(...arr) revienta la pila con cientos de miles de filas (archivos que declaran A1:…1048576).
 function appendAll<T>(target: T[], items: T[]) {
@@ -52,7 +53,7 @@ const PROFILES: SheetProfile[] = [
     name: 'SIAC',
     headerProbe: ['Clave de Cliente'],
     columnMap: {
-      loan_id: ['No. de Crédito'], client: ['Nombre (s)', 'Nombre de Grupo', 'NOMBRE COMPLETO'], amount: ['Monto'],
+      loan_id: ['No. de Crédito'], client: ['Nombre (s)', 'Nombre de Grupo', 'NOMBRE COMPLETO'], amount: ['Monto', 'Monto Original'],
       capVig: ['Capital vigente'], capVen: ['Capital Vencido'], interest_rate: ['Tasa'],
       start_date: ['Fecha de otorgamiento'], end_date: ['Fecha de vencimiento'],
       loan_type: ['Tipo de contrato'], days_overdue: ['Días de Atraso'], state: ['Estado'], term_months: ['Plazo en días'],
@@ -278,7 +279,7 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
   (Object.keys(profile.columnMap) as Field[]).forEach(f => { idx[f] = findCol(colIdx, profile.columnMap[f]); });
   const notes: MappingNote[] = [];
   const push = (target: string, field: Field, srcs?: string[]) => {
-    if (idx[field] !== undefined) notes.push({ source_header: (srcs || [])[0] || target, target_term: target, confidence: 'high', reasoning: `${profile.name}: ${field}` } as MappingNote);
+    if (idx[field] !== undefined) notes.push({ source_header: (srcs || []).find(s => colIdx.has(normalize(s))) || target, target_term: target, confidence: 'high', reasoning: `${profile.name}: ${field}` } as MappingNote);
   };
   (['loan_id', 'client', 'amount', 'outstanding_balance', 'interest_rate', 'start_date', 'end_date', 'loan_type', 'days_overdue', 'loan_status', 'state', 'term_months', 'industry'] as const).forEach(f => push(f, f as Field, profile.columnMap[f as Field]));
   if (idx.capVig !== undefined || idx.capVen !== undefined) notes.push({ source_header: 'Capital vigente + Capital Vencido', target_term: 'outstanding_balance', confidence: 'high', reasoning: `${profile.name}: capVig+capVen` } as MappingNote);
@@ -288,6 +289,8 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
   const headers = rows[headerIdx].map(c => String(c ?? ''));
   const asObject = (row: any[]) => Object.fromEntries(headers.map((h, i) => [h, row[i]]));
   const overdueCols = pickOverdueColumns(headers.filter(h => h.trim()), rows.slice(headerIdx + 1).filter(r => !isBlank(g(r, 'loan_id'))).map(asObject), normalize, parseNumber);
+  const currencyCol = colIdx.get('moneda');
+  const currencies: any[] = [];
   const std: StandardLoan[] = [];
   for (let r = headerIdx + 1; r < rows.length; r++) {
     const row = rows[r];
@@ -304,6 +307,7 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
         : cvig > 0
           ? 0
           : null;
+    currencies.push(currencyCol !== undefined ? row[currencyCol] : null);
     std.push({
       loan_id: String(lid).trim(),
       client: isBlank(g(row, 'client')) ? null : String(g(row, 'client')).trim(),
@@ -323,7 +327,12 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
       ...overdueDetail(asObject(row), overdueCols, parseNumber, idx.capVen !== undefined ? cven : null, null),
     });
   }
-  return { std, notes };
+  const fx = bannerFxRate(rows, headerIdx, normalize, parseNumber);
+  const usd = convertUsdAmounts(std, currencies, fx, normalize);
+  const amountNote = notes.find(n => n.target_term === 'amount');
+  if (amountNote && usd.converted) amountNote.reasoning += ` · ${usd.converted} créditos en USD convertidos a MXN con el tipo de cambio del archivo (${fx})`;
+  if (amountNote && usd.withoutRate) amountNote.reasoning += ` · ${usd.withoutRate} créditos en USD sin tipo de cambio en el archivo: monto sin dato`;
+  return { std: usd.loans, notes };
 }
 
 function findSummaryHeader(row: any[], nextRows: any[][] = []): { kind: 'product' | 'state'; labelIdx: number; balanceIdx: number; pctIdx: number | null } | null {

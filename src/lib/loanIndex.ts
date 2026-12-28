@@ -10,9 +10,9 @@ import { mexicanStateId } from './mexicoStates';
 export const LOAN_INDEX_VERSION = 2;
 
 // [llave, id de crédito, acreditado, estado, saldo, días de atraso, estatus, producto, monto original, originación, vencimiento, tasa, vivo,
-//  y solo si el tape los trae: pagos atrasados, monto vencido total, intereses vencidos, moratorios]
+//  y solo si el tape los trae: pagos atrasados, monto vencido total, intereses vencidos, moratorios, monto original en su moneda (USD)]
 export type LoanIndexRow = [string, string | null, string | null, string | null, number | null, number | null, string | null, string | null, number | null, string | null, string | null, number | null, 0 | 1,
-  (number | null)?, (number | null)?, (number | null)?, (number | null)?];
+  (number | null)?, (number | null)?, (number | null)?, (number | null)?, (number | null)?];
 
 export interface LoanIndexTape {
   id: string;
@@ -56,6 +56,7 @@ export function indexRowsFromTape(rows: StandardLoan[]): LoanIndexRow[] {
       num(r.amount), text(r.start_date), text(r.end_date), num(r.interest_rate), live ? 1 : 0,
     ];
     if (num(r.overdue_payments) !== null || num(r.overdue_total) !== null) row.push(num(r.overdue_payments), num(r.overdue_total), num(r.overdue_interest), num(r.overdue_penalty));
+    if (num(r.source_amount) !== null) { while (row.length < 17) row.push(null); row.push(num(r.source_amount)); }
     return row;
   });
 }
@@ -104,6 +105,7 @@ export interface LoanSummary {
   state: string | null;
   product: string | null;
   amount: number | null;
+  sourceAmount: number | null;     // monto en dólares cuando el crédito se otorgó en USD
   startDate: string | null;
   endDate: string | null;
   rate: number | null;
@@ -147,7 +149,7 @@ export function summarizeLoans(index: LoanIndex): LoanSummary[] {
         const months = emptyMonths();
         if (p.live) months[p.quality] += 1;
         by.set(r[0], {
-          key: r[0], loanId: r[1], borrower: r[2], state: r[3], product: r[7], amount: r[8], startDate: r[9], endDate: r[10], rate: r[11],
+          key: r[0], loanId: r[1], borrower: r[2], state: r[3], product: r[7], amount: r[8], sourceAmount: r[17] ?? null, startDate: r[9], endDate: r[10], rate: r[11],
           firstCutoff: t.cutoff, lastCutoff: t.cutoff, appearances: 1, last: p, maxDpd: r[5], maxDpdCutoff: r[5] !== null ? t.cutoff : null,
           inLatest: t.cutoff === latest, prev: t.cutoff === prevCut ? p : null, monthsByQuality: months,
         });
@@ -162,7 +164,7 @@ export function summarizeLoans(index: LoanIndex): LoanSummary[] {
         s.lastCutoff = t.cutoff; s.last = p; s.inLatest = t.cutoff === latest;
         // El dato más reciente manda (nombre, estado, producto pueden corregirse entre cortes).
         s.borrower = r[2] ?? s.borrower; s.state = r[3] ?? s.state; s.product = r[7] ?? s.product;
-        s.amount = r[8] ?? s.amount; s.startDate = r[9] ?? s.startDate; s.endDate = r[10] ?? s.endDate; s.rate = r[11] ?? s.rate;
+        if (r[8] !== null) { s.amount = r[8]; s.sourceAmount = r[17] ?? null; } s.startDate = r[9] ?? s.startDate; s.endDate = r[10] ?? s.endDate; s.rate = r[11] ?? s.rate;
         s.loanId = r[1] ?? s.loanId;
       }
     }
@@ -375,7 +377,7 @@ export function loanInsights(index: LoanIndex, loans: LoanSummary[], loan: LoanS
   const events: LoanEvent[] = [];
   const hist = loanHistory(index, loan.key);
   let prev: (typeof hist)[number] | null = null;
-  let lastAmount: number | null = null;
+  let lastAmount: number | null = null, lastInUsd = false;
   for (const h of hist) {
     const row = index.tapes.filter(t => t.cutoff === h.cutoff).flatMap(t => t.rows).find(r => r[0] === loan.key);
     if (!prev) events.push({ cutoff: h.cutoff, kind: 'alta', text: `Aparece por primera vez${h.dpd !== null ? ` con ${h.dpd} días de atraso` : ''}` });
@@ -387,9 +389,11 @@ export function loanInsights(index: LoanIndex, loans: LoanSummary[], loan: LoanS
         events.push({ cutoff: h.cutoff, kind: RANK[h.quality] > RANK[prev.quality] ? 'empeora' : 'mejora', text: `${RANK[h.quality] > RANK[prev.quality] ? 'Pasa' : 'Regresa'} de ${prev.quality} a ${h.quality} (${prev.dpd ?? 'sin dato'} → ${h.dpd ?? 'sin dato'} días)` });
       }
     }
-    const amt = row?.[8] ?? null;
-    if (amt !== null && lastAmount !== null && Math.abs(amt - lastAmount) > 1) events.push({ cutoff: h.cutoff, kind: 'monto', text: `El monto original cambia de ${lastAmount.toFixed(2)} a ${amt.toFixed(2)} (¿reestructura o ampliación?)` });
-    if (amt !== null) lastAmount = amt;
+    // En créditos USD se compara el monto en dólares: en pesos cambia cada mes con el tipo de cambio y no es reestructura.
+    const inUsd = (row?.[17] ?? null) !== null;
+    const amt = (inUsd ? row![17] : row?.[8]) ?? null;
+    if (amt !== null && lastAmount !== null && inUsd === lastInUsd && Math.abs(amt - lastAmount) > 1) events.push({ cutoff: h.cutoff, kind: 'monto', text: `El monto original cambia de ${lastAmount.toFixed(2)} a ${amt.toFixed(2)} (¿reestructura o ampliación?)` });
+    if (amt !== null) { lastAmount = amt; lastInUsd = inUsd; }
     if (h.present) prev = h; else if (prev?.present) prev = { ...prev, present: false };
   }
 

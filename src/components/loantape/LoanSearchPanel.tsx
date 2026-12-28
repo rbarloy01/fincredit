@@ -318,7 +318,7 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
         </div>
 
         <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-          <Stat label="Monto original" value={money(loan.amount)} hint={loan.startDate ? `otorgado ${loan.startDate}` : 'sin fecha de otorgamiento'} />
+          <Stat label="Monto original" value={money(loan.amount)} hint={`${loan.sourceAmount !== null ? `USD ${loan.sourceAmount.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · ` : ''}${loan.startDate ? `otorgado ${loan.startDate}` : 'sin fecha de otorgamiento'}`} />
           <Stat label="Saldo último" value={money(loan.last.balance)} hint={monthLabel(loan.lastCutoff)} />
           <Stat label="Capital amortizado" value={pct(ins.amortizedPct)} hint={ins.termElapsedPct !== null ? `${pct(ins.termElapsedPct)} del plazo transcurrido` : 'sin plazo'} />
           <Stat label="Vencimiento" value={loan.endDate || 'sin dato'} tone={ins.pastMaturity ? 'bad' : undefined}

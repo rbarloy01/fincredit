@@ -1,12 +1,13 @@
 import { maxOf, minOf } from './safeMath';
 import { overdueDetail, pickOverdueColumns, type OverdueDetail } from './overdueDetail';
+import type { SourceAmount } from './sourceAmount';
 import { LoanTape_DB } from '../db/index';
 import { imorBreakdown, liveLoansDetail, DPD_BUCKET_DEFS, DPD_CONSISTENCY, QUALITY_RULES, RISK_THRESHOLDS, checkDpdConsistency, classifyDpd, dpdRangeFromText, isStrongDpdEvidence, resolveDpd, type DpdConsistency, type DpdSource } from './portfolioRules';
 import { StructuredLoanTapeAnalysis } from '../services/ai';
 import { parseNullableFinancialNumber } from './numberParsing';
 import { TAPE_MIN_DPD_COVERAGE } from './tapePortfolioCache';
 
-export interface StandardLoan extends OverdueDetail {
+export interface StandardLoan extends OverdueDetail, SourceAmount {
   loan_id: string | null;
   client: string | null;
   amount: number | null;
@@ -34,7 +35,7 @@ export interface StandardLoan extends OverdueDetail {
   // es todo lo que debe; esto es solo lo que ya debió pagar y no pagó. null = el archivo no lo trae.
   overdue_amount?: number | null;
 }
-export type StandardLoanField = Exclude<keyof StandardLoan, 'source_granularity' | 'source_share' | 'dpd_source' | 'id_source' | 'installment' | 'rate_base' | keyof OverdueDetail>;
+export type StandardLoanField = Exclude<keyof StandardLoan, 'source_granularity' | 'source_share' | 'dpd_source' | 'id_source' | 'installment' | 'rate_base' | keyof OverdueDetail | keyof SourceAmount>;
 
 // Retroalimentación del analista al mapeo: encabezado normalizado → campo estándar (o 'ignore' = no usar).
 // Se guarda por cliente y gana sobre el mapeo automático en cada importación.
