@@ -4,7 +4,7 @@ import { ResponsiveContainer, ComposedChart, Bar, Line, XAxis, YAxis, CartesianG
 import { db } from '../../db/index';
 import {
   borrowerLoans, borrowerSeries, cutoffsOf, distinctValues, latestCutoff, latestRowsFor, loanHistory, loanInsights, loanKey, movementCounts,
-  searchLoans, seriesFor, summarizeLoans, MOVEMENT_LABELS, type LoanEvent, type LoanFilters, type LoanIndex, type LoanSummary, type Movement,
+  searchLoans, seriesFor, situationOf, summarizeLoans, MOVEMENT_LABELS, type LoanEvent, type LoanFilters, type LoanIndex, type LoanSituation, type LoanSummary, type Movement,
 } from '../../lib/loanIndex';
 import { activePledges, pledgeLabel, pledgeStart, type PledgeEntry } from '../../lib/aforoPledgeBook';
 import { loadAforo } from '../../lib/aforo';
@@ -31,8 +31,17 @@ const QUALITY_STYLE: Record<QualityKey, string> = {
 const QUALITY_SHORT: Record<QualityKey, string> = { vigente: 'Vigente', atrasada: 'Atrasada', vencida: 'Vencida', sin_dato: 'Sin dato DPD' };
 const stateName = (id: string | null) => (id ? MEXICO_STATES.find(s => s.id === id)?.name || id : '');
 
-function QualityBadge({ live, quality }: { live: boolean; quality: QualityKey }) {
-  if (!live) return <span className="text-[10px] font-black px-1.5 py-0.5 rounded border bg-slate-100 text-slate-500 border-slate-200">Liquidado</span>;
+const SITUATION_BADGE: Record<Exclude<LoanSituation, 'vivo'>, { label: string; title: string; style: string }> = {
+  liquidado: { label: 'Liquidado', title: 'El archivo lo marca pagado o con saldo en cero', style: 'bg-slate-100 text-slate-500 border-slate-200' },
+  castigado: { label: 'Castigado', title: 'El archivo lo marca castigado', style: 'bg-slate-100 text-slate-700 border-slate-300' },
+  ausente: { label: 'Ya no aparece', title: 'Dejó de venir en el archivo sin marcarse pagado', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+};
+
+function QualityBadge({ situation, quality }: { situation: LoanSituation; quality: QualityKey }) {
+  if (situation !== 'vivo') {
+    const b = SITUATION_BADGE[situation];
+    return <span title={b.title} className={`text-[10px] font-black px-1.5 py-0.5 rounded border whitespace-nowrap ${b.style}`}>{b.label}</span>;
+  }
   return <span className={`text-[10px] font-black px-1.5 py-0.5 rounded border ${QUALITY_STYLE[quality]}`}>{QUALITY_SHORT[quality]}</span>;
 }
 
@@ -236,7 +245,7 @@ export default function LoanSearchPanel({ clientId, orgId, clientName, facilitie
                   <td className="px-3 text-right font-mono">{l.last.dpd ?? 'sin dato'}</td>
                   <td className="px-3 text-right font-mono">{l.last.overduePayments ?? <span className="text-slate-400">sin dato</span>}</td>
                   <td className="px-3 text-right font-mono">{l.last.overdueTotal === null ? <span className="text-slate-400">sin dato</span> : money(l.last.overdueTotal)}</td>
-                  <td className="px-3"><QualityBadge live={l.last.live && l.inLatest} quality={l.last.quality} /></td>
+                  <td className="px-3"><QualityBadge situation={situationOf(l.last, l.inLatest)} quality={l.last.quality} /></td>
                   <td className="px-3 text-slate-500 whitespace-nowrap">{monthLabel(l.firstCutoff)} → {monthLabel(l.lastCutoff)} ({l.appearances})</td>
                 </tr>
               ))}
@@ -304,7 +313,7 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
                 {p.active ? 'Prendado' : 'Prenda liberada'} · {p.facility} · desde {pledgeStart(p.entry) || 'sin fecha'}{p.entry.removedAt ? ` · baja ${p.entry.removedAt}` : ''} · {pledgeLabel(p.entry)}
               </span>
             ))}
-            <QualityBadge live={live} quality={loan.last.quality} />
+            <QualityBadge situation={situationOf(loan.last, loan.inLatest)} quality={loan.last.quality} />
           </div>
         </div>
 
@@ -381,7 +390,7 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
                             <td className="text-right font-mono">{h.overduePayments ?? 'sin dato'}</td>
                             <td className="text-right font-mono">{money(h.overdueTotal)}</td>
                             <td className="pl-3">{h.status || 'sin dato'}</td>
-                            <td><QualityBadge live={h.live} quality={h.quality} /></td>
+                            <td><QualityBadge situation={situationOf(h, true)} quality={h.quality} /></td>
                           </>
                         ) : <td colSpan={7} className="text-slate-400 italic">No aparece en este corte</td>}
                       </tr>
@@ -428,7 +437,7 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
               <div className="space-y-1 max-h-[420px] overflow-auto">
                 {siblings.map(s => (
                   <button key={s.key} onClick={() => onOpen(s.key)} className={`w-full text-left px-2 py-1.5 rounded-md border ${s.key === loan.key ? 'border-blue-300 bg-blue-50' : 'border-slate-100 hover:border-slate-300'}`}>
-                    <div className="flex justify-between"><span className="font-mono font-bold">{s.loanId || 'sin ID'}</span><QualityBadge live={s.inLatest && s.last.live} quality={s.last.quality} /></div>
+                    <div className="flex justify-between"><span className="font-mono font-bold">{s.loanId || 'sin ID'}</span><QualityBadge situation={situationOf(s.last, s.inLatest)} quality={s.last.quality} /></div>
                     <div className="flex justify-between text-slate-500"><span>{s.product || 'sin dato'} · {monthLabel(s.firstCutoff)} → {monthLabel(s.lastCutoff)}</span><span className="font-mono">{money(s.last.balance)}</span></div>
                   </button>
                 ))}

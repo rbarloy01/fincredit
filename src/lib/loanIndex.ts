@@ -170,6 +170,14 @@ export function summarizeLoans(index: LoanIndex): LoanSummary[] {
   return [...by.values()];
 }
 
+// Situación que se muestra de un crédito. "Liquidado" solo si el archivo lo dice (estatus pagado o saldo en cero): un crédito
+// que deja de venir sin marcarse pagado (CAPEM 7056, con 50 días de atraso) no se sabe si se pagó, se renovó o lo quitaron.
+export type LoanSituation = 'vivo' | 'liquidado' | 'castigado' | 'ausente';
+export function situationOf(p: Pick<LoanPoint, 'live' | 'status'>, inLatest: boolean): LoanSituation {
+  if (p.live) return inLatest ? 'vivo' : 'ausente';
+  return WRITTEN_OFF_STATUS_RE.test(norm(p.status)) ? 'castigado' : 'liquidado';
+}
+
 export interface LoanFilters {
   query?: string;
   stateId?: string | null; // id del catálogo de estados (mexicoStates), el mismo que usa el mapa
@@ -374,7 +382,7 @@ export function loanInsights(index: LoanIndex, loans: LoanSummary[], loan: LoanS
     else if (!h.present && prev.present) events.push({ cutoff: h.cutoff, kind: 'ausente', text: 'No aparece en este corte' });
     else if (h.present && !prev.present) events.push({ cutoff: h.cutoff, kind: 'reaparece', text: 'Vuelve a aparecer' });
     if (h.present && prev?.present) {
-      if (prev.live && !h.live) events.push({ cutoff: h.cutoff, kind: 'liquidado', text: `Liquidado${h.status ? ` (${h.status})` : ''}` });
+      if (prev.live && !h.live) events.push({ cutoff: h.cutoff, kind: 'liquidado', text: `${situationOf(h, true) === 'castigado' ? 'Castigado' : 'Liquidado'}${h.status ? ` (${h.status})` : ''}` });
       else if (h.live && prev.live && RANK[h.quality] >= 0 && RANK[prev.quality] >= 0 && RANK[h.quality] !== RANK[prev.quality]) {
         events.push({ cutoff: h.cutoff, kind: RANK[h.quality] > RANK[prev.quality] ? 'empeora' : 'mejora', text: `${RANK[h.quality] > RANK[prev.quality] ? 'Pasa' : 'Regresa'} de ${prev.quality} a ${h.quality} (${prev.dpd ?? 'sin dato'} → ${h.dpd ?? 'sin dato'} días)` });
       }

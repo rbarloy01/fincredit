@@ -119,3 +119,12 @@ test('las tarjetas de movimientos filtradas cuadran con la lista al darles clic'
   assert.equal(mc.liquidados.count, 0, 'el liquidado es de Jalisco');
   assert.equal(movementCounts(ix, loans).liquidados.count, 1);
 });
+
+test('"Liquidado" solo si el archivo lo dice; el que deja de venir "ya no aparece"', async () => {
+  const { situationOf } = await import('../src/lib/loanIndex');
+  assert.equal(situationOf({ live: true, status: 'Atrasado' }, false), 'ausente');
+  assert.equal(situationOf({ live: true, status: 'Atrasado' }, true), 'vivo');
+  assert.equal(situationOf({ live: false, status: 'Pagado' }, false), 'liquidado');
+  assert.equal(situationOf({ live: false, status: null }, true), 'liquidado');
+  assert.equal(situationOf({ live: false, status: 'CASTIGADA' }, true), 'castigado');
+});
