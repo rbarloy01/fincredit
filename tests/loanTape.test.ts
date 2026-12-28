@@ -53,7 +53,7 @@ test('guardrail: a data sheet no profile can read → blocker', () => {
 });
 
 test('MoM sanity: a big balance drop vs previous total raises a warning', () => {
-  const res = importLoanTapeSheets([siac, caudex], '260630 - LT - Test', { previousTotal: 6000000 });
+  const res = importLoanTapeSheets([siac, caudex], '260630 - LT - Test', { previousCuts: [{ fileName: '260531 - LT - Test', cutoff: '2026-05-31', total: 6000000 }] });
   // 2.9M vs 6.0M ≈ -52% → warning
   assert.equal(res.reconciliation.severity, 'warning');
 });

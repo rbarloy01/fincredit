@@ -27,6 +27,7 @@ import {
 import { loanStatusFromDpd, DPD_PROXY_DAYS, statusDpdConflicts } from './portfolioRules';
 import { buildSourceTable, type SourceTable } from './sourceColumns';
 import { inferLoanIds } from './loanIdentity';
+import { balanceChange, balanceChangeMessage, type TapeCut } from './previousCut';
 import { overdueDetail, pickOverdueColumns } from './overdueDetail';
 import { bannerFxRate, convertUsdAmounts } from './sourceAmount';
 
@@ -148,7 +149,6 @@ export interface ImportResult {
   sourceTables?: SourceTable[];
 }
 
-const MOM_TOLERANCE = 0.4; // ±40% MoM balance swing → warn
 
 function fileDateISO(fileName?: string): string | null {
   const s = String(fileName || '');
@@ -793,7 +793,7 @@ export function unifySameMonthCutoffs(rows: Array<{ file_date?: string | null }>
   return changed;
 }
 
-export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opts: { previousTotal?: number | null; mappingOverrides?: MappingOverrides; fxRates?: Record<string, number> } = {}): ImportResult {
+export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opts: { previousCuts?: TapeCut[]; mappingOverrides?: MappingOverrides; fxRates?: Record<string, number> } = {}): ImportResult {
   const fileDate = fileDateISO(fileName);
   const prefersSummaryWorkflow = /cofine/.test(normalize(fileName)) && /desglose|antiguedad/.test(normalize(fileName));
   const allStd: StandardLoan[] = [];
@@ -931,7 +931,6 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
   const profile = buildLoanTapeDataProfile(allStd, allNotes);
   const totalBalance = allStd.reduce((a, s) => a + (s.outstanding_balance || 0), 0);
   const unmappedSheetsWithData = reports.filter(r => r.status === 'unmapped').map(r => r.name);
-  const momDeltaPct = (opts.previousTotal && opts.previousTotal > 0) ? (totalBalance - opts.previousTotal) / opts.previousTotal : null;
 
   const messages: string[] = [];
   const okSheets = reports.filter(r => r.status === 'ok' || r.status === 'fallback');
@@ -1010,6 +1009,8 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
       messages.push(`⚠ ${after.length} créditos se originaron después de la fecha de corte (${latestCut}): la fecha de corte probablemente está mal.`);
     }
   }
+  // Con dólares sin convertir el total mezcla monedas: no se compara.
+  const change = opts.previousCuts?.length && !fx.pending ? balanceChange(fileName, allStd, opts.previousCuts) : null;
   const nameCut = fileDate;
   if (nameCut && latestCut && nameCut.slice(0, 7) !== latestCut.slice(0, 7)) {
     if (severity === 'ok') severity = 'warning';
@@ -1051,9 +1052,10 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
     severity = 'blocker';
     messages.push(`⚠ Hoja(s) con datos que NO se pudieron leer: ${unmappedSheetsWithData.join(', ')}. Puede faltar cartera en el total.`);
   } else {
-    if (momDeltaPct !== null && Math.abs(momDeltaPct) > MOM_TOLERANCE) {
+    const changeMessage = balanceChangeMessage(change);
+    if (changeMessage) {
       if (severity === 'ok') severity = 'warning';
-      messages.push(`⚠ El saldo cambió ${(momDeltaPct * 100).toFixed(0)}% vs. el corte anterior — revisa si es correcto.`);
+      messages.push(changeMessage);
     }
     if (profile.unmappedCriticalFields.length) {
       severity = severity === 'ok' ? 'warning' : severity;
@@ -1073,7 +1075,7 @@ export function importLoanTapeSheets(sheets: SheetInput[], fileName: string, opt
       unmappedSheetsWithData,
       totalRows: allStd.length,
       totalBalance,
-      momDeltaPct,
+      momDeltaPct: change?.deltaPct ?? null,
       validationCount: profile.validationCount,
       duplicateCount: profile.duplicateCount,
       unmappedCriticalFields: profile.unmappedCriticalFields,

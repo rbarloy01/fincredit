@@ -24,6 +24,7 @@ import { loadExportModule } from '../../lib/exportLoader';
 import LoanTapeCockpit from './LoanTapeCockpit';
 import { importLoanTapeSheets, reimportFromSource, type ImportResult } from '../../lib/loanTapeImport';
 import type { SourceTable } from '../../lib/sourceColumns';
+import { tapeCuts, type TapeCut } from '../../lib/previousCut';
 import { extractPdfText, isUsefulExtractedText } from '../../lib/documentParsing';
 import { readTabularWorkbook, sheetToRows } from '../../lib/sheetRows';
 import { syncTapePortfolio } from '../../lib/tapePortfolio';
@@ -446,13 +447,12 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
 
   useEffect(() => { void loadTapes(); return () => loadController.current?.abort(); }, [clientId]);
 
-  const saveLoanTapeFile = async (file: File) => {
+  // `batch`: cortes ya leídos en esta misma carga; todavía no están en `tapes`.
+  const saveLoanTapeFile = async (file: File, batch: TapeCut[]) => {
     const startedAt = performance.now();
     const isTabular = isTabularLoanTapeFile(file);
     const isVisual = isVisualLoanTapeFile(file);
-    const prev: any = tapes[0]?.extractedData;
-    const prevStd: any[] = Array.isArray(prev?._standardized) ? prev._standardized : [];
-    const previousTotal = prevStd.length ? prevStd.reduce((a, s) => a + (Number(s.outstanding_balance) || 0), 0) : null;
+    const previousCuts = [...batch, ...tapes.flatMap(t => tapeCuts(t.fileName || t.name, Array.isArray(t.extractedData?._standardized) ? t.extractedData._standardized : []))];
 
     if (!isTabular && !isVisual) {
       const sourceDocument = await db.uploadClientDocument(clientId, file, 'loan_tape', {
@@ -501,7 +501,8 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
         }, clientName || clientId, file.name);
         // Correcciones de mapeo que el analista ya hizo para este cliente: se aplican solas a cada archivo nuevo.
     const mappingOverrides = await db.getClientSetting<MappingOverrides>(clientId, MAPPING_OVERRIDES_KEY, {}).catch(() => ({} as MappingOverrides));
-    const result = importLoanTapeSheets(sheets, file.name, { previousTotal, mappingOverrides });
+    const result = importLoanTapeSheets(sheets, file.name, { previousCuts, mappingOverrides });
+    batch.push(...tapeCuts(file.name, result.standardized));
         const rec = {
           ...result.reconciliation,
           messages: [`${file.name}: imagen/PDF leído con IA visual y estandarizado.`, ...result.reconciliation.messages],
@@ -591,7 +592,8 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
 
     // Correcciones de mapeo que el analista ya hizo para este cliente: se aplican solas a cada archivo nuevo.
     const mappingOverrides = await db.getClientSetting<MappingOverrides>(clientId, MAPPING_OVERRIDES_KEY, {}).catch(() => ({} as MappingOverrides));
-    const result = importLoanTapeSheets(sheets, file.name, { previousTotal, mappingOverrides });
+    const result = importLoanTapeSheets(sheets, file.name, { previousCuts, mappingOverrides });
+    batch.push(...tapeCuts(file.name, result.standardized));
     const rec = result.reconciliation;
 
     if (rec.severity === 'blocker') {
@@ -640,8 +642,9 @@ const LoanTapePanel: React.FC<Props> = ({ clientId, clientName = '', session, ai
     setUploading(true);
     try {
       let lastId: string | null = null;
+      const batch: TapeCut[] = [];
       for (const file of selected) {
-        const tape = await saveLoanTapeFile(file);
+        const tape = await saveLoanTapeFile(file, batch);
         if (tape) lastId = tape.id;
       }
       if (lastId) setExpanded(lastId);
