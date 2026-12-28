@@ -221,6 +221,7 @@ export default function LoanSearchPanel({ clientId, orgId, clientName, facilitie
               <tr>
                 <th className="px-3 py-2 font-black">Crédito</th><th className="px-3 font-black">Acreditado</th><th className="px-3 font-black">Estado</th>
                 <th className="px-3 font-black">Producto</th><th className="px-3 font-black text-right">Saldo</th><th className="px-3 font-black text-right">Días atraso</th>
+                <th className="px-3 font-black text-right">Pagos atrasados</th><th className="px-3 font-black text-right" title="Capital, intereses y moratorios vencidos según el archivo">Monto vencido</th>
                 <th className="px-3 font-black">Calidad</th><th className="px-3 font-black">Cortes</th>
               </tr>
             </thead>
@@ -233,6 +234,8 @@ export default function LoanSearchPanel({ clientId, orgId, clientName, facilitie
                   <td className="px-3">{l.product || <span className="text-slate-400">sin dato</span>}</td>
                   <td className="px-3 text-right font-mono">{money(l.last.balance)}</td>
                   <td className="px-3 text-right font-mono">{l.last.dpd ?? 'sin dato'}</td>
+                  <td className="px-3 text-right font-mono">{l.last.overduePayments ?? <span className="text-slate-400">sin dato</span>}</td>
+                  <td className="px-3 text-right font-mono">{l.last.overdueTotal === null ? <span className="text-slate-400">sin dato</span> : money(l.last.overdueTotal)}</td>
                   <td className="px-3"><QualityBadge live={l.last.live && l.inLatest} quality={l.last.quality} /></td>
                   <td className="px-3 text-slate-500 whitespace-nowrap">{monthLabel(l.firstCutoff)} → {monthLabel(l.lastCutoff)} ({l.appearances})</td>
                 </tr>
@@ -263,6 +266,14 @@ function Stat({ label, value, hint, tone }: { label: string; value: React.ReactN
       {hint && <p className="text-[10px] text-slate-500">{hint}</p>}
     </div>
   );
+}
+
+// Desglose del monto vencido; sin intereses ni moratorios separados solo se conoce el total del archivo.
+function overdueHint(p: LoanSummary['last']): string | undefined {
+  if (p.overdueTotal === null) return 'el archivo no lo trae';
+  if (!p.overdueTotal || (p.overdueInterest === null && p.overduePenalty === null)) return undefined;
+  const interest = p.overdueInterest ?? 0, penalty = p.overduePenalty ?? 0;
+  return `capital ${money(p.overdueTotal - interest - penalty)} · intereses ${money(p.overdueInterest)} · moratorios ${money(p.overduePenalty)}`;
 }
 
 function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: LoanIndex; loan: LoanSummary; loans: LoanSummary[]; pledges: PledgeHit[]; onBack: () => void; onOpen: (key: string) => void }) {
@@ -297,13 +308,15 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
           </div>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2">
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
           <Stat label="Monto original" value={money(loan.amount)} hint={loan.startDate ? `otorgado ${loan.startDate}` : 'sin fecha de otorgamiento'} />
           <Stat label="Saldo último" value={money(loan.last.balance)} hint={monthLabel(loan.lastCutoff)} />
           <Stat label="Capital amortizado" value={pct(ins.amortizedPct)} hint={ins.termElapsedPct !== null ? `${pct(ins.termElapsedPct)} del plazo transcurrido` : 'sin plazo'} />
           <Stat label="Vencimiento" value={loan.endDate || 'sin dato'} tone={ins.pastMaturity ? 'bad' : undefined}
             hint={ins.daysToMaturity === null ? undefined : ins.daysToMaturity < 0 ? `vencido por plazo hace ${-ins.daysToMaturity} días con saldo` : `faltan ${ins.daysToMaturity} días`} />
           <Stat label="Días de atraso" value={loan.last.dpd ?? 'sin dato'} tone={loan.last.quality === 'vencida' ? 'bad' : undefined} hint={loan.prev && live ? `antes ${loan.prev.dpd ?? 'sin dato'}` : undefined} />
+          <Stat label="Pagos atrasados" value={loan.last.overduePayments ?? 'sin dato'} hint={loan.last.overduePayments === null ? 'el archivo no lo trae' : loan.prev && live && loan.prev.overduePayments !== null ? `antes ${loan.prev.overduePayments}` : undefined} />
+          <Stat label="Monto vencido" value={money(loan.last.overdueTotal)} tone={(loan.last.overdueTotal ?? 0) > 0 ? 'bad' : undefined} hint={overdueHint(loan.last)} />
           <Stat label="Peor atraso" value={loan.maxDpd ?? 'sin dato'} hint={loan.maxDpdCutoff ? `en ${monthLabel(loan.maxDpdCutoff)}` : undefined} tone={(loan.maxDpd ?? 0) > 90 ? 'bad' : undefined} />
           <Stat label="Tasa" value={loan.rate === null ? 'sin dato' : pct(loan.rate)} hint={ins.peerRate !== null ? `su producto: ${pct(ins.peerRate)}` : undefined} />
           <Stat label="Meses vivo" value={liveMonths} hint={`${m.vigente} vig · ${m.atrasada} atr · ${m.vencida} venc`} />
@@ -352,7 +365,7 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
             </ResponsiveContainer>
             <div className="overflow-auto max-h-[260px] mt-2">
               <table className="w-full text-xs">
-                <thead className="text-left text-slate-500"><tr><th className="py-1 font-black">Corte</th><th className="text-right font-black">Saldo</th><th className="text-right font-black">Cambio</th><th className="text-right font-black">Días</th><th className="pl-3 font-black">Estatus del archivo</th><th className="font-black">Calidad</th></tr></thead>
+                <thead className="text-left text-slate-500"><tr><th className="py-1 font-black">Corte</th><th className="text-right font-black">Saldo</th><th className="text-right font-black">Cambio</th><th className="text-right font-black">Días</th><th className="text-right font-black">Pagos atr.</th><th className="text-right font-black">Vencido</th><th className="pl-3 font-black">Estatus del archivo</th><th className="font-black">Calidad</th></tr></thead>
                 <tbody>
                   {history.map((h, i) => {
                     const before = history.slice(0, i).reverse().find(x => x.present);
@@ -365,10 +378,12 @@ function LoanCard({ index, loan, loans, pledges, onBack, onOpen }: { index: Loan
                             <td className="text-right font-mono">{money(h.balance)}</td>
                             <td className={`text-right font-mono ${delta !== null && delta > 1 ? 'text-amber-700' : 'text-slate-500'}`}>{delta === null ? '' : `${delta > 0 ? '+' : ''}${money(delta)}`}</td>
                             <td className="text-right font-mono">{h.dpd ?? 'sin dato'}</td>
+                            <td className="text-right font-mono">{h.overduePayments ?? 'sin dato'}</td>
+                            <td className="text-right font-mono">{money(h.overdueTotal)}</td>
                             <td className="pl-3">{h.status || 'sin dato'}</td>
                             <td><QualityBadge live={h.live} quality={h.quality} /></td>
                           </>
-                        ) : <td colSpan={5} className="text-slate-400 italic">No aparece en este corte</td>}
+                        ) : <td colSpan={7} className="text-slate-400 italic">No aparece en este corte</td>}
                       </tr>
                     );
                   })}

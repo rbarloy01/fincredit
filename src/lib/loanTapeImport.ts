@@ -27,6 +27,7 @@ import {
 import { loanStatusFromDpd, DPD_PROXY_DAYS, statusDpdConflicts } from './portfolioRules';
 import { buildSourceTable, type SourceTable } from './sourceColumns';
 import { inferLoanIds } from './loanIdentity';
+import { overdueDetail, pickOverdueColumns } from './overdueDetail';
 
 // push(...arr) revienta la pila con cientos de miles de filas (archivos que declaran A1:…1048576).
 function appendAll<T>(target: T[], items: T[]) {
@@ -283,6 +284,10 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
   if (idx.capVig !== undefined || idx.capVen !== undefined) notes.push({ source_header: 'Capital vigente + Capital Vencido', target_term: 'outstanding_balance', confidence: 'high', reasoning: `${profile.name}: capVig+capVen` } as MappingNote);
 
   const g = (row: any[], f: Field) => (idx[f] !== undefined ? row[idx[f]!] : null);
+  // Pagos atrasados e importe vencido (CAPEM): el detalle se busca por encabezado, igual que en el lector general.
+  const headers = rows[headerIdx].map(c => String(c ?? ''));
+  const asObject = (row: any[]) => Object.fromEntries(headers.map((h, i) => [h, row[i]]));
+  const overdueCols = pickOverdueColumns(headers.filter(h => h.trim()), rows.slice(headerIdx + 1).filter(r => !isBlank(g(r, 'loan_id'))).map(asObject), normalize, parseNumber);
   const std: StandardLoan[] = [];
   for (let r = headerIdx + 1; r < rows.length; r++) {
     const row = rows[r];
@@ -315,6 +320,7 @@ function extractWithProfile(rows: any[][], headerIdx: number, profile: SheetProf
       state: isBlank(g(row, 'state')) ? null : String(g(row, 'state')).trim(),
       file_date: fileDate,
       term_months: termFromValue(g(row, 'term_months'), (profile.columnMap.term_months || [])[0] || ''),
+      ...overdueDetail(asObject(row), overdueCols, parseNumber, idx.capVen !== undefined ? cven : null, null),
     });
   }
   return { std, notes };
@@ -742,6 +748,7 @@ export function convertForeignCurrency(rows: StandardLoan[], fxRates?: Record<st
   const conv = (v: any) => (typeof v === 'number' ? Math.round(v * rate * 100) / 100 : v);
   const std = rows.map(r => (isLoan(r) && isUsdCurrency(r.currency)
     ? { ...r, outstanding_balance: conv(r.outstanding_balance), amount: conv(r.amount), overdue_amount: conv(r.overdue_amount), installment: conv(r.installment),
+        ...(r.overdue_total !== undefined ? { overdue_total: conv(r.overdue_total) } : {}), ...(r.overdue_interest !== undefined ? { overdue_interest: conv(r.overdue_interest) } : {}), ...(r.overdue_penalty !== undefined ? { overdue_penalty: conv(r.overdue_penalty) } : {}),
         currency: 'MXN', source_currency: 'USD', source_outstanding_balance: r.outstanding_balance, fx_rate: rate }
     : r));
   return { std, converted: usdRows.length, pending: 0, pendingBalance: 0, rate };

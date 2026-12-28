@@ -9,8 +9,10 @@ import { mexicanStateId } from './mexicoStates';
 // v2: además de la fecha de carga, el índice guarda cuándo se editó cada tape (_editedAt) para releerlo.
 export const LOAN_INDEX_VERSION = 2;
 
-// [llave, id de crédito, acreditado, estado, saldo, días de atraso, estatus, producto, monto original, originación, vencimiento, tasa, vivo]
-export type LoanIndexRow = [string, string | null, string | null, string | null, number | null, number | null, string | null, string | null, number | null, string | null, string | null, number | null, 0 | 1];
+// [llave, id de crédito, acreditado, estado, saldo, días de atraso, estatus, producto, monto original, originación, vencimiento, tasa, vivo,
+//  y solo si el tape los trae: pagos atrasados, monto vencido total, intereses vencidos, moratorios]
+export type LoanIndexRow = [string, string | null, string | null, string | null, number | null, number | null, string | null, string | null, number | null, string | null, string | null, number | null, 0 | 1,
+  (number | null)?, (number | null)?, (number | null)?, (number | null)?];
 
 export interface LoanIndexTape {
   id: string;
@@ -48,11 +50,13 @@ export function loanKey(r: Pick<StandardLoan, 'loan_id' | 'client' | 'amount' | 
 export function indexRowsFromTape(rows: StandardLoan[]): LoanIndexRow[] {
   return rows.filter(isLoanRow).map(r => {
     const live = !isPaid(r.loan_status) && !(num(r.outstanding_balance) === 0 && !text(r.loan_status));
-    return [
+    const row: LoanIndexRow = [
       loanKey(r), text(r.loan_id), text(r.client), text(r.state),
       num(r.outstanding_balance), num(r.days_overdue), text(r.loan_status), text(r.loan_type),
       num(r.amount), text(r.start_date), text(r.end_date), num(r.interest_rate), live ? 1 : 0,
     ];
+    if (num(r.overdue_payments) !== null || num(r.overdue_total) !== null) row.push(num(r.overdue_payments), num(r.overdue_total), num(r.overdue_interest), num(r.overdue_penalty));
+    return row;
   });
 }
 
@@ -87,6 +91,10 @@ export interface LoanPoint {
   status: string | null;
   live: boolean;
   quality: QualityKey;
+  overduePayments: number | null;   // pagos atrasados según el archivo
+  overdueTotal: number | null;      // capital + intereses + moratorios vencidos según el archivo
+  overdueInterest: number | null;
+  overduePenalty: number | null;
 }
 
 export interface LoanSummary {
@@ -113,6 +121,7 @@ export interface LoanSummary {
 const pointOf = (t: LoanIndexTape, r: LoanIndexRow): LoanPoint => ({
   cutoff: t.cutoff, fileName: t.fileName, balance: r[4], dpd: r[5], status: r[6], live: r[12] === 1,
   quality: r[12] === 1 ? classifyDpd(r[5]) : 'vigente',
+  overduePayments: r[13] ?? null, overdueTotal: r[14] ?? null, overdueInterest: r[15] ?? null, overduePenalty: r[16] ?? null,
 });
 
 export function latestCutoff(index: LoanIndex): string {
@@ -277,6 +286,8 @@ export function latestRowsFor(index: LoanIndex, f: LoanFilters): StandardLoan[] 
     .map(r => ({ loan_id: r[1], client: r[2], state: r[3], outstanding_balance: r[4], days_overdue: r[5], loan_status: r[6], loan_type: r[7] } as StandardLoan));
 }
 
+const addKnown = (a: number | null, b: number | null) => (a === null && b === null ? null : (a ?? 0) + (b ?? 0));
+
 // Historia de un crédito en todos los cortes cargados; los cortes intermedios donde no aparece se marcan.
 export function loanHistory(index: LoanIndex, key: string): Array<LoanPoint & { present: boolean }> {
   const cutoffs = [...new Set(index.tapes.map(t => t.cutoff).filter(Boolean))].sort();
@@ -285,12 +296,12 @@ export function loanHistory(index: LoanIndex, key: string): Array<LoanPoint & { 
     const p = pointOf(t, r);
     const prev = points.get(t.cutoff);
     // Dos tapes del mismo corte (p. ej. crédito y factoraje): se suma el saldo.
-    points.set(t.cutoff, prev ? { ...p, balance: (prev.balance ?? 0) + (p.balance ?? 0) } : p);
+    points.set(t.cutoff, prev ? { ...p, balance: (prev.balance ?? 0) + (p.balance ?? 0), overdueTotal: addKnown(prev.overdueTotal, p.overdueTotal), overdueInterest: addKnown(prev.overdueInterest, p.overdueInterest), overduePenalty: addKnown(prev.overduePenalty, p.overduePenalty) } : p);
   }
   const present = [...points.keys()].sort();
   if (!present.length) return [];
   return cutoffs.filter(c => c >= present[0])
-    .map(c => (points.has(c) ? { ...points.get(c)!, present: true } : { cutoff: c, fileName: '', balance: null, dpd: null, status: null, live: false, quality: 'sin_dato' as QualityKey, present: false }));
+    .map(c => (points.has(c) ? { ...points.get(c)!, present: true } : { cutoff: c, fileName: '', balance: null, dpd: null, status: null, live: false, quality: 'sin_dato' as QualityKey, overduePayments: null, overdueTotal: null, overdueInterest: null, overduePenalty: null, present: false }));
 }
 
 export function borrowerLoans(loans: LoanSummary[], borrower: string | null): LoanSummary[] {
